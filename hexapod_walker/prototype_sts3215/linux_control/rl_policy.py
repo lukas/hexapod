@@ -3201,6 +3201,37 @@ def measured_recovery_entry(weights_path: Path, mode: str) -> dict:
     return entry
 
 
+def _recovery_trip_can_hold(reason: str, state, entry: dict | None, bus) -> bool:
+    """Keep support on a quiet recovery-domain boundary, never a hard fault."""
+    if reason == "envelope_reentry_timeout":
+        return True
+    if entry is None or reason not in ("tilt_roll", "tilt_pitch"):
+        return False
+    try:
+        upright = np.asarray(entry["upright_imu_deg"]) * DEG2RAD
+        tilt = np.asarray([state.imu_roll, state.imu_pitch]) - upright
+        if (not state.bus_ok or not state.imu_ok
+                or not np.all(np.isfinite(tilt))
+                or np.max(np.abs(tilt)) > entry["entry_tilt_deg"] * DEG2RAD
+                or not np.all(np.isfinite(state.imu_gyro))
+                or np.max(np.abs(state.imu_gyro)) > 30.0 * DEG2RAD):
+            return False
+        observed = bus.cached_telemetry()  # no I/O; existing acquisitions only
+        age = float(observed["age_s"])
+        if not math.isfinite(age) or not 0 <= age <= .5:
+            return False
+        for joint in range(N_JOINTS):
+            fb = observed["feedback"][joint]
+            values = [float(fb[k]) for k in ("current_a", "temp_c", "volt", "load_pct")]
+            if (not all(math.isfinite(v) for v in values)
+                    or abs(values[0]) > 1.5 or values[1] >= 55
+                    or not 10.5 <= values[2] <= 13.0 or abs(values[3]) >= 85):
+                return False
+        return True
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return False
+
+
 def _expected_start_options_deg(
         mode: str, *, allow_step_stand: bool = False,
         recovery_entry: dict | None = None
@@ -4046,8 +4077,9 @@ def _run_policy_move_impl(drive, mode: str, *, on_progress=None,
         q_robot_cmd = q_safe.copy()
         safety_s = time.monotonic() - stage_t
         if status.terminate:
-            entry_timeout = status.reason == "envelope_reentry_timeout"
-            if not entry_timeout:
+            preserve_support = _recovery_trip_can_hold(
+                status.reason, state, recovery_entry, bus)
+            if not preserve_support:
                 limp()
             debug.event("safety_trip", tick=i, t_s=t,
                         reason=status.reason, detail=status.detail,
@@ -4058,8 +4090,8 @@ def _run_policy_move_impl(drive, mode: str, *, on_progress=None,
                                     for x in q_safe])
             result.update(ok=False, error=f"safety trip: {status.reason}"
                           + (f" ({status.detail})" if status.detail else ""),
-                          limped=not entry_timeout,
-                          held_pose=entry_timeout, ticks=i)
+                          limped=not preserve_support,
+                          held_pose=preserve_support, ticks=i)
             break
         prev_stale_ticks = stale_stream_ticks
         pending_seen = False

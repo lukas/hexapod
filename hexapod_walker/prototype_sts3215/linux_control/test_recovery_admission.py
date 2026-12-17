@@ -89,3 +89,24 @@ def test_public_wrapper_forwards_recovery_without_a_torque_transition(monkeypatc
     result = policy.run_policy_move(SimpleNamespace(bus=None), "lower", recover_from_present=True)
     assert captured["recover_from_present"] is True
     assert result["held_pose"] is True
+
+
+def test_quiet_entry_boundary_holds_but_physical_faults_never_do(artifact):
+    path, _ = artifact
+    entry = policy.measured_recovery_entry(path, "lower")
+    state = SimpleNamespace(bus_ok=True, imu_ok=True,
+                            imu_roll=math.radians(9.5), imu_pitch=0., imu_gyro=np.zeros(3))
+    observed = {"age_s": .1, "feedback": {j: {"current_a": .2, "temp_c": 29,
+                "volt": 12., "load_pct": 5.} for j in range(18)}}
+    bus = SimpleNamespace(cached_telemetry=lambda: observed)
+    assert policy._recovery_trip_can_hold("tilt_roll", state, entry, bus)
+    assert not policy._recovery_trip_can_hold("over_current", state, entry, bus)
+    assert not policy._recovery_trip_can_hold("tilt_roll", state, None, bus)
+    observed["age_s"] = 2.
+    assert not policy._recovery_trip_can_hold("tilt_roll", state, entry, bus)
+    observed["age_s"] = .1
+    observed["feedback"][0]["current_a"] = 3.
+    assert not policy._recovery_trip_can_hold("tilt_roll", state, entry, bus)
+    observed["feedback"][0]["current_a"] = .2
+    state.imu_roll = math.radians(20.)
+    assert not policy._recovery_trip_can_hold("tilt_roll", state, entry, bus)

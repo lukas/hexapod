@@ -3210,6 +3210,85 @@ def _measured_initial_hold_error(entry: dict, source: str, goal_deg) -> str:
     return ""
 
 
+def s5_measured_stand_contract() -> dict:
+    """The one separately evaluated MLP rise contract; not a stance registry."""
+    from hexapod_core.hardware_envelope import stops_for
+    from rl_move.action_decoder import joint_action_decoder_from_cfg
+
+    hip_min, hinge_max = stops_for("hexapod2")
+    return {
+        "source": "rl_move/sim/policies/ppo_goal_cw_stance50hz_rlonly_currentcap29_s5_klrollback05_acq15m.zip",
+        "architecture": "mlp", "activation": "tanh", "hidden": [256, 256, 128],
+        "obs_dim": 68, "act_dim": N_JOINTS,
+        "joint_frame": FRAME_ROBOT_ABS, "joint_contract": JOINT_CONTRACT,
+        "training_hz": 50., "control_hz": 50.,
+        "bus_write_speed": 400, "bus_write_acc": 20,
+        "safety": {"max_delta_q_deg": .75, "hip_min_deg": hip_min,
+                   "knee_hinge_max_deg": hinge_max},
+        "profile": {"stand": {"hold_s": 3., "ramp_s": 6.,
+                              "target_m": .083, "total_s": 15.}},
+        "action_decoder": joint_action_decoder_from_cfg({"goal": {
+            "joint_action_bias_hip_deg": 30.9,
+            "joint_action_bias_knee_deg": 36.1}}),
+    }
+
+
+def _measured_stance_box(anchor, radius: float) -> None:
+    """Validate the complete independent-joint box, including hinge corners."""
+    from itertools import product
+    from hexapod_core.joint_frame import N_LEGS, leg_slice
+    from hexapod_core.hardware_envelope import clip_robot_abs, stops_for
+    from motor_setup.feetech_bus import robot_pose_to_raw_degrees
+
+    q = np.asarray(anchor, dtype=float)
+    if (q.shape != (N_JOINTS,) or not np.all(np.isfinite(q))
+            or not math.isfinite(radius) or not 0 < radius <= .5):
+        raise ValueError("s5 measured entry requires 18 finite angles and radius in (0,.5]")
+    # Canonical constraints are per leg, so eight corners per leg cover the
+    # whole 18-dimensional box without enumerating 2**18 poses. Actual trims
+    # are still validated by _arm_present_pose at the hardware boundary.
+    for leg in range(N_LEGS):
+        for signs in product((-1., 1.), repeat=3):
+            corner = q.copy()
+            corner[leg_slice(leg)] += radius * np.asarray(signs)
+            robot_pose_to_raw_degrees(corner)
+            if not np.allclose(clip_robot_abs(corner, *stops_for("hexapod2")),
+                               corner, rtol=0, atol=1e-9):
+                raise ValueError("s5 measured entry box crosses the existing joint envelope")
+
+
+def _measured_s5_stand_entry(meta: dict, entry: dict, mode: str) -> dict:
+    expected = s5_measured_stand_contract()
+    if (mode != "stand" or entry.get("mode") != "stand"
+            or {key: meta.get(key) for key in expected} != expected
+            or entry.get("policy_contract") != expected):
+        raise ValueError("s5 measured stand differs from its evaluated source/decoder/profile/motor contract")
+    # Reject an alias that would shadow the explicit safety stamp, including
+    # an invalid alias that runtime would otherwise replace with a fallback.
+    raw_dq = meta.get("safety_max_delta_q_deg", meta.get("max_delta_q_deg", .75))
+    if raw_dq != .75:
+        raise ValueError("s5 measured stand requires explicit .75-degree slew")
+    for key in ("source_policy_sha256", "evaluation_sha256"):
+        value = entry.get(key)
+        if (not isinstance(value, str) or len(value) != 64
+                or any(c not in "0123456789abcdef" for c in value)):
+            raise ValueError(f"s5 measured stand requires recorded {key}")
+    # Content identity is verified during offline preparation/deploy. These
+    # admission reads validate bound metadata, not a new preflight hash audit.
+    upright = np.asarray(entry.get("upright_imu_deg"), dtype=float)
+    fixed = {"entry_tilt_deg": 10., "settled_tilt_deg": 10., "entry_s": .25,
+             "max_knee_excess_deg": 0., "max_hip_excess_deg": 0.}
+    if (any(entry.get(key) != value for key, value in fixed.items())
+            or upright.shape != (2,) or not np.all(np.isfinite(upright))
+            or np.max(np.abs(upright)) > 5.):
+        raise ValueError("s5 measured stand requires fixed 10-degree tilt and no envelope reentry")
+    _measured_stance_box(entry.get("q_anchor_deg"),
+                         float(entry.get("q_radius_deg", float("nan"))))
+    hold = measured_initial_hold_contract(entry)
+    _measured_stance_box(hold["q_anchor_deg"], float(hold["q_radius_deg"]))
+    return entry
+
+
 def measured_recovery_entry(weights_path: Path, mode: str) -> dict:
     """Read the explicitly evaluated, narrow start domain of a stance artifact.
 
@@ -3221,6 +3300,9 @@ def measured_recovery_entry(weights_path: Path, mode: str) -> dict:
         raise ValueError("measured-pose recovery is stance-only")
     meta = json.loads(Path(weights_path).read_text())["meta"]
     require_robot_abs_joint_frame(meta, source=str(weights_path))
+    entry = dict(meta.get("measured_recovery_entry") or {})
+    if entry.get("version") == 2:
+        return _measured_s5_stand_entry(meta, entry, mode)
     if (meta.get("source_run") != "cw-stand50hz-gru-dr07-contract2000-s0"
             or meta.get("architecture") != "gru" or meta.get("act_dim") != N_JOINTS
             or meta.get("obs_dim") != 68 or meta.get("training_hz") != 50.0
@@ -3228,7 +3310,6 @@ def measured_recovery_entry(weights_path: Path, mode: str) -> dict:
             or meta.get("bus_write_speed") != 2000
             or meta.get("bus_write_acc") != 80):
         raise ValueError("recovery requires the evaluated 68-observation, 50 Hz, 2000/80 stance policy")
-    entry = dict(meta.get("measured_recovery_entry") or {})
     anchor = np.asarray(entry.get("q_anchor_deg"), dtype=float)
     upright = np.asarray(entry.get("upright_imu_deg"), dtype=float)
     if (entry.get("version") != 1 or entry.get("mode") != mode
@@ -4142,10 +4223,11 @@ def _run_policy_move_impl(drive, mode: str, *, on_progress=None,
     safety.set_nominal(last_q_robot_cmd if walk_entry is not None or held_q is not None else q_nom)
     safety.set_tilt_reference(*tilt_ref0)
     if recovery_entry is not None:
-        safety.allow_envelope_reentry(
-            max_knee_excess_deg=recovery_entry["max_knee_excess_deg"],
-            max_hip_excess_deg=recovery_entry["max_hip_excess_deg"],
-            timeout_s=recovery_entry["entry_s"])
+        if recovery_entry["version"] == 1:
+            safety.allow_envelope_reentry(
+                max_knee_excess_deg=recovery_entry["max_knee_excess_deg"],
+                max_hip_excess_deg=recovery_entry["max_hip_excess_deg"],
+                timeout_s=recovery_entry["entry_s"])
         safety.set_tilt_reference(*(
             np.asarray(recovery_entry["upright_imu_deg"]) * DEG2RAD))
         debug.event("measured_recovery_entry", contract=recovery_entry)
@@ -4185,7 +4267,8 @@ def _run_policy_move_impl(drive, mode: str, *, on_progress=None,
     n_ticks = int(round(total_s * timing.policy_hz))
     stand_handoff_enabled = (
         mode == "stand" and bool(stand_handoff)
-        and float(extra_hold_s or 0.0) <= 0.0)
+        and float(extra_hold_s or 0.0) <= 0.0
+        and not (recovery_entry is not None and recovery_entry["version"] == 2))
     stand_handoff_after_s = 0.0
     stand_handoff_ticks = 0
     stand_handoff_good = 0

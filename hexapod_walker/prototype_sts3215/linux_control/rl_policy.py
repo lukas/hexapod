@@ -19,7 +19,7 @@ fault-health entries; hardware currently feeds an all-healthy vector.
   The runner may stream interpolated servo targets faster between policy
   decisions, but the learned brain still sees exactly the trained
   cadence.
-- action in [-1,1]^18 -> absolute joint targets via the AXIS_LIMITS_DEG
+- action in [-1,1]^18 -> absolute joint targets via explicit action_decoder
   center/half-range map (same as sim joint_task.action_to_q_rad).
 - goal height ramps mirror the training GoalGenerator. The shape
   (hold_s / ramp_s / target_m / total_s) comes from the weight file's
@@ -70,6 +70,7 @@ from rl_move.deployed_policy import (                      # noqa: E402
 )
 from rl_move.env import TaskGoal, build_obs                # noqa: E402
 from rl_move.np_policy import load_np_policy               # noqa: E402
+from rl_move.action_decoder import JointActionDecoder     # noqa: E402
 from hexapod_core.joint_frame import (                     # noqa: E402
     FRAME_ROBOT_ABS, JOINT_CONTRACT, require_robot_abs_joint_frame,
 )
@@ -77,7 +78,7 @@ from rl_move.robot_state import (                          # noqa: E402
     DEG2RAD, N_JOINTS, RAD2DEG, RobotState, RobotStateEstimator,
 )
 from rl_move.control_loop import CadenceStats             # noqa: E402
-from rl_move.safety import AXIS_LIMITS_DEG, SafetyLayer    # noqa: E402
+from rl_move.safety import SafetyLayer    # noqa: E402
 from async_bus_guard import (                            # noqa: E402
     AsyncSamplerCleanupError, clear_bus_quarantine, quarantine_bus,
     require_bus_available,
@@ -2470,14 +2471,6 @@ class DriveCommand:
         with self._lock:
             self._live = snap
 
-_CENTER_RAD = np.array([
-    (AXIS_LIMITS_DEG[j % 3][0] + AXIS_LIMITS_DEG[j % 3][1]) * 0.5 * DEG2RAD
-    for j in range(N_JOINTS)])
-_HALF_RAD = np.array([
-    (AXIS_LIMITS_DEG[j % 3][1] - AXIS_LIMITS_DEG[j % 3][0]) * 0.5 * DEG2RAD
-    for j in range(N_JOINTS)])
-
-
 class NumpyPolicy:
     """Validated dependency-light MLP, persistent GRU, or frame-stacked
     causal-transformer actor.
@@ -2502,6 +2495,7 @@ class NumpyPolicy:
         self._frames = max(1, int(getattr(self._model, "n_frames", 1) or 1))
         self._frame_width = int(getattr(self._model, "frame_width", 0) or 0)
         self.meta = dict(self._model.meta)
+        self.action_decoder = JointActionDecoder.from_meta(self.meta)
         if self._frames > 1:
             stacked = int(self._model.meta["obs_dim"])
             if self._frame_width <= 0 or \
@@ -4081,7 +4075,7 @@ def _run_policy_move_impl(drive, mode: str, *, on_progress=None,
             scratch_safety.set_nominal(q_nom)
             scratch_safety.set_tilt_reference(*tilt_ref0)
             scratch_safety.filter(
-                _CENTER_RAD + warm_action * _HALF_RAD,
+                policy.action_decoder.decode(warm_action),
                 _state_for_async_safety(state), action=warm_action)
             debug.event("move_hot_path_warmup", publish=False,
                         obs_len=len(warm_obs), safety_filter=True)
@@ -4248,7 +4242,7 @@ def _run_policy_move_impl(drive, mode: str, *, on_progress=None,
                         obs_len=len(obs), state=_state_debug(state))
             result.update(ok=False, error=f"bad action: {bad}", ticks=i)
             break
-        q_prop = _CENTER_RAD + action * _HALF_RAD
+        q_prop = policy.action_decoder.decode(action)
         q_safe, status = safety.filter(
             q_prop, _state_for_async_safety(state), action=action)
         q_robot_cmd = q_safe.copy()
@@ -4865,7 +4859,7 @@ def benchmark_drive_hot_path(drive, *, walk_weights: Path | None = None,
         if action is None:
             bad_action = bad
             break
-        q_prop = _CENTER_RAD + action * _HALF_RAD
+        q_prop = policy.action_decoder.decode(action)
         q_safe, status = safety.filter(q_prop, state, action=action)
         safety_times.append(time.perf_counter() - stage_t)
         if status.terminate:
@@ -5652,7 +5646,8 @@ def _run_drive_session_impl(drive, cmd: DriveCommand, *, on_progress=None,
                             state=_state_debug(state))
                 result.update(ok=False, error=f"bad action: {bad}", ticks=i)
                 break
-            q_prop = _CENTER_RAD + action * _HALF_RAD
+            active_policy = walk_policy if active == "walk" else hold_policy
+            q_prop = active_policy.action_decoder.decode(action)
             if (active == "walk" and walk_active_since is not None
                     and DRIVE_WALK_ACTION_RAMP_S > 0.0):
                 alpha = min(1.0, max(

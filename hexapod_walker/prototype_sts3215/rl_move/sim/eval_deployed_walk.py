@@ -71,7 +71,9 @@ def require_deployed_observations(cfg: dict) -> None:
     section = cfg.get("transport", {})
     required = {"enabled", "write_hz", "snapshot_hz", "velocity_alpha",
                 "velocity_max_jump_rad", "attitude_alpha"}
-    if not required <= section.keys() or section["enabled"] is not True:
+    # --cfg-set parses the explicit numeric switch as 1.0; it has the
+    # same meaning as JSON true. Strings such as "false" are not enabled.
+    if not required <= section.keys() or section["enabled"] not in (True, 1.0):
         raise ValueError("deployed replay requires explicit encoder/attitude filtering and acquisition rates")
     if DeployedTransport.from_cfg(cfg, float(cfg["control"]["hz"])) is None:
         raise ValueError("deployed replay cannot use true simulator joint velocity")

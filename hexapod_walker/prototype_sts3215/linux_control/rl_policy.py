@@ -3714,7 +3714,8 @@ def _run_policy_move_impl(drive, mode: str, *, on_progress=None,
     except Exception as e:
         return _finish_debug(debug, {
             "ok": False, "error": f"arm refused: {e}",
-            "limped": False, "preflight": details})
+            "limped": False, "torque_state": "unverified",
+            "preflight": details})
     safety = SafetyLayer(cfg)
     max_dq_deg, max_dq_explicit = _apply_policy_safety_timing(
         safety, policy, cfg, timing)
@@ -4975,7 +4976,8 @@ def _run_drive_session_impl(drive, cmd: DriveCommand, *, on_progress=None,
     except Exception as e:
         return _finish_debug(debug, {
             "ok": False, "error": f"arm refused: {e}",
-            "limped": False, "preflight": details})
+            "limped": False, "torque_state": "unverified",
+            "preflight": details})
     safety = SafetyLayer(cfg)
     max_dq_deg, max_dq_explicit = _apply_policy_safety_timing(
         safety, walk_policy, cfg, timing)

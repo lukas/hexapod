@@ -237,6 +237,10 @@ class Recorder:
         return total
 
     def _cleanup(self):
+        with self._lock:
+            self._cleanup_locked()
+
+    def _cleanup_locked(self):
         folder = self.data_dir / "assets/recordings"
         size = self._folder_bytes(folder)
         for meta in sorted(folder.glob("*.meta.json"), key=lambda p: p.name):

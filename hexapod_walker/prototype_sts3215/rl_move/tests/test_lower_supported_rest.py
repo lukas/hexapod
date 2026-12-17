@@ -109,14 +109,14 @@ def test_cpu_trainer_summary_cannot_count_hover_as_supported_sit():
     assert stats["survived"] == 1 and stats["lower_completed"] == 0
 
 
-def _contact_fixture(*, articulated):
+def _contact_fixture(*, articulated, gravity="0 0 -9.81"):
     mujoco = pytest.importorskip("mujoco")
     # Four fixed support points, either welded to the chassis or attached
     # through a joint. Both bear the same mass; only the former prove rest.
     joint = '<joint type="slide" axis="0 0 1" range="0 0.00001" damping="100"/>' if articulated else ''
     pads = ''.join(f'<geom type="sphere" size=".01" pos="{x} {y} -.04" mass=".01"/>'
                    for x, y in [(-.06, -.06), (-.06, .06), (.06, -.06), (.06, .06)])
-    xml = f'''<mujoco><option timestep=".002"/>
+    xml = f'''<mujoco><option timestep=".002" gravity="{gravity}"/>
       <worldbody><geom type="plane" size="1 1 .01"/>
       <body name="chassis" pos="0 0 .05"><freejoint/>
       <geom type="box" size=".02 .02 .01" mass="1" contype="0" conaffinity="0"/>
@@ -135,6 +135,15 @@ def test_actual_contact_forces_count_welded_support_but_not_articulated_feet():
     foot = lower_rest.measure_body_support(*_contact_fixture(articulated=True))
     assert foot["body_load_fraction"] == 0.
     assert foot["body_margin_m"] == 0.
+
+
+def test_support_measurement_uses_randomized_gravity_frame():
+    measured = lower_rest.measure_body_support(
+        *_contact_fixture(articulated=False, gravity="0.5 0 -9.81"))
+    assert measured["body_load_fraction"] == pytest.approx(1., abs=.01)
+    assert measured["body_margin_m"] > .05
+    assert 2. < measured["tilt_deg"] < 4.
+    assert measured["vertical_mps"] < .001
 
 
 def test_reset_and_mode_switch_clear_rest_dwell(monkeypatch):

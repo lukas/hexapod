@@ -28,14 +28,22 @@ def rest_weight(cfg):
 
 
 def measure_body_support(model, data, chassis_bid):
-    """World vertical load and support polygon of chassis-welded floor contacts."""
+    """Gravity-aligned load and support polygon of chassis-welded floor contacts."""
     import mujoco
 
     if not isinstance(data, mujoco.MjData):
         raise ValueError("lower supported rest requires CPU MuJoCo contact forces")
     gravity = np.asarray(model.opt.gravity)
-    if np.linalg.norm(gravity[:2]) > 1e-9 or gravity[2] >= 0:
-        raise ValueError("lower supported rest requires downward world-Z gravity")
+    g = float(np.linalg.norm(gravity))
+    if not np.isfinite(gravity).all() or g <= 0:
+        raise ValueError("lower supported rest requires finite nonzero gravity")
+    up = -gravity / g
+    # Domain randomization represents a slope by tilting gravity. Project
+    # contacts and COM onto its perpendicular plane, not blindly world XY.
+    tangent = np.eye(3)[int(np.argmin(np.abs(up)))]
+    tangent = tangent - up * np.dot(tangent, up)
+    tangent /= np.linalg.norm(tangent)
+    plane = np.column_stack((tangent, np.cross(up, tangent)))
     ground = {i for i in range(model.ngeom)
               if model.geom_bodyid[i] == 0 and model.geom_type[i] in
               (mujoco.mjtGeom.mjGEOM_PLANE, mujoco.mjtGeom.mjGEOM_HFIELD)}
@@ -55,21 +63,22 @@ def measure_body_support(model, data, chassis_bid):
             continue
         force = np.zeros(6)
         mujoco.mj_contactForce(model, data, ci, force)
-        vertical = sign * float((contact.frame.reshape(3, 3).T @ force[:3])[2])
+        vertical = sign * float(np.dot(contact.frame.reshape(3, 3).T @ force[:3], up))
         if vertical > 0.01:
             load_n += vertical
-            points.append(contact.pos[:2].copy())
-    weight_n = float(model.body_subtreemass[chassis_bid] * -gravity[2])
+            points.append(contact.pos @ plane)
+    weight_n = float(model.body_subtreemass[chassis_bid] * g)
     if weight_n <= 0:
         raise ValueError("lower supported rest requires positive robot weight")
-    margin = (support_margin_m(np.asarray(points), data.subtree_com[chassis_bid, :2])
+    margin = (support_margin_m(np.asarray(points), data.subtree_com[chassis_bid] @ plane)
               if len(points) >= 3 else 0.0)
     velocity = np.zeros(6)
     mujoco.mj_objectVelocity(model, data, mujoco.mjtObj.mjOBJ_BODY,
                             chassis_bid, velocity, 0)
-    tilt = math.degrees(math.acos(float(np.clip(data.xmat[chassis_bid, 8], -1, 1))))
+    body_up = data.xmat[chassis_bid].reshape(3, 3)[:, 2]
+    tilt = math.degrees(math.acos(float(np.clip(np.dot(body_up, up), -1, 1))))
     return {"body_load_fraction": load_n / weight_n, "body_load_n": load_n,
-            "body_margin_m": margin, "vertical_mps": abs(float(velocity[5])),
+            "body_margin_m": margin, "vertical_mps": abs(float(np.dot(velocity[3:], up))),
             "gyro_dps": float(np.degrees(np.linalg.norm(velocity[:3]))),
             "tilt_deg": tilt}
 

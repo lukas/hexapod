@@ -19,6 +19,100 @@ def _complete_job_feedback(stamp=100.0):
                         "load_pct": 4.0, "volt": 12.0} for _ in range(18)]}
 
 
+def _job_args(job, *, measured=False, **changes):
+    args = dict(job=job, recover_from_present=measured, phases=["forward"],
+                speed_m_s=0.08, duration_s=3.0, learned_rise=False,
+                resume_walk_ready=False, acquire_current=False, tuck_recovery=False,
+                keep_current_walk_ready=False, joystick_response=False,
+                joystick_start_phase=None, walk_transport="timed",
+                velocity_filter_alpha=None, learned_rise_tilt_trip_deg=8.0,
+                course_segment_s=2.0, temp_trip_c=55.0, job_current_a=2.4,
+                job_tilt_deg=30.0, job_timeout_s=60.0)
+    return SimpleNamespace(**(args | changes))
+
+
+@pytest.mark.parametrize("job", ["stand", "lower", "walk", "observe", None])
+def test_single_job_requests_preserve_ordinary_defaults(job):
+    actual = walk_trial.single_job_request(_job_args(job))
+    if job in (None, "observe"):
+        assert actual is None
+    else:
+        body = ({"vx": 0.08, "vy": 0.0, "duration_s": 3.0}
+                if job == "walk" else {"learned": True})
+        assert actual == (f"/api/rl/{job}", body)
+
+
+@pytest.mark.parametrize("job", ["stand", "lower", "walk"])
+def test_measured_job_posts_exact_request_and_monitors_completion(tmp_path, monkeypatch, job):
+    trial = walk_trial.Trial.__new__(walk_trial.Trial)
+    trial.args = _job_args(job, measured=True)
+    trial.output_dir = tmp_path
+    trial.motion_started = False
+    trial.completed = False
+    trial.results = []
+    trial.recorder = SimpleNamespace(assert_live=lambda: None)
+    events = []
+    trial.event = lambda name, detail: events.append((name, detail))
+    calls = []
+    feedback = iter([_complete_job_feedback(100.0), _complete_job_feedback(100.1)])
+    status = {"stand": "learned RL rise done", "lower": "learned RL lower done",
+              "walk": "RL walk done"}[job]
+    demo = {"running": False, "name": f"rl_policy_{job}", "status": status}
+
+    def request(path, body=None):
+        calls.append((path, body))
+        if path == "/api/feedback":
+            return next(feedback)
+        if path == "/api/robot":
+            return {"demo": demo}
+        if path == "/api/calibrate":
+            return {"name": demo["name"], "result": {"ok": True, "mode": job}}
+        assert path == f"/api/rl/{job}"
+        return {"ok": True}
+
+    trial.request = request
+    monkeypatch.setattr(walk_trial.time, "time", lambda: 100.1)
+    trial.single_job()
+    expected = ({"vx": 0.08, "vy": 0.0, "duration_s": 3.0, "rot60": False}
+                if job == "walk" else {"learned": True})
+    expected["recover_from_present"] = True
+    assert [(path, body) for path, body in calls if body is not None] == [
+        (f"/api/rl/{job}", expected)]
+    assert ("job_request", {"path": f"/api/rl/{job}", "body": expected}) in events
+    assert trial.completed
+    assert trial.results[0]["learned_completion"]
+
+
+@pytest.mark.parametrize("options", [
+    [], ["--job", "observe"],
+    *[["--job", "walk", flag] for flag in (
+        "--learned-rise", "--resume-walk-ready", "--acquire-current",
+        "--tuck-recovery", "--keep-current-walk-ready", "--joystick-response")],
+    ["--job", "walk", "--joystick-start-phase", "forward"],
+    ["--job", "walk", "--walk-transport", "drive"],
+    ["--job", "walk", "--velocity-filter-alpha", "0.3"],
+    ["--job", "walk", "--learned-rise-tilt-trip-deg", "10"],
+    ["--job", "walk", "--course-segment-s", "3"],
+    ["--job", "walk", "--phases", "left"],
+    ["--job", "walk", "--phases", "forward", "left"],
+    ["--job", "walk", "--speed-m-s", "0.06"],
+    ["--job", "walk", "--speed-m-s", "nan"],
+    ["--job", "walk", "--duration-s", "5"],
+    ["--job", "walk", "--duration-s", "inf"],
+    ["--job", "stand", "--duration-s", "10"],
+    ["--job", "lower", "--phases", "backward"],
+])
+def test_invalid_measured_job_refused_before_setup(tmp_path, monkeypatch, options):
+    monkeypatch.setattr(sys, "argv", ["trial", "--output-dir", str(tmp_path),
+                                      "--recover-from-present", *options])
+    monkeypatch.setattr(walk_trial, "Trial", lambda *a: pytest.fail("no trial setup"))
+    monkeypatch.setattr(walk_trial, "_request", lambda *a, **k: pytest.fail("no HTTP"))
+    with pytest.raises(SystemExit) as error:
+        walk_trial.main()
+    assert error.value.code == 2
+    assert list(tmp_path.iterdir()) == []
+
+
 def test_learned_job_completion_rejects_old_calibration_and_failed_stand():
     demo = {"name": "rl_policy_stand", "status": "learned RL rise done · maxI 0.2"}
     terminal = {"name": "rl_policy_stand", "result": {"ok": True, "mode": "stand"}}

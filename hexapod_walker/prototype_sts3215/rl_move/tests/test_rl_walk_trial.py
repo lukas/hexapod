@@ -628,7 +628,7 @@ def test_joystick_response_can_resume_at_exact_saved_phase(tmp_path, monkeypatch
     assert [path for path, _ in calls].count("/api/rl/drive/stop") == 1
 
 
-def test_failure_summary_survives_unreachable_policy_endpoint(tmp_path):
+def test_failure_summary_needs_no_policy_endpoint(tmp_path):
     trial = walk_trial.Trial.__new__(walk_trial.Trial)
     trial.output_dir = tmp_path
     trial.completed = False
@@ -637,9 +637,7 @@ def test_failure_summary_survives_unreachable_policy_endpoint(tmp_path):
         course_segment_s=2.0, joystick_response=False,
     )
     trial.results = []
-    trial.request = lambda *_args, **_kwargs: (_ for _ in ()).throw(
-        RuntimeError("network unavailable")
-    )
+    trial.request = lambda *_args, **_kwargs: pytest.fail("summary must use saved evidence only")
 
     trial.write_summary(error="preflight failed")
 
@@ -658,7 +656,8 @@ def test_failure_summary_survives_unreachable_policy_endpoint(tmp_path):
     )
     assert summary["locomotion_assessment"]["success"] is None
     assert summary["policy"] is None
-    assert summary["policy_read_error"] == "network unavailable"
+    assert summary["policy_read_error"] is None
+    assert summary["policy_identity_status"] == "unknown"
 
 
 def _communication_trial(tmp_path):

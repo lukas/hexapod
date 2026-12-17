@@ -1,0 +1,272 @@
+"""Offline mechanics: elapsed assessment, evidence identity, bounded bookkeeping."""
+from __future__ import annotations
+
+import hashlib
+import csv
+import io
+import json
+import sys
+from types import SimpleNamespace
+
+import pytest
+
+from rl_move.scripts import experiment_run as journal_module
+from rl_move.scripts import review_experiment_efficiency as review_module
+from rl_move.scripts import run_rl_walk_trial as runner
+from rl_move.scripts.benchmark_experiment_runner import FixtureClock, benchmark, healthy_feedback
+
+
+def assess(read=None, *, guard=None, camera=lambda: None, robot=lambda: {"demo": {"running": False}}):
+    clock = FixtureClock()
+    return runner.read_only_assessment(
+        lambda: read(clock) if read else healthy_feedback(clock.time()),
+        robot, camera, guard or runner.JobHealthGuard(), clock=clock)
+
+
+def test_assessment_uses_elapsed_time_and_all_fresh_guard_samples():
+    result = assess()
+    assert result["elapsed_s"] == 30
+    assert result["source_span_s"] == 30
+    assert result["safety_samples"] == result["fresh_safety_samples"] == 151
+    assert result["status"] == "observed_healthy"
+    assert result["motion_authority"] is False
+
+
+def test_assessment_duplicate_and_retimestamped_cache_never_become_health_evidence():
+    result = assess(lambda clock: healthy_feedback(1000.))
+    assert result["fresh_safety_samples"] == 1
+    assert result["source_span_s"] == 0
+    assert result["elapsed_s"] == 30
+    assert result["status"] == "evidence_incomplete"
+    assert not result["confirmed_faults"]
+
+
+def test_assessment_confirms_hard_fault_after_three_fresh_votes_but_remains_read_only():
+    guard = runner.JobHealthGuard()
+    trips = []
+    def read(clock):
+        if guard.counts.get("joint 0 hot", 0) == 3:
+            trips.append(clock.now)
+        sample = healthy_feedback(clock.time())
+        sample["joints"][0]["temp_c"] = 60.
+        return sample
+    result = assess(read, guard=guard)
+    assert result["confirmed_faults"] == ["joint 0 hot"]
+    assert trips == [.6]  # third source acquired at .4, visible before fourth read
+    assert result["elapsed_s"] == 30
+    assert result["status"] == "fault_observed"
+
+
+def test_assessment_rejects_active_worker_without_feedback_or_commands():
+    with pytest.raises(RuntimeError, match="no command sent"):
+        assess(lambda _: pytest.fail("active worker must be refused"),
+               robot=lambda: {"demo": {"running": True}})
+
+
+def test_assess_cli_failure_never_stops_worker_or_mutates_communication_recorder(tmp_path, monkeypatch):
+    clock = FixtureClock()
+    calls = []
+    def request(base, path, **kwargs):
+        assert kwargs.get("json_body") is None and kwargs.get("text_body") is None
+        calls.append(path)
+        assert path == "/api/robot"
+        return {"demo": {"running": True}}
+    monkeypatch.setattr(runner, "_request", request)
+    monkeypatch.setattr(runner, "HttpFrameRecorder", lambda *_: SimpleNamespace(
+        start=lambda: None, stop=lambda: None, assert_live=lambda: None, frames=0, error=None))
+    monkeypatch.setattr(runner.time, "monotonic", clock.monotonic)
+    monkeypatch.setattr(runner.time, "time", clock.time)
+    monkeypatch.setattr(sys, "argv", ["trial", "--output-dir", str(tmp_path), "--job", "assess",
+                                      "--vision-frame-url", "http://example.invalid/frame"])
+    assert runner.main() == 1
+    assert calls == ["/api/robot"]
+    checkpoint = json.loads(next(tmp_path.rglob("checkpoint.json")).read_text())
+    assert checkpoint["status"] == "failed" and checkpoint["motion_authority"] is False
+    report = json.loads(next(tmp_path.rglob("efficiency_review.json")).read_text())
+    assert report["event_count"] >= 3 and report["model_calls"] == 0
+    assert checkpoint["efficiency_review"] == "efficiency_review.json"
+
+
+def test_assessment_camera_failure_records_gap_without_stopping_support():
+    def camera():
+        raise RuntimeError("frame stale")
+    result = assess(camera=camera)
+    assert result["camera_errors"] == ["frame stale"]
+    assert result["elapsed_s"] == 30
+    assert result["fresh_safety_samples"] == 151
+    assert result["status"] == "evidence_incomplete"
+
+
+@pytest.mark.parametrize("duration", [29.9, 121., float("nan")])
+def test_assessment_refuses_invalid_duration_before_reads(duration):
+    with pytest.raises(ValueError):
+        runner.read_only_assessment(lambda: pytest.fail("no read"),
+            lambda: pytest.fail("no read"), lambda: None, runner.JobHealthGuard(), duration_s=duration)
+
+
+def test_journal_durable_event_retains_source_time_and_checkpoint_is_not_motion_authority(tmp_path):
+    journal = journal_module.RunJournal(tmp_path, run_id="run-a", campaign_id="campaign-a",
+                                       outbox=tmp_path / "outbox")
+    journal.lifecycle("job_terminal", occurred_unix_s=1000., phase="walk", status="completed",
+                      summary="controller ended", policy_id="actual-policy")
+    event = json.loads(next((tmp_path / "outbox").glob("*.json")).read_text())
+    assert event["occurred_at"] == "1970-01-01T00:16:40Z"
+    assert event["run_id"] == "run-a" and event["policy_id"] == "actual-policy"
+    assert "capture_clip" not in event
+    checkpoint = json.loads((tmp_path / "checkpoint.json").read_text())
+    assert checkpoint["historical_only"] and not checkpoint["motion_authority"]
+    assert checkpoint["budgets"]["decision_calls"] == 6
+    assert not list(tmp_path.rglob("*.tmp"))
+
+
+def test_empty_lifecycle_detail_still_has_valid_summary(tmp_path):
+    journal = journal_module.RunJournal(tmp_path, run_id="run", outbox=tmp_path / "outbox")
+    journal.lifecycle("trial_complete", occurred_unix_s=1000., phase="walk", status="completed", summary="")
+    assert json.loads(next((tmp_path / "outbox").glob("*.json")).read_text())["summary"]
+
+
+def test_automatic_review_creates_backlog_from_public_metadata_without_retaining_bodies(tmp_path):
+    journal = journal_module.RunJournal(tmp_path, run_id="run")
+    for _ in range(3):
+        journal.response("/api/rl/roles", None, {"policy_metadata": "public response"})
+    journal.review()
+    report = json.loads((tmp_path / "efficiency_review.json").read_text())
+    assert report["backlog"][0]["rule"] == "repeated_identical_read"
+    assert "public response" not in (tmp_path / "efficiency_audit.jsonl").read_text()
+    assert journal.state["efficiency_backlog_items"] == 1
+
+
+def test_live_stdout_dedup_keeps_full_recorded_evidence_and_bounded_transitions(tmp_path, capsys):
+    trial = runner.Trial.__new__(runner.Trial)
+    trial.started, trial.phase = runner.time.monotonic(), "walk"
+    trial.output_dir, trial.results = tmp_path, []
+    trial.events_file = io.StringIO()
+    trial.events = csv.writer(trial.events_file)
+    trial.journal = journal_module.RunJournal(tmp_path, run_id="run")
+    detail = "recorded evidence " * 100
+    trial.event("drive_live", detail)
+    assert capsys.readouterr().out == ""
+    assert detail in trial.events_file.getvalue()
+    trial.event("transition", detail)
+    output = capsys.readouterr().out
+    assert len(output) < 1100 and "full detail: events.csv" in output
+    assert trial.journal.usage["suppressed_live_summaries"] == 1
+
+
+def test_metadata_cap_preserves_counts_and_marks_review_coverage(tmp_path):
+    journal = journal_module.RunJournal(tmp_path, run_id="run")
+    for _ in range(2002):
+        journal.audit_event("read", "/api/feedback", safety_sample=True)
+    journal.review()
+    report = json.loads((tmp_path / "efficiency_review.json").read_text())
+    assert report["event_count"] == 2000 and report["audit_dropped"] == 2
+    assert report["coverage"] == "bounded_prefix" and report["backlog"] == []
+
+
+def test_automatic_review_preserves_own_report_when_external_audit_is_rejected(tmp_path):
+    journal = journal_module.RunJournal(tmp_path, run_id="run")
+    private = tmp_path / "invalid.jsonl"
+    private.write_text(json.dumps({"private_reasoning": "must not be retained"}) + "\n")
+    journal.review(private)
+    report = json.loads((tmp_path / "efficiency_review.json").read_text())
+    assert "public execution metadata" in report["external_audit_error"]
+    assert "must not be retained" not in (tmp_path / "efficiency_audit.jsonl").read_text()
+
+
+@pytest.mark.parametrize("header", [[], None, "not an object", {"event": "debug_start", "context": []}])
+def test_malformed_bound_policy_header_stays_unknown_with_visible_issue(tmp_path, header):
+    (tmp_path / "robot_bound.jsonl").write_text(json.dumps(header) + "\n")
+    issues = []
+    assert journal_module.actual_policies([{"result": {"debug_log": "bound.jsonl"},
+        "robot_logs": ["robot_bound.jsonl"]}], tmp_path, issues=issues) == []
+    assert len(issues) == 1 and "not an object" in issues[0]
+
+
+def test_journal_disk_failure_is_visible_and_never_raises_into_control(tmp_path, monkeypatch):
+    def fail(*_):
+        raise OSError("disk full")
+    monkeypatch.setattr(journal_module, "atomic_json", fail)
+    journal = journal_module.RunJournal(tmp_path, run_id="run", outbox=tmp_path / "outbox")
+    journal.lifecycle("job_start", occurred_unix_s=1000., phase="walk", status="incomplete", summary="started")
+    assert journal.usage["logging_errors"] == 2
+    assert journal.errors == ["OSError: disk full"]
+
+
+def test_policy_identity_uses_only_bound_controller_result_or_local_debug_header(tmp_path):
+    (tmp_path / "robot_bound.jsonl").write_text(json.dumps({"event": "debug_start", "context": {
+        "policy_name": "half-slew-s5", "policy_path": "/policies/half-slew-s5.json"}}) + "\n")
+    results = [{"phase": "stand", "result": {"debug_log": "bound.jsonl"},
+                "robot_logs": ["robot_bound.jsonl"]}]
+    assert journal_module.actual_policies(results, tmp_path) == [{
+        "phase": "stand", "name": "half-slew-s5", "file": "/policies/half-slew-s5.json",
+        "source": "robot_bound.jsonl:debug_start"}]
+    results[0]["robot_logs"] = []
+    assert journal_module.actual_policies(results, tmp_path) == []
+    assert journal_module.actual_policies([{"result": {"policy": "stand"}}]) == []
+
+
+def test_summary_never_rereads_generic_configured_policy(tmp_path):
+    trial = runner.Trial.__new__(runner.Trial)
+    trial.output_dir, trial.completed = tmp_path, True
+    trial.results = [{"phase": "stand", "result": {"policy_name": "half-slew-s5"}}]
+    trial.args = SimpleNamespace(phases=["forward"], speed_m_s=.08, duration_s=3.,
+                                 course_segment_s=2., joystick_response=False)
+    trial.request = lambda *_: pytest.fail("summaries are local evidence, not extra live reads")
+    trial.write_summary()
+    assert json.loads((tmp_path / "summary.json").read_text())["policy"][0]["name"] == "half-slew-s5"
+
+
+def event(index, kind="read", operation="roles", **kwargs):
+    return {"id": f"e{index}", "run_id": "r1", "occurred_at": "2026-12-17T00:00:00Z",
+            "kind": kind, "operation": operation,
+            "fingerprint": hashlib.sha256(b"public fixture metadata").hexdigest(), **kwargs}
+
+
+def test_review_deduplicates_backlog_and_exempts_safety_reads():
+    rows = ([event(i) for i in range(4)]
+            + [event(i + 10, "plan") for i in range(3)]
+            + [event(i + 20, "poll", state_hash="a" * 64) for i in range(5)]
+            + [event(i + 30, "document", operation=f"file{i}") for i in range(2)]
+            + [event(i + 40, "poll", "health", state_hash="a" * 64, safety_sample=True) for i in range(20)])
+    report = review_module.review(rows)
+    assert {item["rule"] for item in report["backlog"]} == {
+        "repeated_identical_read", "repeated_identical_plan", "polling_without_state_change", "duplicate_documentation"}
+    assert len(report["backlog"]) == 4
+    assert report == review_module.review(rows)
+    assert not report["auto_edits"] and report["model_calls"] == 0
+
+
+def test_review_reports_per_run_context_and_response_budgets():
+    report = review_module.review([event(1, "usage", response_bytes=70000,
+                                        context_tokens=50000, decision_calls=7, summary_calls=9)])
+    assert len(report["backlog"]) == 4
+    assert all(item["observed"] > item["budget"] for item in report["backlog"])
+
+
+def test_review_does_not_flag_polling_with_intervening_state_changes():
+    rows = [event(i, "poll", state_hash=("a" if i % 2 else "b") * 64) for i in range(12)]
+    assert review_module.review(rows)["backlog"] == []
+
+
+@pytest.mark.parametrize("payload", [{"private_reasoning": "not accepted"},
+                                      {"prompt": "not accepted"}, {"fingerprint": "raw text"}])
+def test_review_refuses_private_or_content_payload_fields(payload):
+    with pytest.raises(ValueError):
+        review_module.review([event(1) | payload])
+
+
+def test_review_input_bounds_and_duplicate_ids_are_enforced(tmp_path):
+    path = tmp_path / "audit.jsonl"
+    path.write_text(json.dumps(event(1)) + "\n" + json.dumps(event(2)) + "\n")
+    with pytest.raises(ValueError, match="bounded"):
+        review_module.load_events(path, max_events=1)
+    with pytest.raises(ValueError, match="duplicate"):
+        review_module.review([event(1), event(1)])
+
+
+def test_fixture_benchmark_removes_model_bookkeeping_without_removing_safety_samples():
+    result = benchmark()
+    assert result["baseline"]["decision_calls"] == result["baseline"]["summary_calls"] == 151
+    assert result["automated"] == {"decision_calls": 0, "summary_calls": 1,
+                                   "safety_samples": 151, "fresh_safety_samples": 151, "elapsed_s": 30.}
+    assert result["safety_samples_removed"] == result["network_calls"] == result["camera_owners_created"] == 0

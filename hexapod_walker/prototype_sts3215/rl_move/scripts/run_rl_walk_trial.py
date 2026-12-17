@@ -37,6 +37,7 @@ import numpy as np
 from hexapod_core.joint_frame import FRAME_ROBOT_ABS, JOINT_CONTRACT
 from rl_move.deployed_policy import WALK_OBS_DIMS, WALK_PHASE_OBS_DIMS
 from rl_move.np_policy import ARCH_DUAL_GRU, MODE_ONEHOT_ORDER
+from rl_move.scripts.experiment_run import RunJournal, actual_policies
 
 
 DIRECTIONS = {
@@ -92,7 +93,7 @@ def single_job_request(args: argparse.Namespace) -> tuple[str, dict] | None:
                 "--measured-walk-entry-version 2) and --duration-s 3; "
                 "walk speed must be finite in (0, 0.08] m/s; stand/lower retain "
                 "--speed-m-s 0.08 and use their artifact's evaluated duration")
-    if args.job in (None, "observe"):
+    if args.job in (None, "observe", "assess"):
         return None
     body: dict = {"learned": True}
     if args.job == "walk":
@@ -424,6 +425,74 @@ class JobHealthGuard:
                 "roll_deg": roll, "pitch_deg": pitch, "live": 18 - len(missing)}
 
 
+def read_only_assessment(read_feedback, read_robot, assert_live, guard, *,
+                         duration_s=30.0, record=lambda *_: None, clock=time) -> dict:
+    """Observe for elapsed wall time. Never issue a command or authorize recovery.
+
+    An active worker is refused, including one that starts during assessment.
+    Every scheduled feedback read still passes through the existing health guard;
+    duplicates cannot vote, and sample count never substitutes for elapsed time.
+    """
+    if not math.isfinite(duration_s) or not 30.0 <= duration_s <= 120.0:
+        raise ValueError("assessment duration must be finite and in [30, 120] seconds")
+    def require_stopped():
+        robot = read_robot()
+        demo = robot.get("demo") if isinstance(robot, dict) else None
+        if not isinstance(demo, dict) or demo.get("running") is not False:
+            raise RuntimeError("read-only assessment requires a verified stopped worker; no command sent")
+    require_stopped()
+    started = clock.monotonic()
+    samples = fresh = invalid = healthy_streak = 0
+    source_start = source_end = None
+    faults: set[str] = set()
+    camera_errors: set[str] = set()
+    while True:
+        require_stopped()
+        try:
+            assert_live()
+        except Exception as error:
+            if len(camera_errors) < 8:
+                camera_errors.add(str(error)[:200])
+        try:
+            feedback = read_feedback()
+        except Exception as error:
+            feedback = {"ok": False, "error": str(error)}
+        samples += 1
+        prior_stamp = guard.last_stamp
+        observation = None
+        try:
+            observation = guard.observe(feedback, clock.time())
+        except ConfirmedHealthTrip as error:
+            faults.update(str(error).split("; "))
+            observation = {"t_unix": guard.last_stamp, "healthy": False,
+                           "faults": str(error).split("; ")}
+        except TelemetryLost:
+            pass  # complete the elapsed observation window; never turn off support
+        if guard.last_stamp > prior_stamp:
+            fresh += 1
+            source_start = guard.last_stamp if source_start is None else source_start
+            source_end = guard.last_stamp
+            healthy_streak = healthy_streak + 1 if observation and observation["healthy"] else 0
+        elif guard.failures:
+            invalid += 1
+            healthy_streak = 0
+        record(feedback, observation)
+        elapsed = clock.monotonic() - started
+        if elapsed >= duration_s:
+            break
+        clock.sleep(min(0.2, duration_s - elapsed))
+    return {"elapsed_s": elapsed, "required_elapsed_s": duration_s,
+            "safety_samples": samples, "fresh_safety_samples": fresh,
+            "invalid_samples": invalid, "first_source_unix_s": source_start,
+            "last_source_unix_s": source_end,
+            "source_span_s": source_end - source_start if source_start is not None else None,
+            "final_healthy_streak": healthy_streak, "confirmed_faults": sorted(faults),
+            "camera_errors": sorted(camera_errors),
+            "status": ("fault_observed" if faults else "evidence_incomplete"
+                       if invalid or camera_errors or healthy_streak < 3 else "observed_healthy"),
+            "read_only": True, "motion_authority": False}
+
+
 class Trial:
     def __init__(self, args: argparse.Namespace, output_dir: Path) -> None:
         self.args = args
@@ -434,6 +503,12 @@ class Trial:
         self.motion_started = False
         self.completed = False
         self.results: list[dict[str, Any]] = []
+        self.journal = RunJournal(
+            output_dir, run_id=getattr(args, "run_id", None) or output_dir.name,
+            campaign_id=getattr(args, "campaign_id", None),
+            robot_id=getattr(args, "robot_id", None),
+            code_commit=getattr(args, "code_commit", None),
+            outbox=getattr(args, "labbook_outbox", None))
         self.communication_capture: dict[str, Any] = {
             "artifacts": [], "errors": [], "markers": {},
         }
@@ -503,13 +578,24 @@ class Trial:
         """One explicit learned job, or attach-only recovery supervision.
 
         No automatic stand, lower, zero, policy selection, or retries. The
-        operator owns posture recovery and the thirty-second assessment.
+        operator owns posture recovery. ``--job assess`` automates only the
+        elapsed thirty-second read-only evidence collection.
         """
         job_request = single_job_request(self.args)
         self.phase = f"job_{self.args.job}"
         guard = JobHealthGuard(temp_c=self.args.temp_trip_c,
                                current_a=self.args.job_current_a,
                                tilt_deg=self.args.job_tilt_deg)
+        if self.args.job == "assess":
+            self.event("assessment_started", {"required_elapsed_s": self.args.assessment_s})
+            assessment = read_only_assessment(
+                lambda: self.request("/api/feedback"), lambda: self.request("/api/robot"),
+                self.recorder.assert_live, guard, duration_s=self.args.assessment_s,
+                record=self.record_observation)
+            self.results.append({"phase": self.phase, "assessment": assessment})
+            self.event("assessment_complete", assessment)
+            self.completed = True
+            return
         last_robot: dict = {}
         observed_running = False
         state_failures = 0
@@ -525,7 +611,7 @@ class Trial:
             if self.args.job == "observe":
                 self.motion_started = active
             first = self.request("/api/feedback")
-            initial = guard.observe(first, time.time())
+            initial = self.observe_feedback(guard, first)
             raw_file.write(json.dumps({"received": time.time(), "feedback": first}) + "\n")
             raw_file.flush()
             if initial is None or not initial["healthy"]:
@@ -556,7 +642,7 @@ class Trial:
                     feedback = {"ok": False, "error": str(error)}
                 raw_file.write(json.dumps({"received": time.time(), "feedback": feedback}) + "\n")
                 raw_file.flush()
-                observation = guard.observe(feedback, time.time())
+                observation = self.observe_feedback(guard, feedback)
                 try:
                     robot = self.request("/api/robot")
                     if not isinstance(robot, dict) or not isinstance(robot.get("demo"), dict):
@@ -606,17 +692,76 @@ class Trial:
     def event(self, name: str, detail: Any = "") -> None:
         elapsed = time.monotonic() - self.started
         clean = detail if isinstance(detail, str) else json.dumps(detail, sort_keys=True)
-        self.events.writerow([
-            round(time.time(), 6), round(elapsed, 3), self.phase, name, clean,
-        ])
-        self.events_file.flush()
-        print(f"[{elapsed:7.2f}s] {self.phase} {name}: {clean}", flush=True)
+        try:
+            self.events.writerow([
+                round(time.time(), 6), round(elapsed, 3), self.phase, name, clean,
+            ])
+            self.events_file.flush()
+        except Exception as error:
+            if getattr(self, "journal", None):
+                self.journal.error(error)
+            else:
+                print(f"EVENT_LOG_ERROR: {error}", flush=True)
+        lifecycle = {"run_started", "job_request", "job_start", "job_terminal",
+                     "assessment_started", "assessment_complete", "trial_complete",
+                     "trial_error", "failure_pause_holding_stationary_pose", "EMERGENCY_STOP"}
+        if name in lifecycle and getattr(self, "journal", None):
+            policies = actual_policies(self.results, self.output_dir)
+            policy_id = (policies[-1]["name"] or policies[-1]["file"]) if policies else None
+            self.journal.lifecycle(name, occurred_unix_s=time.time(), phase=self.phase,
+                status="failed" if name in ("trial_error", "EMERGENCY_STOP") else "incomplete",
+                summary=clean, policy_id=policy_id)
+        # High-rate drive evidence stays in events.csv; unchanged per-sample
+        # dumps are not decision-boundary summaries for an external operator.
+        journal = getattr(self, "journal", None)
+        if name == "drive_live":
+            if journal:
+                journal.usage["suppressed_live_summaries"] += 1
+            return
+        display = clean if len(clean) <= 1000 else clean[:1000] + "… [full detail: events.csv]"
+        line = f"[{elapsed:7.2f}s] {self.phase} {name}: {display}"
+        if journal:
+            journal.usage["stdout_bytes"] += len(line.encode()) + 1
+            journal.audit_event("checkpoint", name, payload=detail,
+                                response_bytes=len(line.encode()) + 1)
+        try:
+            print(line, flush=True)
+        except OSError as error:
+            if journal:
+                journal.error(error)
+
+    def record_observation(self, feedback, observation) -> None:
+        if getattr(self, "journal", None):
+            self.journal.observation(feedback, observation)
+
+    def observe_feedback(self, guard, feedback):
+        observation = None
+        try:
+            observation = guard.observe(feedback, time.time())
+            return observation
+        except ConfirmedHealthTrip as error:
+            observation = {"t_unix": guard.last_stamp, "healthy": False,
+                           "faults": str(error).split("; ")}
+            raise
+        finally:
+            self.record_observation(feedback, observation)
 
     def request(self, path: str, body: dict[str, Any] | None = None) -> Any:
-        return _request(
-            self.base, path, json_body=body,
-            timeout=8.0 if body is not None else 5.0,
-        )
+        journal = getattr(self, "journal", None)
+        if journal:
+            journal.usage["http_reads" if body is None else "http_writes"] += 1
+        try:
+            result = _request(
+                self.base, path, json_body=body,
+                timeout=8.0 if body is not None else 5.0,
+            )
+        except Exception:
+            if journal:
+                journal.usage["http_request_errors"] += 1
+            raise
+        if journal:
+            journal.response(path, body, result)
+        return result
 
     def communication_mark(self, label: str) -> dict[str, Any]:
         """Annotate the existing passive recorder without touching the bus."""
@@ -1569,12 +1714,8 @@ class Trial:
         self.completed = True
 
     def write_summary(self, *, error: str | None = None) -> None:
-        policy_error: str | None = None
-        try:
-            policy = self.request("/api/rl/policy")
-        except Exception as issue:
-            policy = None
-            policy_error = str(issue)
+        policy_issues = []
+        policies = actual_policies(self.results, self.output_dir, issues=policy_issues)
         execution_ok = error is None and self.completed
         engaged_durations = [
             float(result["actual_engaged_duration_s"])
@@ -1611,8 +1752,10 @@ class Trial:
                 ),
             },
             "error": error,
-            "policy": policy,
-            "policy_read_error": policy_error,
+            "policy": policies or None,
+            "policy_identity_status": "controller_evidence" if policies else "unknown",
+            "policy_identity_issues": policy_issues,
+            "policy_read_error": None,
             "requested_phases": self.args.phases,
             "speed_m_s": self.args.speed_m_s,
             "duration_s": self.args.duration_s,
@@ -1626,6 +1769,7 @@ class Trial:
                 self.args, "joystick_start_phase", None),
             "results": self.results,
             "communication_capture": getattr(self, "communication_capture", {}),
+            "run_checkpoint": self.journal.snapshot() if getattr(self, "journal", None) else None,
             "artifacts": {
                 "video": "camera_raw.mp4",
                 "camera_timestamps": "camera_timestamps.csv",
@@ -1660,7 +1804,16 @@ def main() -> int:
         help="roll/pitch trip for --learned-rise (robot clamps to 5..30 deg)",
     )
     parser.add_argument("--output-dir", type=Path, required=True)
-    parser.add_argument("--job", choices=("stand", "lower", "walk", "observe"),
+    parser.add_argument("--run-id", help="stable identity for this execution, not a resume command")
+    parser.add_argument("--campaign-id")
+    parser.add_argument("--robot-id", help="explicit robot identity; not inferred from its IP")
+    parser.add_argument("--code-commit", help="known deployed code revision; not inferred from host HEAD")
+    parser.add_argument("--labbook-outbox", type=Path,
+                        help="optional durable local lifecycle event queue; independent ingestion")
+    parser.add_argument("--efficiency-audit", type=Path,
+                        help="optional bounded public execution metadata merged into the automatic offline post-run review")
+    parser.add_argument("--assessment-s", type=float, default=30.0)
+    parser.add_argument("--job", choices=("stand", "lower", "walk", "observe", "assess"),
                         help="one learned job, or attach-only observation; no automatic posture transitions")
     parser.add_argument(
         "--recover-from-present", action="store_true",
@@ -1742,6 +1895,8 @@ def main() -> int:
         single_job_request(args)
     except ValueError as issue:
         parser.error(str(issue))
+    if not math.isfinite(args.assessment_s) or not 30 <= args.assessment_s <= 120:
+        parser.error("--assessment-s must be finite and in [30, 120]")
     if args.velocity_filter_alpha is not None:
         if (not math.isfinite(args.velocity_filter_alpha)
                 or not 0.0 <= args.velocity_filter_alpha <= 1.0):
@@ -1770,7 +1925,9 @@ def main() -> int:
     trial = Trial(args, output_dir)
     error: str | None = None
     try:
-        trial.start_communication_capture()
+        trial.event("run_started", {"job": args.job})
+        if args.job != "assess":
+            trial.start_communication_capture()
         trial.recorder.start()
         trial.event("recorder_ready")
         if args.job:
@@ -1844,7 +2001,14 @@ def main() -> int:
         trial.event("recorder_stopped", {
             "frames": trial.recorder.frames, "error": trial.recorder.error,
         })
-        trial.collect_communication_capture()
+        if args.job != "assess":
+            trial.collect_communication_capture()
+        trial.journal.usage["summary_calls"] += 1
+        trial.journal.audit_event("usage", "final_summary", summary_calls=1)
+        trial.journal.review(args.efficiency_audit)
+        trial.journal.lifecycle("run_finished", occurred_unix_s=time.time(), phase=trial.phase,
+            status="completed" if error is None and trial.completed else "failed",
+            summary=error or "Requested runner sequence completed; physical success requires evidence review.")
         try:
             trial.write_summary(error=error)
         finally:

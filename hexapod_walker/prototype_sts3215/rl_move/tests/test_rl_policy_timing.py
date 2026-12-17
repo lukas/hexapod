@@ -242,7 +242,7 @@ def test_persistent_drive_uses_combined_snapshot_every_policy_tick(
                         lambda *_a, **_kw: (np.zeros(18), ""))
     monkeypatch.setattr(rl_policy, "_probe_async_transport",
                         lambda _bus: {"async_capable": True})
-    monkeypatch.setattr(rl_policy, "_set_weight_bearing_torque", lambda _bus: None)
+    monkeypatch.setattr(rl_policy, "_set_weight_bearing_torque", lambda _bus, _limit: None)
     monkeypatch.setattr(rl_policy, "_arm_present_pose",
                         lambda *_args, **_kwargs: None)
     monkeypatch.setattr(rl_policy, "_refresh_verified_start_pose",

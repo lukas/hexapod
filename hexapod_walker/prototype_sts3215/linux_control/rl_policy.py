@@ -2116,8 +2116,8 @@ def _stream_target_async(bus, sampler: _AsyncSnapshotSampler,
 
 
 
-def _set_weight_bearing_torque(bus) -> None:
-    """Best-effort full torque limit; enabling belongs after the hold write."""
+def _set_weight_bearing_torque(bus, limit: int | None = None) -> None:
+    """Requested limit, defaulting to RL full torque; never enables torque."""
     if bus is None:
         return
     from hexapod_core.joint_frame import servo_id as _sid_for_joint
@@ -2127,14 +2127,16 @@ def _set_weight_bearing_torque(bus) -> None:
             try:
                 pkt.write2ByteTxRx(
                     _sid_for_joint(joint), ADDR_TORQUE_LIMIT,
-                    RL_HOLD_TORQUE_LIMIT)
+                    RL_HOLD_TORQUE_LIMIT if limit is None else limit)
             except Exception:
                 pass
 
 
 def _arm_present_pose(bus, drive, est, *, write_speed: int,
                       write_acc: int, abort_check, status: str,
-                      initial_hold_entry: dict | None = None):
+                      initial_hold_entry: dict | None = None,
+                      torque_limit: int | None = None,
+                      require_held_if_armed: bool = False):
     """Keep proven loaded goals, otherwise preload measured goals before TA1."""
     from motor_setup.feetech_bus import robot_pose_to_raw_degrees
 
@@ -2142,7 +2144,7 @@ def _arm_present_pose(bus, drive, est, *, write_speed: int,
         drive.gait.stop()
         if abort_check():
             raise RuntimeError("aborted before arm")
-        _set_weight_bearing_torque(bus)
+        _set_weight_bearing_torque(bus, torque_limit)
         state = est.update(want_full_feedback=True)
         if (state is None or not state.bus_ok or not state.imu_ok
                 or not _AsyncSnapshotSampler._source_full_feedback_complete(state)
@@ -2171,6 +2173,10 @@ def _arm_present_pose(bus, drive, est, *, write_speed: int,
             raise RuntimeError("aborted before arm")
         hold_reader = getattr(bus, "acknowledged_hold", None)
         hold = hold_reader() if hold_reader is not None else None
+        if abort_check():
+            raise RuntimeError("aborted during hold admission")
+        if require_held_if_armed and drive.armed and hold is None:
+            raise RuntimeError("armed pose requires verified held command provenance")
         if initial_hold_entry is not None:
             error = _measured_initial_hold_error(
                 initial_hold_entry,

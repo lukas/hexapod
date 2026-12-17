@@ -9,6 +9,7 @@ import numpy as np
 import pytest
 
 import inplace_demos
+from api import core
 from rl_move import robot_state
 from hexapod_core.joint_frame import SERVO_IDS
 from api.core import CoreApi
@@ -23,6 +24,8 @@ class _Bus:
         self.hold_reads = 0
         self.preloaded = None
         self.fail_preload = False
+        self.pkt = SimpleNamespace(write2ByteTxRx=lambda *a: (0, 0, 0))
+        self.scs = SimpleNamespace(COMM_SUCCESS=0)
 
     def acknowledged_hold(self):
         self.hold_reads += 1
@@ -52,6 +55,7 @@ class _Bus:
 def rig(monkeypatch, tmp_path):
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("HEXAPOD_MODEL_FAMILY", "hexapod2")
+    monkeypatch.setattr(core.socket, 'gethostname', lambda: 'hexapod2.local')
     bus = _Bus()
     drive = SimpleNamespace(
         bus=bus, dry_run=False, armed=True, mode="idle", status="ready",
@@ -61,9 +65,6 @@ def rig(monkeypatch, tmp_path):
     monkeypatch.setattr(api, "_delta_vs_present", lambda _q: (1.0, 1),
                         raising=False)
     monkeypatch.setattr(api, "robot_state", lambda: {"armed": drive.armed})
-    monkeypatch.setattr(inplace_demos, "_live_robot_ids", lambda _b: set(range(1, 19)))
-    monkeypatch.setattr(inplace_demos, "_set_torque_limit", lambda *_a: None)
-    monkeypatch.setattr(inplace_demos, "_enable_torque", lambda *_a: None)
     monkeypatch.setattr(inplace_demos, "_limp_all",
                         lambda b, _live: b.enable_all_torque(False))
     state = SimpleNamespace(
@@ -93,7 +94,8 @@ def _fail(*_a, **_kw):
 
 @pytest.mark.parametrize("armed", [False, True])
 @pytest.mark.parametrize("torque", [150, 300, 450])
-def test_pose_preloads_before_torque_or_preserves_loaded_ack(rig, monkeypatch, armed, torque):
+@pytest.mark.parametrize("ack", [(0, 0), (0, 0, 0)])
+def test_pose_preloads_before_torque_or_preserves_loaded_ack(rig, monkeypatch, armed, torque, ack):
     api, drive, bus, goal = rig
     drive.armed = armed
     if not armed:
@@ -101,8 +103,10 @@ def test_pose_preloads_before_torque_or_preserves_loaded_ack(rig, monkeypatch, a
     previous = bus.hold
     measured = np.rad2deg(bus.arm_state.joint_position).tolist()
     limits = []
-    bus.pkt = SimpleNamespace(write2ByteTxRx=lambda sid, reg, value:
-                              limits.append((sid, value)))
+    def torque_ack(sid, reg, value):
+        limits.append((sid, value))
+        return ack
+    bus.pkt = SimpleNamespace(write2ByteTxRx=torque_ack)
 
     def glide(b, q, **kw):
         assert drive.armed
@@ -148,6 +152,99 @@ def test_limp_pose_refuses_before_torque_on_bad_admission(rig, monkeypatch, faul
     assert result['torque_state'] == 'unverified'
     assert not any(call[0] in ('torque', 'target') for call in bus.calls)
     assert api._bus_hot == 0
+
+
+@pytest.mark.parametrize('armed', [False, True])
+@pytest.mark.parametrize('fault', ['exception', 'comm', 'device', 'missing', 'malformed', 'float_status',
+                                  'no_packet', 'no_status_contract'])
+def test_explicit_torque_limit_failure_cannot_arm_or_glide(rig, monkeypatch, armed, fault):
+    api, drive, bus, goal = rig
+    drive.armed = armed
+    if not armed:
+        bus.hold = None
+    before = bus.hold
+    writes = []
+    def write(sid, reg, value):
+        writes.append((sid, value))
+        if sid != SERVO_IDS[-1]:
+            return (0, 0, 0)
+        if fault == 'exception':
+            raise OSError('write failed')
+        return {'comm': (0, -1, 0), 'device': (0, 0, 4), 'missing': None,
+                'malformed': (0,), 'float_status': (0, 0.0, 0)}[fault]
+    if fault == 'no_packet':
+        bus.pkt = None
+    elif fault == 'no_status_contract':
+        bus.scs = SimpleNamespace()
+    else:
+        bus.pkt = SimpleNamespace(write2ByteTxRx=write)
+    monkeypatch.setattr(inplace_demos, 'ease_to_pose',
+                        lambda *a, **kw: pytest.fail('no glide after torque-limit failure'))
+    result = api.command_pose(goal, torque=300, limp_after=True)
+    assert not result['ok'] and not result['limped']
+    assert 'torque limit' in result['error']
+    assert bus.calls == [] and bus.arm_samples == 0 and bus.hold == before
+    assert drive.armed is armed and api._bus_hot == 0
+    if fault not in ('no_packet', 'no_status_contract'):
+        assert writes == [(sid, 300) for sid in SERVO_IDS]
+
+
+@pytest.mark.parametrize('leg_pose, message', [
+    ([0., -40., 120.], 'servo limits'),  # absolute tibia120 means hinge160
+    ([0., -40., 90.], 'hardware stops'),  # hinge130 is encoder-valid, mechanically unsafe
+    ([0., -52.01, 70.], 'hardware stops'),
+])
+def test_requested_pose_frame_and_stops_refuse_before_preemption(rig, monkeypatch, leg_pose, message):
+    api, drive, bus, goal = rig
+    goal[:3] = leg_pose
+    api._demo_thread = SimpleNamespace(is_alive=lambda: True)
+    monkeypatch.setattr(api, '_preempt_demo_thread',
+                        lambda **kw: pytest.fail('invalid target cannot preempt'), raising=False)
+    result = api.command_pose(goal, force=True)
+    assert not result['ok'] and message in result['error']
+    assert bus.calls == [] and bus.arm_samples == 0
+
+
+@pytest.mark.parametrize('leg_pose', [[0., 40., 160.], [0., -52., 73.], [0., 0., 125.]])
+def test_requested_pose_accepts_absolute_tibia_and_exact_physical_boundaries(rig, monkeypatch, leg_pose):
+    api, drive, bus, goal = rig
+    goal[:3] = leg_pose
+    seen = []
+    monkeypatch.setattr(inplace_demos, 'ease_to_pose',
+                        lambda b, q, **kw: seen.append(q) or True)
+    assert api.command_pose(goal, force=True)['ok']
+    assert seen == [goal]  # no clipped substitute
+
+
+def test_pose_raw_validation_uses_live_trims(rig):
+    api, drive, bus, goal = rig
+    bus.trims = [0.] * 18
+    bus.trims[2] = 1000.
+    result = api.command_pose(goal, force=True)
+    assert not result['ok'] and 'raw servo' in result['error']
+    assert bus.arm_samples == 0 and bus.calls == []
+
+
+def test_pose_uses_canonical_hostname_stops(rig, monkeypatch):
+    api, drive, bus, goal = rig
+    monkeypatch.setattr(core.socket, 'gethostname', lambda: 'hexapod1.local')
+    goal[:3] = [0., -60., 80.]  # allowed legacy envelope on this other hostname
+    monkeypatch.setattr(inplace_demos, 'ease_to_pose', lambda *a, **kw: True)
+    assert api.command_pose(goal, force=True)['ok']
+
+
+def test_physical_target_stops_do_not_clip_measured_limp_preload(rig, monkeypatch):
+    api, drive, bus, goal = rig
+    drive.armed = False
+    bus.hold = None
+    measured = [0., -53., 70.] * 6
+    bus.arm_state.joint_position = np.deg2rad(measured)
+    goal = [0., -52., 73.] * 6
+    monkeypatch.setattr(inplace_demos, 'ease_to_pose', lambda *a, **kw: True)
+    assert api.command_pose(goal)['ok']
+    assert bus.calls[0][0] == 'preload'
+    np.testing.assert_allclose(bus.calls[0][1], measured, rtol=0, atol=1e-12)
+    assert bus.calls[1] == ('torque', True)
 
 
 @pytest.mark.parametrize('gate', ['limits', 'nonfinite', 'delta', 'missing'])

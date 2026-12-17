@@ -2117,19 +2117,36 @@ def _stream_target_async(bus, sampler: _AsyncSnapshotSampler,
 
 
 def _set_weight_bearing_torque(bus, limit: int | None = None) -> None:
-    """Requested limit, defaulting to RL full torque; never enables torque."""
-    if bus is None:
-        return
+    """Explicit limits require every ACK; the default RL setup is best effort."""
     from hexapod_core.joint_frame import servo_id as _sid_for_joint
     pkt = getattr(bus, "pkt", None)
-    if pkt is not None:
-        for joint in range(N_JOINTS):
-            try:
-                pkt.write2ByteTxRx(
-                    _sid_for_joint(joint), ADDR_TORQUE_LIMIT,
-                    RL_HOLD_TORQUE_LIMIT if limit is None else limit)
-            except Exception:
-                pass
+    if pkt is None:
+        if limit is not None:
+            raise RuntimeError("explicit torque limit requires a packet interface with write ACKs")
+        return
+    success = getattr(getattr(bus, "scs", None), "COMM_SUCCESS", None)
+    if limit is not None and type(success) is not int:
+        raise RuntimeError("explicit torque limit requires the bus COMM_SUCCESS contract")
+    for joint in range(N_JOINTS):
+        sid = _sid_for_joint(joint)
+        try:
+            reply = pkt.write2ByteTxRx(
+                sid, ADDR_TORQUE_LIMIT,
+                RL_HOLD_TORQUE_LIMIT if limit is None else limit)
+            if limit is not None:
+                # MCU packet: (data, comm, error); vendored scservo SDK:
+                # (comm, error). Neither an absent nor malformed ACK passes.
+                if not isinstance(reply, tuple) or len(reply) not in (2, 3):
+                    raise RuntimeError(f"malformed write ACK {reply!r}")
+                comm, error = reply[-2:]
+                if type(comm) is not int or type(error) is not int:
+                    raise RuntimeError(f"malformed write status {reply!r}")
+                if comm != success or error != 0:
+                    raise RuntimeError(f"comm={comm}, device_error={error}")
+        except Exception as error:
+            if limit is not None:
+                raise RuntimeError(
+                    f"torque limit {limit} not acknowledged by servo {sid}: {error}") from error
 
 
 def _arm_present_pose(bus, drive, est, *, write_speed: int,

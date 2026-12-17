@@ -5,6 +5,8 @@ mixed into ``bench_api.BenchAPI``. Route/JSON shapes are unchanged.
 """
 from __future__ import annotations
 
+import socket
+
 from .common import *  # noqa: F401,F403
 from async_bus_guard import bus_quarantine_status, recover_bus_quarantine
 
@@ -885,7 +887,10 @@ class CoreApi:
                 CurrentPeakTracker, _limp_all, ease_to_pose,
             )
             from drive_controller import MAX_SAFE_DELTA_DEG
-            from motor_setup.feetech_bus import DEFAULT_ACC, DEFAULT_SPEED
+            from motor_setup.feetech_bus import (
+                DEFAULT_ACC, DEFAULT_SPEED, robot_pose_to_raw_degrees,
+            )
+            from hexapod_core.hardware_envelope import clip_robot_abs, stops_for
             from rl_policy import _arm_present_pose
             from rl_move.robot_state import RAD2DEG, RobotStateEstimator
         except ImportError as e:
@@ -900,17 +905,18 @@ class CoreApi:
             label = str(label or "api_pose")[:80]
         except (TypeError, ValueError):
             return {"ok": False, "error": "bad pose command value"}
-        bad: list[dict] = []
-        for j, v in enumerate(goal):
-            if not math.isfinite(v):
-                bad.append({"joint": j, "error": "not finite"})
-                continue
-            lo, hi = joint_limits(j)
-            if v < lo or v > hi:
-                bad.append({"joint": j, "deg": v, "min": lo, "max": hi})
-        if bad:
-            return {"ok": False, "error": "pose outside joint limits",
-                    "bad": bad[:6]}
+        try:
+            robot_pose_to_raw_degrees(goal, getattr(self.drive.bus, "trims", None))
+        except ValueError as error:
+            return {"ok": False, "error": f"pose outside servo limits: {error}"}
+        stops = stops_for(socket.gethostname())
+        bounded = clip_robot_abs(goal, *stops)
+        if any(not math.isclose(q, bounded_q, rel_tol=0, abs_tol=1e-9)
+               for q, bounded_q in zip(goal, bounded)):
+            return {"ok": False, "error": "pose outside measured hardware stops",
+                    "hip_min_deg": stops[0], "knee_hinge_max_deg": stops[1]}
+        # The envelope comparison refuses an unsafe target; never command the
+        # clipped alternative, or clip the measured preload during arming.
         if self._demo_thread and self._demo_thread.is_alive():
             if not self._preempt_demo_thread(reason=f"→ {label}",
                                              timeout=5.0):

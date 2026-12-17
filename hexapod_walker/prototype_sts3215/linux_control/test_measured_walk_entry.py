@@ -1,0 +1,182 @@
+"""Measured walk entry keeps training observations separate from motor holds."""
+import json
+import time
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+
+import rl_policy as p
+from api.rl import RlApi
+from hexapod_core.joint_frame import walk_start_pose_degrees
+from rl_move.robot_state import RobotState
+
+
+@pytest.fixture
+def artifact(tmp_path, monkeypatch):
+    monkeypatch.setenv("HEXAPOD_MODEL_FAMILY", "sts3215")
+    entry = {"version": 1, "mode": "walk", "q_anchor_deg": [0, 22, 110] * 6,
+             "q_radius_deg": .5, "max_tilt_deg": 8.,
+             "command": {"vx": .08, "vy": 0., "duration_s": 3., "rot60": False},
+             "policy_contract": {"obs_dim": 75, "training_hz": 50.,
+                                 "write_speed": 400, "write_acc": 20,
+                                 "max_delta_q_deg": .75},
+             "source_policy_sha256": "a" * 64, "evaluation_sha256": "b" * 64}
+    meta = {"name": "mechanics fixture", "architecture": "mlp", "obs_dim": 75,
+            "act_dim": 18, "training_hz": 50., "control_hz": 50.,
+            "bus_write_speed": 400, "bus_write_acc": 20, "phase_hz": 1.,
+            "walk_speed_min_m_s": .08, "walk_speed_max_m_s": .12,
+            "joint_frame": p.FRAME_ROBOT_ABS, "joint_contract": p.JOINT_CONTRACT,
+            "safety": {"max_delta_q_deg": .75}, "measured_walk_entry": entry}
+    path = tmp_path / "evaluated.json"
+    path.write_text(json.dumps({"meta": meta}))
+    return path, meta, entry
+
+
+def state(entry, seq):
+    q = np.radians(entry["q_anchor_deg"])
+    return RobotState(timestamp=time.monotonic(), joint_position=q,
+        joint_velocity=np.zeros(18), commanded_position=q.copy(),
+        imu_roll=0., imu_pitch=0., imu_yaw=0., imu_gyro=np.zeros(3), imu_accel=np.array([0., 0., 1.]),
+        servo_current=np.full(18, .1), servo_load=np.full(18, 5.),
+        servo_temperature=np.full(18, 30.), bus_ok=True, imu_ok=True,
+        timing={"snapshot_seq": seq, "feedback_sample_seq": seq,
+                "feedback_sample_fresh": True, "pos_age_ms": 1., "imu_age_ms": 1.,
+                "full_feedback_complete": True, "full_feedback_count": 18,
+                "full_feedback_ids": list(range(18)), "full_feedback": True,
+                "feedback_complete": True, "feedback_valid_count": 18,
+                "feedback_valid_ids": list(range(18)), "feedback_missing_ids": []})
+
+
+def test_contract_and_normal_preflight(artifact, monkeypatch):
+    path, _, entry = artifact
+    assert p.measured_walk_entry(path) == entry
+    q = np.array(entry["q_anchor_deg"], dtype=float)
+    monkeypatch.setattr(p, "_read_q_deg", lambda _bus: (q, ""))
+    bus = SimpleNamespace(read_imu=lambda **kw: {"ax_g": 0., "ay_g": 0., "az_g": 1.})
+    assert p.preflight(bus, "walk")[2]["start_pose"] == "sim_walk_start"
+    assert p.preflight(bus, "walk", walk_entry=entry)[0]
+    q[2] += .51
+    assert p.preflight(bus, "walk")[0]
+    assert not p.preflight(bus, "walk", walk_entry=entry)[0]
+    assert not p.preflight(bus, "walk", walk_entry=entry, allow_step_stand=True)[0]
+
+
+@pytest.mark.parametrize("field,value", [("q_radius_deg", .51), ("max_tilt_deg", 9.),
+    ("q_anchor_deg", [0, -6, 100] * 6), ("evaluation_sha256", "missing")])
+def test_metadata_cannot_expand_entry(artifact, field, value):
+    path, meta, entry = artifact
+    entry[field] = value
+    path.write_text(json.dumps({"meta": meta}))
+    with pytest.raises(ValueError):
+        p.measured_walk_entry(path)
+
+
+@pytest.mark.parametrize("field,value", [("bus_write_speed", 4096), ("bus_write_acc", 1000),
+    ("control_hz", 100), ("architecture", "gru"), ("obs_dim", 93),
+    ("training_hz", 0), ("safety_max_delta_q_deg", -1)])
+def test_unmatched_or_clamped_motor_contract_refused(artifact, field, value):
+    path, meta, _ = artifact
+    meta[field] = value
+    path.write_text(json.dumps({"meta": meta}))
+    with pytest.raises(ValueError):
+        p.measured_walk_entry(path)
+
+
+@pytest.mark.parametrize("change", ["duplicate", "cached", "old", "missing_imu", "nan_tilt",
+                                    "missing_joint", "hot", "drift", "envelope"])
+def test_warmup_refuses_stale_unhealthy_or_moved_pose(artifact, change):
+    _, meta, entry = artifact
+    safety = p.SafetyLayer(p.load_config())
+    p._apply_policy_envelope(safety, SimpleNamespace(meta=meta), host="hexapod2")
+    previous, sampled = state(entry, 1), state(entry, 2)
+    assert not p._measured_walk_sample_error(sampled, previous, entry, safety)
+    if change == "duplicate": sampled.timing["snapshot_seq"] = 1
+    elif change == "cached": sampled.timing["feedback_sample_fresh"] = False
+    elif change == "old": sampled.timing["pos_age_ms"] = 2000.
+    elif change == "missing_imu": sampled.imu_ok = False
+    elif change == "nan_tilt": sampled.imu_pitch = float("nan")
+    elif change == "missing_joint": sampled.timing.update(feedback_complete=False,
+        full_feedback_complete=False, feedback_valid_count=17, full_feedback_count=17)
+    elif change == "hot": sampled.servo_temperature[2] = 100.
+    elif change == "drift": sampled.joint_position[2] += np.radians(.51)
+    elif change == "envelope": sampled.joint_position[1:3] = np.radians([-52., 100.])
+    assert p._measured_walk_sample_error(sampled, previous, entry, safety)
+
+
+def test_command_is_bounded_and_explicit(artifact):
+    _, _, entry = artifact
+    command = {**entry["command"], "turn": None}
+    assert not p._measured_walk_command_error(entry, **command)
+    for change in ({"duration_s": 4.}, {"vx": .12}, {"rot60": True},
+                   {"turn": "left"}, {"allow_step_stand": True}):
+        assert p._measured_walk_command_error(entry, **{**command, **change})
+
+
+def test_api_rejects_wrong_command_before_preempting_existing_drive(artifact, monkeypatch):
+    path, _, _ = artifact
+    api = RlApi()
+    api.drive = SimpleNamespace(bus=object(), dry_run=False)
+    api._demo_thread = SimpleNamespace(is_alive=lambda: True)
+    monkeypatch.setattr(api, "_bus_admission_error", lambda: None, raising=False)
+    monkeypatch.setattr(api, "_role_weights", lambda mode: path)
+    def forbidden(*args, **kwargs): raise AssertionError("invalid request touched active job")
+    monkeypatch.setattr(api, "_preempt_demo_thread", forbidden, raising=False)
+    monkeypatch.setattr(p, "preflight", forbidden)
+    result = api.rl_policy_move(mode="walk", recover_from_present=True,
+                               vx=.08, vy=.06, duration_s=3., rot60=False)
+    assert not result["ok"] and "exact evaluated command" in result["error"]
+
+
+@pytest.mark.parametrize("drift", [False, True])
+def test_runner_holds_actual_pose_and_preserves_canonical_observations(artifact, monkeypatch, drift):
+    path, meta, entry = artifact
+    writes, streams, nominals = [], [], []
+    initial = state(entry, 1)
+    class Estimator:
+        seq = 1
+        def set_commanded(self, q): pass
+        def reset_episode_filters(self): pass
+        def update(self, want_full_feedback=False):
+            self.seq += 1
+            s = state(entry, self.seq)
+            if drift and self.seq == 4: s.joint_position[2] += np.radians(1.)
+            return s
+    est = Estimator()
+    policy = SimpleNamespace(meta=meta, act=lambda obs: np.zeros(18))
+    bus = SimpleNamespace(write_all=lambda q, **kw: writes.append(np.array(q)))
+    drive = SimpleNamespace(bus=bus, dry_run=False)
+    debug = SimpleNamespace(name="fixture.jsonl", event=lambda *a, **kw: None,
+                            attach=lambda r: None, close=lambda r: None)
+    log = SimpleNamespace(tick=lambda *a, **kw: None, close=lambda r: "fixture.csv")
+    monkeypatch.setattr(p, "NumpyPolicy", lambda path: policy)
+    monkeypatch.setattr(p, "RobotStateEstimator", lambda *a: est)
+    monkeypatch.setattr(p, "_RunDebug", lambda *a: debug)
+    monkeypatch.setattr(p, "_EpisodeLog", lambda *a, **kw: log)
+    monkeypatch.setattr(p, "preflight", lambda *a, **kw: (True, "", {"start_pose": "evaluated_measured_walk"}))
+    monkeypatch.setattr(p, "_probe_async_transport", lambda bus: {"async_capable": True})
+    monkeypatch.setattr(p, "_arm_present_pose", lambda *a, **kw: initial)
+    def forbidden(*a, **kw): raise AssertionError("scripted start must not run")
+    monkeypatch.setattr(p, "_refresh_verified_start_pose", forbidden)
+    monkeypatch.setattr(p, "tripod_replant", forbidden)
+    original_obs = p.build_obs
+    def obs(cfg, s, q_nom, *a, **kw):
+        nominals.append(q_nom.copy())
+        return original_obs(cfg, s, q_nom, *a, **kw)
+    monkeypatch.setattr(p, "build_obs", obs)
+    def stream(bus, est, q_from, q_to, **kw):
+        streams.append((q_from.copy(), q_to.copy()))
+        return (state(entry, 6), kw["t_next"], 0, "aborted", 0, 0, {})
+    monkeypatch.setattr(p, "_stream_target", stream)
+    monkeypatch.setattr(p.time, "sleep", lambda seconds: None)
+    result = p._run_policy_move_impl(drive, "walk", weights_path=path,
+        recover_from_present=True, vx=.08, vy=0., duration_s=3., rot60=False)
+    assert result["held_pose"]
+    assert np.allclose(writes, [entry["q_anchor_deg"]])
+    if drift:
+        assert not streams and not nominals
+        assert "drifted" in result["error"]
+    else:
+        assert np.allclose(nominals[0], np.radians(walk_start_pose_degrees()))
+        assert np.allclose(streams[0][0], initial.joint_position)
+        assert np.max(np.abs(streams[0][1] - streams[0][0])) <= np.radians(.75) + 1e-12

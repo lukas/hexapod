@@ -6,6 +6,11 @@ drive API with translation-only heartbeats; it never sends yaw. A
 normal trial starts from verified logical zero, runs the known STEP transition
 to the simulator walk-ready pose, records each policy episode, then performs a
 planned STEP lower and limps. Robot-side policy guards remain authoritative.
+
+``--job stand|lower|walk --recover-from-present`` explicitly requests the
+selected role's evaluated measured-entry path, with no automatic transition.
+Measured walk is limited to forward 0.08 m/s for 3 s without rot60; the
+controller must admit the selected artifact's exact pose and command contract.
 """
 from __future__ import annotations
 
@@ -49,6 +54,44 @@ JOYSTICK_RESPONSE_SEQUENCE = (
     ("gentle_right_arc", 3.0, 0.08, 0.0, -0.2),
     ("release_after_right_arc", 2.0, 0.0, 0.0, 0.0),
 )
+
+
+def single_job_request(args: argparse.Namespace) -> tuple[str, dict] | None:
+    """Build an explicit job request without reads, motion, or start fallbacks."""
+    measured = args.recover_from_present
+    if measured:
+        if args.job not in ("stand", "lower", "walk"):
+            raise ValueError("--recover-from-present requires --job stand, lower, or walk")
+        conflicts = [flag for flag in (
+            "learned_rise", "resume_walk_ready", "acquire_current", "tuck_recovery",
+            "keep_current_walk_ready", "joystick_response", "joystick_start_phase",
+        ) if getattr(args, flag)]
+        if (conflicts or args.walk_transport != "timed"
+                or args.velocity_filter_alpha is not None
+                or args.learned_rise_tilt_trip_deg != 8.0
+                or args.course_segment_s != 2.0):
+            raise ValueError(
+                "--recover-from-present cannot combine with posture transitions, "
+                "drive/joystick options, filter overrides, or rise/course overrides")
+        if (args.phases != ["forward"] or args.speed_m_s != 0.08
+                or args.duration_s != 3.0):
+            raise ValueError(
+                "--recover-from-present requires --phases forward --speed-m-s 0.08 "
+                "--duration-s 3; stand/lower use their artifact's evaluated duration")
+    if args.job in (None, "observe"):
+        return None
+    body: dict = {"learned": True}
+    if args.job == "walk":
+        if len(args.phases) != 1 or args.phases[0] not in DIRECTIONS:
+            raise ValueError("--job walk requires one directional --phases value")
+        vx, vy = DIRECTIONS[args.phases[0]]
+        body = {"vx": vx * args.speed_m_s, "vy": vy * args.speed_m_s,
+                "duration_s": args.duration_s}
+        if measured:
+            body["rot60"] = False
+    if measured:
+        body["recover_from_present"] = True
+    return f"/api/rl/{args.job}", body
 
 
 def _request(
@@ -423,6 +466,7 @@ class Trial:
         No automatic stand, lower, zero, policy selection, or retries. The
         operator owns posture recovery and the thirty-second assessment.
         """
+        job_request = single_job_request(self.args)
         self.phase = f"job_{self.args.job}"
         guard = JobHealthGuard(temp_c=self.args.temp_trip_c,
                                current_a=self.args.job_current_a,
@@ -447,14 +491,10 @@ class Trial:
             if self.args.job != "observe":
                 if active:
                     raise RuntimeError("a job is already running; use --job observe")
-                body: dict = {"learned": True}
-                if self.args.job == "walk":
-                    vx, vy = DIRECTIONS[self.args.phases[0]]
-                    body = {"vx": vx * self.args.speed_m_s,
-                            "vy": vy * self.args.speed_m_s,
-                            "duration_s": self.args.duration_s}
+                path, body = job_request
+                self.event("job_request", {"path": path, "body": body})
                 self.motion_started = True  # a timed-out POST may still start
-                response = self.request(f"/api/rl/{self.args.job}", body)
+                response = self.request(path, body)
                 self.event("job_start", response)
                 if not isinstance(response, dict) or not response.get("ok"):
                     self.motion_started = False
@@ -1580,6 +1620,12 @@ def main() -> int:
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--job", choices=("stand", "lower", "walk", "observe"),
                         help="one learned job, or attach-only observation; no automatic posture transitions")
+    parser.add_argument(
+        "--recover-from-present", action="store_true",
+        help=("with --job stand/lower/walk, request the selected artifact's evaluated "
+              "measured entry; walk requires forward 0.08 m/s for 3 s, rot60=false; "
+              "stand/lower duration comes from artifact metadata"),
+    )
     parser.add_argument("--job-timeout-s", type=float, default=60.0)
     parser.add_argument("--job-current-a", type=float, default=2.4)
     parser.add_argument("--job-tilt-deg", type=float, default=30.0)
@@ -1643,8 +1689,10 @@ def main() -> int:
         parser.error("--job-timeout-s must be in [5, 180]")
     if not 0.5 <= args.job_current_a <= 3.0 or not 5.0 <= args.job_tilt_deg <= 30.0:
         parser.error("job guards require current [0.5, 3] A and tilt [5, 30] degrees")
-    if args.job == "walk" and (len(args.phases) != 1 or args.phases[0] not in DIRECTIONS):
-        parser.error("--job walk requires one directional --phases value")
+    try:
+        single_job_request(args)
+    except ValueError as issue:
+        parser.error(str(issue))
     if args.velocity_filter_alpha is not None:
         if (not math.isfinite(args.velocity_filter_alpha)
                 or not 0.0 <= args.velocity_filter_alpha <= 1.0):

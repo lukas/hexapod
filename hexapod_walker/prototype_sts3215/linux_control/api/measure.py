@@ -54,7 +54,7 @@ class MeasureApi:
                           "meas_*.csv} rl_move/hardware_traces/")}
 
     def _meas_telemetry(self, stamp: str, seconds: float,
-                        stop_early=None) -> dict:
+                        stop_early=None, sample_feedback=None) -> dict:
         """Sample rl_feedback at ~3 Hz for `seconds` into CSVs.
 
         Returns aggregates (per-joint mean current, bus totals, tilt
@@ -94,7 +94,7 @@ class MeasureApi:
                 if stop_early is not None and stop_early():
                     break
                 t0 = time.monotonic()
-                fb = self.rl_feedback()
+                fb = sample_feedback() if sample_feedback is not None else self.rl_feedback()
                 if fb.get("ok"):
                     t = fb.get("t_unix")
                     joints = fb.get("joints") or []
@@ -298,10 +298,10 @@ class MeasureApi:
 
     def measure_hold(self, *, label: str = "planted",
                      duration_s: float = 30.0) -> dict:
-        """Static holding-current measurement (NO commanded motion).
+        """Static holding-current measurement at the current posture.
 
-        Torques on and HOLDS the PRESENT pose (never yanks), then logs
-        per-servo currents for duration_s and saves the record
+        Preloads the measured pose before enabling, or preserves verified
+        loaded targets, then logs per-servo currents and saves the record
         immediately. Run once with the feet planted ("planted") and
         once with the robot propped so the feet hang free ("hover") —
         the delta is the load-dependent current the sim's effort
@@ -336,17 +336,45 @@ class MeasureApi:
                          "stamp": stamp, "planned_s": secs}
             try:
                 self._bus_hot_begin()
-                # Hold the PRESENT pose: same never-yank arm sequence
-                # the RL runner uses.
-                with d._lock:
-                    d.mode = "demo"
-                    d.gait.stop()
-                    if not d.armed:
-                        d._torque_all(True)
-                        d.armed = True
-                    d._hold_here()
+                from rl_policy import (_arm_present_pose, _AsyncSnapshotSampler,
+                                       RobotStateEstimator, load_config, RAD2DEG,
+                                       DRIVE_ASYNC_STATE_MAX_AGE_S)
+                est = RobotStateEstimator(d.bus, load_config())
+                state = _arm_present_pose(
+                    d.bus, d, est, write_speed=250, write_acc=30,
+                    abort_check=lambda: self._demo_abort.is_set() or gen != self._demo_gen,
+                    status=title)
+                rec["initial_hold"] = (state.timing.get("arm_hold") or {
+                    "source": "measured_preload",
+                    "goal_deg": (state.joint_position * RAD2DEG).tolist()})
+                last_snapshot_seq = state.timing.get("snapshot_seq")
+
+                def sample_feedback():
+                    nonlocal last_snapshot_seq
+                    # Busy HTTP observers use the controller cache. This
+                    # static worker owns its normal measurement acquisitions
+                    # so that both its CSV and external observers stay fresh.
+                    sampled = est.update(want_full_feedback=True)
+                    if (sampled is None or not sampled.bus_ok or not sampled.imu_ok
+                            or not _AsyncSnapshotSampler._source_full_feedback_complete(sampled)
+                            or not (sampled.timing or {}).get("feedback_sample_fresh")):
+                        raise RuntimeError("hold measurement requires fresh complete controller telemetry")
+                    timing = sampled.timing or {}
+                    seq = timing.get("snapshot_seq")
+                    source_ages = [float(timing.get(key, float("inf")))
+                                   for key in ("pos_age_ms", "imu_age_ms")]
+                    if any(not math.isfinite(value) or value < 0 for value in source_ages):
+                        raise RuntimeError("hold measurement requires fresh valid source timestamps")
+                    source_age = max(source_ages) / 1000.
+                    age = source_age + max(0., time.monotonic() - sampled.timestamp)
+                    if (seq is None or seq == last_snapshot_seq or not math.isfinite(age)
+                            or not 0 <= age <= DRIVE_ASYNC_STATE_MAX_AGE_S):
+                        raise RuntimeError("hold measurement requires a fresh advancing controller snapshot")
+                    last_snapshot_seq = seq
+                    return self.rl_feedback()
+
                 time.sleep(0.5)   # let currents settle after torque-on
-                agg = self._meas_telemetry(stamp, secs)
+                agg = self._meas_telemetry(stamp, secs, sample_feedback=sample_feedback)
                 rec.update(**agg)
                 if gen != self._demo_gen:
                     return

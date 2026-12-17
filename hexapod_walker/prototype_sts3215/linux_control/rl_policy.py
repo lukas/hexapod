@@ -3193,6 +3193,10 @@ def measured_recovery_entry(weights_path: Path, mode: str) -> dict:
         if not math.isfinite(value) or not lo < value <= hi:
             raise ValueError(f"recovery {key} must be in ({lo}, {hi}]")
         entry[key] = value
+    hip_excess = float(entry.get("max_hip_excess_deg", 0.0))
+    if not math.isfinite(hip_excess) or not 0.0 <= hip_excess <= 10.0:
+        raise ValueError("recovery max_hip_excess_deg must be in [0,10]")
+    entry["max_hip_excess_deg"] = hip_excess
     expected_profiles = {
         "lower": {"hold_s": 1.0, "ramp_s": 5.0, "target_m": -0.04, "total_s": 12.0},
         "stand": {"hold_s": 3.0, "ramp_s": 6.0, "target_m": 0.083, "total_s": 15.0},
@@ -3879,6 +3883,7 @@ def _run_policy_move_impl(drive, mode: str, *, on_progress=None,
     if recovery_entry is not None:
         safety.allow_envelope_reentry(
             max_knee_excess_deg=recovery_entry["max_knee_excess_deg"],
+            max_hip_excess_deg=recovery_entry["max_hip_excess_deg"],
             timeout_s=recovery_entry["entry_s"])
         safety.set_tilt_reference(*(
             np.asarray(recovery_entry["upright_imu_deg"]) * DEG2RAD))

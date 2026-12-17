@@ -46,6 +46,7 @@ def test_unmatched_policy_contract_is_refused(artifact, field, value):
 @pytest.mark.parametrize("field,value", [
     ("q_radius_deg", 1), ("entry_tilt_deg", 13), ("entry_s", .5),
     ("q_anchor_deg", [0] * 17), ("upright_imu_deg", [30, 0]),
+    ("max_hip_excess_deg", 11),
 ])
 def test_start_domain_cannot_expand_through_metadata(artifact, field, value):
     path, meta = artifact

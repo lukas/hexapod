@@ -3215,6 +3215,7 @@ def measured_walk_entry(weights_path: Path) -> dict:
     No source hashing or simulator work occurs during hardware preflight.
     """
     from hexapod_core.joint_frame import walk_start_pose_degrees
+    from rl_move.action_decoder import JointActionDecoder
 
     meta = json.loads(Path(weights_path).read_text())["meta"]
     require_robot_abs_joint_frame(meta, source=str(weights_path))
@@ -3232,7 +3233,8 @@ def measured_walk_entry(weights_path: Path) -> dict:
     raw_dq = meta.get("safety_max_delta_q_deg", meta.get("max_delta_q_deg",
                       (meta.get("safety") or {}).get("max_delta_q_deg")))
     contract = {"obs_dim": meta["obs_dim"], "training_hz": hz,
-                "write_speed": speed, "write_acc": acc, "max_delta_q_deg": dq}
+                "write_speed": speed, "write_acc": acc, "max_delta_q_deg": dq,
+                "action_decoder": JointActionDecoder.from_meta(meta).contract}
     if (hz != 50.0 or meta.get("training_hz") != hz
             or meta.get("control_hz") != hz or not explicit or raw_dq != dq
             or (speed, acc, dq) not in ((4095, 254, 3.5), (400, 20, .75))

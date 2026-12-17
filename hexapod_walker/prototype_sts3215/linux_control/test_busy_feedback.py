@@ -1,6 +1,7 @@
 """Busy feedback observes controller acquisitions without competing bus reads."""
 from types import SimpleNamespace
 import struct
+import threading
 
 import pytest
 
@@ -13,6 +14,7 @@ def _bus(monkeypatch):
     monkeypatch.setattr(mcu.time, "time", lambda: clock.unix)
     monkeypatch.setattr(mcu.time, "monotonic", lambda: clock.mono)
     bus = mcu.McuFeetechBus.__new__(mcu.McuFeetechBus)
+    bus._lock = threading.Lock()
     bus.trims = [0.0] * 18
     bus._fb_cache, bus._pos_cache = {}, {}
     bus._imu_mount, bus._imu_calib = "normal", None

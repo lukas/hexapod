@@ -77,7 +77,7 @@ function renderStatus(data) {
 
 async function updatePreview(index) {
   const p = state.preview[index];
-  if (p.fetching || document.hidden || state.status?.mode === 'cloud-replica' && p.url) return;
+  if (p.fetching || document.hidden || state.status?.mode === 'cloud-replica' && p.url && p.snapshotAt === state.status.snapshot_at) return;
   p.fetching = true;
   try {
     const response = await fetch(`/api/preview/${index}.jpg`, { cache: 'no-store', credentials: 'same-origin' });
@@ -96,6 +96,7 @@ async function updatePreview(index) {
     };
     image.src = url;
     p.url = url;
+    p.snapshotAt = state.status?.snapshot_at;
     p.error = null;
   } catch (error) { p.error = error.message; }
   finally { p.fetching = false; updateCameraAges(); }

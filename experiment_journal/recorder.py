@@ -473,7 +473,7 @@ class Recorder:
                     if values("volt"):
                         sample["voltage"] = min(values("volt"))
                     if values("cur_a"):
-                        sample["current_ma"] = sum(abs(v) for v in values("cur_a")) * 1000
+                        sample["current_ma"] = max(abs(v) for v in values("cur_a")) * 1000
                     if values("temp_c"):
                         sample["max_temp_c"] = max(values("temp_c"))
                 samples.append(sample)

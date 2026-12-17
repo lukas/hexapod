@@ -38,7 +38,7 @@ def offline(monkeypatch):
 
 def feedback(stamp=999.0):
     return {"ok": True, "live": 18, "t_unix": stamp, "roll_deg": 1.2, "pitch_deg": -2.3,
-            "joints": [{"raw_deg": 12.0, "deg": 24.0, "cur_a": .1,
+            "joints": [{"deg": 24.0, "cur_a": .1,
                         "temp_c": 30, "volt": 11.4, "load_pct": 8.0} for _ in range(18)]}
 
 
@@ -84,7 +84,7 @@ def test_incomplete_read_breaks_a_partial_run_without_erasing_attempt_evidence(m
     elif fault == "missing_stamp":
         bad.pop("t_unix")
     elif fault == "missing_field":
-        bad["joints"][6].pop("raw_deg")
+        bad["joints"][6].pop("deg")
     else:
         bad = {"ok": False, "error": "offline read failed"}
     supply_feedback(monkeypatch, [feedback(999), feedback(999.1), bad,
@@ -107,6 +107,19 @@ def test_malformed_joint_telemetry_never_becomes_complete(field, value):
     assert not summary["complete"]
     assert 7 in summary["invalid_joint_indices"]
     json.dumps(summary, allow_nan=False)
+
+
+def test_live_schema_needs_robot_angles_but_does_not_invent_missing_raw_angles():
+    data = feedback()
+    summary = observe.summarize_feedback(data, 1000.)
+    assert summary["complete"] and summary["fresh"]
+    assert summary["invalid_joint_indices"] == []
+    assert summary["raw_angles_available"] is False
+    assert all("raw_deg" not in joint for joint in data["joints"])
+    for joint in data["joints"]:
+        joint["raw_deg"] = 12.
+    with_raw = observe.summarize_feedback(data, 1000.)
+    assert with_raw["complete"] and with_raw["raw_angles_available"]
 
 
 @pytest.mark.parametrize("replace", [
@@ -284,6 +297,8 @@ def test_offline_trial_summary_requires_no_body_monitor_or_network_and_keeps_raw
                                          "after_deg": 17, "peak_current_a": .2},
                                    "5": {"peak_current_a": .1}, "8": {"peak_current_a": 0}}},
              "after_feedback": feedback(10)}
+    for joint in trial["after_feedback"]["joints"]:
+        joint["raw_deg"] = 12.
     path = tmp_path / "trial.json"
     path.write_text(json.dumps(trial))
     saved = path.read_bytes()

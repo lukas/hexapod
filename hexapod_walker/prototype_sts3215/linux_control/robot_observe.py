@@ -58,9 +58,12 @@ def summarize_feedback(feedback: dict, observed_unix: float | None = None) -> di
     age = now - stamp if finite(stamp) else None
     joints = feedback.get("joints")
     joints = joints if isinstance(joints, list) else []
-    fields = ("raw_deg", "deg", "cur_a", "temp_c", "volt", "load_pct")
+    # /api/feedback publishes robot_abs positions. Raw servo angles are an
+    # optional diagnostic in historical artifacts, not a required live field.
+    fields = ("deg", "cur_a", "temp_c", "volt", "load_pct")
     missing = [i for i, joint in enumerate(joints)
-               if not isinstance(joint, dict) or not all(finite(joint.get(k)) for k in fields)]
+               if not isinstance(joint, dict) or not all(finite(joint.get(k)) for k in fields)
+               or ("raw_deg" in joint and not finite(joint["raw_deg"]))]
     valid = [j for j in joints if isinstance(j, dict)]
 
     def values(key):
@@ -75,6 +78,8 @@ def summarize_feedback(feedback: dict, observed_unix: float | None = None) -> di
                     and finite(feedback.get("roll_deg")) and finite(feedback.get("pitch_deg")),
         "live": feedback.get("live"),
         "invalid_joint_indices": missing,
+        "raw_angles_available": len(joints) == 18 and all(
+            isinstance(j, dict) and finite(j.get("raw_deg")) for j in joints),
         "max_current_a": max(map(abs, values("cur_a")), default=None),
         "max_load_pct": max(map(abs, values("load_pct")), default=None),
         "max_temp_c": max(values("temp_c"), default=None),

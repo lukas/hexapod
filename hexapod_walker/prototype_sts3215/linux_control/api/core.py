@@ -882,10 +882,12 @@ class CoreApi:
             return blocked
         try:
             from inplace_demos import (
-                CurrentPeakTracker, _enable_torque, _limp_all,
-                _live_robot_ids, _set_torque_limit, ease_to_pose,
+                CurrentPeakTracker, _limp_all, ease_to_pose,
             )
             from drive_controller import MAX_SAFE_DELTA_DEG
+            from motor_setup.feetech_bus import DEFAULT_ACC, DEFAULT_SPEED
+            from rl_policy import _arm_present_pose
+            from rl_move.robot_state import RAD2DEG, RobotStateEstimator
         except ImportError as e:
             return {"ok": False, "error": str(e)}
         if not isinstance(q_deg, (list, tuple)) or len(q_deg) != N_JOINTS:
@@ -951,44 +953,40 @@ class CoreApi:
         bus_hot = False
         limp_completed = False
         try:
-            with d._lock:
-                d.mode = "demo"
-                d.gait.stop()
-                if not d.armed:
-                    d._torque_all(True)
-                    d.armed = True
             self._bus_hot_begin()
             bus_hot = True
-            live = _live_robot_ids(d.bus)
-            if not live:
-                with d._lock:
-                    if d.mode == "demo":
-                        d.mode = "idle"
-                    d.armed = False
-                self._set_activity("limp", "api_pose: no live servos")
-                return {"ok": False, "error": "no live servos"}
-            _set_torque_limit(d.bus, live, torque)
-            _enable_torque(d.bus, live)
+            check = lambda: self._demo_abort.is_set() or gen != self._demo_gen
+            # One complete fresh sample admits all joints. The shared helper
+            # preserves proven loaded goals, or preloads the measured pose
+            # before torque enable; TA1 must never replay an old target.
+            armed_state = _arm_present_pose(
+                d.bus, d, RobotStateEstimator(d.bus),
+                write_speed=DEFAULT_SPEED, write_acc=DEFAULT_ACC,
+                abort_check=check, status=self._demo_status, torque_limit=torque,
+                require_held_if_armed=True)
+            live = set(SERVO_IDS)
+            start = (armed_state.joint_position * RAD2DEG).tolist()
             ok = ease_to_pose(
                 d.bus, goal,
-                abort_check=self._demo_abort.is_set,
+                abort_check=check,
                 seconds=seconds,
                 label=label,
                 current_tracker=tracker,
+                _admitted_start=start,
             )
             if gen != self._demo_gen:
                 return {"ok": False, "aborted": True,
                         "error": "superseded by another job"}
-            if limp_after:
+            if ok and limp_after:
                 _limp_all(d.bus, live)
                 limp_completed = True
             with d._lock:
-                d.armed = not limp_after
+                d.armed = d.armed and not limp_completed
                 if d.mode == "demo":
                     d.mode = "idle"
             with self._lock:
                 self._demo_status = (
-                    "done" if ok and not limp_after else
+                    "done" if ok and not limp_completed else
                     "done · limp" if ok else "aborted")
                 self._demo_telemetry = {
                     "ok": bool(ok),
@@ -997,7 +995,7 @@ class CoreApi:
                     "peak_a": round(tracker.peak_a, 3),
                     "peak_joint": tracker.peak_joint,
                 }
-            self._set_activity("limp" if limp_after else "armed",
+            self._set_activity("armed" if d.armed else "limp",
                                self._demo_status)
             return {
                 "ok": bool(ok),
@@ -1005,6 +1003,7 @@ class CoreApi:
                 "seconds": seconds,
                 "torque": torque,
                 "limp_after": bool(limp_after),
+                "limped": limp_completed,
                 "worst_delta_deg": round(worst, 2),
                 "worst_joint": worst_joint,
                 "peak_a": round(tracker.peak_a, 3),

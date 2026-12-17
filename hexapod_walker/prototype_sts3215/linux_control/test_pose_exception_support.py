@@ -2,11 +2,15 @@
 from __future__ import annotations
 
 import threading
+import time
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 
 import inplace_demos
+from rl_move import robot_state
+from hexapod_core.joint_frame import SERVO_IDS
 from api.core import CoreApi
 from async_bus_guard import quarantine_bus, clear_bus_quarantine
 
@@ -17,6 +21,8 @@ class _Bus:
         self.hold = {"source": "mcu_acknowledged_commands", "revision": 1,
                      "goal_deg": [0.0, 9.0, 79.0] * 6}
         self.hold_reads = 0
+        self.preloaded = None
+        self.fail_preload = False
 
     def acknowledged_hold(self):
         self.hold_reads += 1
@@ -31,6 +37,15 @@ class _Bus:
         self.calls.append(("torque", on))
         if not on:
             self.hold = None
+        elif self.preloaded is not None:
+            self.hold = {"source": "mcu_acknowledged_commands", "revision": 2,
+                         "goal_deg": self.preloaded}
+
+    def write_all(self, goal, *, speed, acc):
+        self.calls.append(("preload", tuple(goal)))
+        if self.fail_preload:
+            raise RuntimeError("preload failed")
+        self.preloaded = list(goal)
 
 
 @pytest.fixture
@@ -51,11 +66,139 @@ def rig(monkeypatch, tmp_path):
     monkeypatch.setattr(inplace_demos, "_enable_torque", lambda *_a: None)
     monkeypatch.setattr(inplace_demos, "_limp_all",
                         lambda b, _live: b.enable_all_torque(False))
+    state = SimpleNamespace(
+        joint_position=np.deg2rad([0., 8., 78.] * 6), bus_ok=True, imu_ok=True,
+        servo_current=np.zeros(18), servo_temperature=np.full(18, 30.),
+        servo_load=np.zeros(18), timing={
+            "full_feedback": True, "full_feedback_complete": True,
+            "full_feedback_count": 18, "full_feedback_ids": list(range(18)),
+            "feedback_sample_fresh": True, "pos_age_ms": 1., "imu_age_ms": 1.})
+    bus.arm_state = state
+    bus.arm_samples = 0
+
+    def update(*, want_full_feedback):
+        assert want_full_feedback
+        bus.arm_samples += 1
+        state.timestamp = time.monotonic()
+        return state
+
+    estimator = SimpleNamespace(update=update, set_commanded=lambda _q: None)
+    monkeypatch.setattr(robot_state, "RobotStateEstimator", lambda _b: estimator)
     return api, drive, bus, [0.0, 10.0, 80.0] * 6
 
 
 def _fail(*_a, **_kw):
     raise ValueError("software failure")
+
+
+@pytest.mark.parametrize("armed", [False, True])
+@pytest.mark.parametrize("torque", [150, 300, 450])
+def test_pose_preloads_before_torque_or_preserves_loaded_ack(rig, monkeypatch, armed, torque):
+    api, drive, bus, goal = rig
+    drive.armed = armed
+    if not armed:
+        bus.hold = None
+    previous = bus.hold
+    measured = np.rad2deg(bus.arm_state.joint_position).tolist()
+    limits = []
+    bus.pkt = SimpleNamespace(write2ByteTxRx=lambda sid, reg, value:
+                              limits.append((sid, value)))
+
+    def glide(b, q, **kw):
+        assert drive.armed
+        assert kw['_admitted_start'] == measured
+        assert b.hold == (previous if armed else {
+            'source': 'mcu_acknowledged_commands', 'revision': 2, 'goal_deg': measured})
+        b.target(q)
+        return True
+
+    monkeypatch.setattr(inplace_demos, 'ease_to_pose', glide)
+    result = api.command_pose(goal, torque=torque)
+    assert result['ok'] and result['live'] == sorted(SERVO_IDS)
+    assert bus.arm_samples == 1
+    assert limits == [(sid, torque) for sid in SERVO_IDS]
+    expected = [] if armed else [('preload', tuple(measured)), ('torque', True)]
+    assert bus.calls == expected + [('target', tuple(goal))]
+    assert drive.armed and drive.mode == 'idle' and api._bus_hot == 0
+
+
+@pytest.mark.parametrize('fault', ['incomplete', 'stale', 'invalid', 'preload', 'expired_write'])
+def test_limp_pose_refuses_before_torque_on_bad_admission(rig, monkeypatch, fault):
+    api, drive, bus, goal = rig
+    drive.armed = False
+    bus.hold = None
+    if fault == 'incomplete':
+        bus.arm_state.timing['full_feedback_complete'] = False
+    elif fault == 'stale':
+        bus.arm_state.timing['pos_age_ms'] = 500.
+    elif fault == 'invalid':
+        bus.arm_state.joint_position[0] = np.nan
+    elif fault == 'preload':
+        bus.fail_preload = True
+    else:
+        original = bus.write_all
+        def expired_write(*a, **kw):
+            original(*a, **kw)
+            bus.arm_state.timestamp -= 1.
+        monkeypatch.setattr(bus, 'write_all', expired_write)
+    monkeypatch.setattr(inplace_demos, 'ease_to_pose',
+                        lambda *a, **kw: pytest.fail('no glide after failed admission'))
+    result = api.command_pose(goal)
+    assert not result['ok'] and not result['limped'] and not drive.armed
+    assert result['torque_state'] == 'unverified'
+    assert not any(call[0] in ('torque', 'target') for call in bus.calls)
+    assert api._bus_hot == 0
+
+
+@pytest.mark.parametrize('gate', ['limits', 'nonfinite', 'delta', 'missing'])
+def test_pose_target_gates_remain_before_arming(rig, monkeypatch, gate):
+    api, drive, bus, goal = rig
+    if gate == 'limits':
+        goal[0] = 180.
+    elif gate == 'nonfinite':
+        goal[1] = float('nan')
+    else:
+        monkeypatch.setattr(api, '_delta_vs_present',
+                            lambda q: (100., 0) if gate == 'delta' else (None, None))
+    result = api.command_pose(goal, force=gate in ('limits', 'nonfinite'))
+    assert not result['ok']
+    assert bus.arm_samples == 0 and bus.calls == [] and api._bus_hot == 0
+
+
+def test_admitted_glide_uses_physical_start_without_scan_enable_or_hold(monkeypatch):
+    start = [0., 8., 78.] * 6
+    goal = [0., 10., 80.] * 6
+    calls = []
+    for name in ('_live_robot_ids', '_enable_torque', '_read_pose', '_hold_here'):
+        monkeypatch.setattr(inplace_demos, name,
+                            lambda *a: pytest.fail('admitted glide must not re-arm or rebase'))
+    def profile(actual, target, live, seconds):
+        assert actual == start and target == goal
+        assert live == set(SERVO_IDS) and seconds == 3.
+        return 123, 45
+    def write(bus, target, live, *, speed, acc):
+        calls.append((target, speed, acc))
+        raise RuntimeError('stop after requested glide write')
+    monkeypatch.setattr(inplace_demos, '_glide_speed_acc', profile)
+    monkeypatch.setattr(inplace_demos, '_write_pose', write)
+    with pytest.raises(RuntimeError, match='stop after requested glide write'):
+        inplace_demos.ease_to_pose(object(), goal, _admitted_start=start)
+    assert calls == [(goal, 123, 45)]
+
+
+@pytest.mark.parametrize('abort_at', [1, 2])
+def test_admitted_glide_abort_before_target_keeps_held_goal(monkeypatch, abort_at):
+    checks = 0
+    def abort():
+        nonlocal checks
+        checks += 1
+        return checks == abort_at
+    for name in ('_live_robot_ids', '_enable_torque', '_read_pose', '_hold_here', '_write_pose'):
+        monkeypatch.setattr(inplace_demos, name,
+                            lambda *a, **kw: pytest.fail('no bus action on aborted handoff'))
+    assert not inplace_demos.ease_to_pose(
+        object(), [0., 10., 80.] * 6, abort_check=abort,
+        _admitted_start=[0., 8., 78.] * 6)
 
 
 @pytest.mark.parametrize("after_target", [False, True])
@@ -111,7 +254,7 @@ def test_quarantined_exception_does_not_lookup_proof_or_touch_bus(rig, monkeypat
         assert result["bus_quarantined"] is True
         assert result["bus_available"] is False
         assert result["torque_state"] == "unverified" and drive.armed is False
-        assert bus.hold_reads == 0 and bus.calls == []
+        assert bus.hold_reads == 1 and bus.calls == []  # arming proof, no quarantined read
     finally:
         reader._thread = None
         clear_bus_quarantine(bus, reader)
@@ -180,6 +323,40 @@ def test_explicit_successful_limp_after_is_preserved(rig, monkeypatch, report_fa
     assert result["ok"] is not report_fails
     if report_fails:
         assert result["limped"] is True and result["torque_state"] == "off"
+
+
+def test_aborted_pose_does_not_apply_planned_limp_after(rig, monkeypatch):
+    api, drive, bus, goal = rig
+    before = bus.hold
+    monkeypatch.setattr(inplace_demos, 'ease_to_pose', lambda *_a, **_kw: False)
+    result = api.command_pose(goal, limp_after=True)
+    assert not result['ok'] and result['limp_after'] and not result['limped']
+    assert bus.hold == before and bus.calls == []
+    assert drive.armed and api._activity == 'armed' and api._demo_status == 'aborted'
+
+
+def test_midglide_abort_keeps_stop_hold_without_planned_release(rig, monkeypatch):
+    api, drive, bus, goal = rig
+    stopped = [0., 9.5, 79.5] * 6
+
+    def write(b, target, live, **kw):
+        b.target(target)
+        api._demo_abort.set()  # abort after the requested target was sent
+
+    def hold(b, live):
+        b.target(stopped)
+        return stopped
+
+    monkeypatch.setattr(inplace_demos, '_write_pose', write)
+    monkeypatch.setattr(inplace_demos, '_hold_here', hold)
+    for name in ('_live_robot_ids', '_enable_torque', '_read_pose'):
+        monkeypatch.setattr(inplace_demos, name,
+                            lambda *a: pytest.fail('no repeat arming or initial pose read'))
+    result = api.command_pose(goal, limp_after=True)
+    assert not result['ok'] and not result['limped']
+    assert bus.calls == [('target', tuple(goal)), ('target', tuple(stopped))]
+    assert bus.hold['goal_deg'] == stopped
+    assert drive.armed and api._activity == 'armed' and api._bus_hot == 0
 
 
 def test_failure_before_bus_hot_does_not_release_another_owner(rig, monkeypatch):

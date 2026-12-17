@@ -951,7 +951,8 @@ def ease_to_pose(bus: FeetechBus, goal: list[float], *,
                  label: str = "pose",
                  current_tracker: CurrentPeakTracker | None = None,
                  contact_current_a: float | None = None,
-                 log: MotionLog | None = None) -> bool:
+                 log: MotionLog | None = None,
+                 _admitted_start: list[float] | None = None) -> bool:
     """Slow glide to ``goal`` with ONE SyncWrite (servo-side trapezoid).
 
     Host-streamed intermediate poses restart each servo's profile every
@@ -960,14 +961,29 @@ def ease_to_pose(bus: FeetechBus, goal: list[float], *,
     early on a hip/knee current spike (foot contact / snag).
 
     Returns True if completed (or stopped on contact), False if aborted.
+
+    ``_admitted_start`` is internal to CoreApi.command_pose immediately after
+    its fresh all-joint arming admission. It supplies physical positions for
+    profile sizing only; it must never replace the acknowledged held goal.
     """
-    live = _live_robot_ids(bus)
-    if not live:
-        print("  No robot servos on the bus.")
-        return False
     check = abort_check or (lambda: False)
-    _enable_torque(bus, live)
-    start = _read_pose(bus, live)
+    if _admitted_start is None:
+        live = _live_robot_ids(bus)
+        if not live:
+            print("  No robot servos on the bus.")
+            return False
+        _enable_torque(bus, live)
+        start = _read_pose(bus, live)
+    else:
+        if (len(_admitted_start) != N_JOINTS
+                or not all(math.isfinite(v) for v in _admitted_start)):
+            raise ValueError("admitted pose requires all 18 finite measured positions")
+        # An aborted handoff retains existing support; it must not rebase the
+        # loaded goal to measured angles via the legacy _hold_here path.
+        if check():
+            return False
+        live = set(SERVO_IDS)
+        start = list(_admitted_start)
     speed, acc = _glide_speed_acc(start, goal, live, seconds)
     print(f"  Gliding to {label} over ~{seconds:.1f}s "
           f"(speed={speed}, acc={acc}; one command, no stream) ...")
@@ -975,7 +991,8 @@ def ease_to_pose(bus: FeetechBus, goal: list[float], *,
     if contact_current_a is not None:
         print(f"  Contact stop if hip/knee |I| ≥ {contact_current_a:.2f} A.")
     if check():
-        _hold_here(bus, live)
+        if _admitted_start is None:
+            _hold_here(bus, live)
         print(f"    {label} aborted — holding here.")
         return False
 

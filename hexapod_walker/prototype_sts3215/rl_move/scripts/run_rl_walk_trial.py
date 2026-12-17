@@ -9,8 +9,11 @@ planned STEP lower and limps. Robot-side policy guards remain authoritative.
 
 ``--job stand|lower|walk --recover-from-present`` explicitly requests the
 selected role's evaluated measured-entry path, with no automatic transition.
-Measured walk is limited to forward speeds in (0, 0.08] m/s for 3 s without rot60; the
-controller must admit the selected artifact's exact pose and command contract.
+Measured walk defaults to forward speeds in (0, 0.08] m/s for 3 s without rot60.
+``--measured-walk-entry-version 2`` explicitly permits a backward phase too,
+after checking the selected role's version and exact command without bus reads.
+That flag expresses intent, not certification: the controller remains
+authoritative for the selected artifact's command and physical admission.
 """
 from __future__ import annotations
 
@@ -59,6 +62,11 @@ JOYSTICK_RESPONSE_SEQUENCE = (
 def single_job_request(args: argparse.Namespace) -> tuple[str, dict] | None:
     """Build an explicit job request without reads, motion, or start fallbacks."""
     measured = args.recover_from_present
+    version = getattr(args, "measured_walk_entry_version", 1)
+    if version not in (1, 2):
+        raise ValueError("--measured-walk-entry-version must be 1 or 2")
+    if version == 2 and not (measured and args.job == "walk"):
+        raise ValueError("--measured-walk-entry-version 2 requires --job walk --recover-from-present")
     if measured:
         if args.job not in ("stand", "lower", "walk"):
             raise ValueError("--recover-from-present requires --job stand, lower, or walk")
@@ -75,10 +83,13 @@ def single_job_request(args: argparse.Namespace) -> tuple[str, dict] | None:
                 "drive/joystick options, filter overrides, or rise/course overrides")
         speed_valid = (math.isfinite(args.speed_m_s) and 0 < args.speed_m_s <= 0.08
                        if args.job == "walk" else args.speed_m_s == 0.08)
-        if (args.phases != ["forward"] or not speed_valid
+        direction_valid = (args.phases in (["forward"], ["backward"])
+                           if version == 2 else args.phases == ["forward"])
+        if (not direction_valid or not speed_valid
                 or args.duration_s != 3.0):
             raise ValueError(
-                "--recover-from-present requires --phases forward --duration-s 3; "
+                "--recover-from-present requires one forward phase (or backward with "
+                "--measured-walk-entry-version 2) and --duration-s 3; "
                 "walk speed must be finite in (0, 0.08] m/s; stand/lower retain "
                 "--speed-m-s 0.08 and use their artifact's evaluated duration")
     if args.job in (None, "observe"):
@@ -95,6 +106,31 @@ def single_job_request(args: argparse.Namespace) -> tuple[str, dict] | None:
     if measured:
         body["recover_from_present"] = True
     return f"/api/rl/{args.job}", body
+
+
+def measured_walk_v2_intent(request, body: dict) -> dict:
+    """Check selected-role metadata only; runtime admission remains authoritative."""
+    roles = request("/api/rl/roles")
+    role_map = roles.get("roles") if isinstance(roles, dict) else None
+    role = role_map.get("walk") if isinstance(role_map, dict) else None
+    if (not isinstance(roles, dict) or not roles.get("ok")
+            or not isinstance(role, dict) or "file" not in role
+            or (role["file"] is not None and not isinstance(role["file"], str))):
+        raise ValueError("cannot resolve selected walk role for explicit v2 intent")
+    name = role["file"]
+    if name and name != "walk":
+        payload = request("/api/rl/policies/" + urllib.parse.quote(str(name), safe=""))
+        meta = payload.get("meta") if isinstance(payload, dict) else None
+    else:
+        payload = request("/api/rl/policy")
+        meta = (payload.get("walk") if isinstance(payload, dict)
+                and payload.get("ok") else None)
+    entry = meta.get("measured_walk_entry") if isinstance(meta, dict) else None
+    command = {key: body[key] for key in ("vx", "vy", "duration_s", "rot60")}
+    if (not isinstance(entry, dict) or entry.get("version") != 2 or entry.get("mode") != "walk"
+            or entry.get("command") != command):
+        raise ValueError("selected walk artifact does not match explicit v2 command intent")
+    return {"role_file": name, "entry_version": 2, "command": command}
 
 
 def _request(
@@ -480,6 +516,9 @@ class Trial:
         active_started: float | None = None
         raw_file = (self.output_dir / "feedback.jsonl").open("w")
         try:
+            if getattr(self.args, "measured_walk_entry_version", 1) == 2:
+                intent = measured_walk_v2_intent(self.request, job_request[1])
+                self.event("measured_walk_v2_intent", intent)
             self.recorder.assert_live()
             last_robot = self.request("/api/robot")
             active = bool((last_robot.get("demo") or {}).get("running"))
@@ -1626,8 +1665,15 @@ def main() -> int:
     parser.add_argument(
         "--recover-from-present", action="store_true",
         help=("with --job stand/lower/walk, request the selected artifact's evaluated "
-              "measured entry; walk requires forward 0.08 m/s for 3 s, rot60=false; "
+              "measured entry; walk requires positive speed up to 0.08 m/s for 3 s, "
+              "forward by default, rot60=false; "
               "stand/lower duration comes from artifact metadata"),
+    )
+    parser.add_argument(
+        "--measured-walk-entry-version", type=int, choices=(1, 2), default=1,
+        help=("2 explicitly permits forward/backward measured walk with a matching "
+              "selected v2 artifact; requires --job walk --recover-from-present. "
+              "This is command intent, not policy or hardware certification"),
     )
     parser.add_argument("--job-timeout-s", type=float, default=60.0)
     parser.add_argument("--job-current-a", type=float, default=2.4)

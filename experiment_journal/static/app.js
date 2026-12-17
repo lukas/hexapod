@@ -181,6 +181,14 @@ function renderDetail(event) {
   detail.append(decisions);
   if (event.status === 'planned' || event.environment === 'planned') { const note = node('div', 'detail-section'); note.append(node('p', 'sync-status warning', 'This is a planned action. It is not evidence of a completed physical result.')); detail.append(note); }
   const media = Array.isArray(event.media) ? event.media : [];
+  const clipStatus = event.clip_status;
+  if (clipStatus?.queued === false || clipStatus?.queued === true && !media.some(item => item.notable)) {
+    const clipNote = node('div', 'clip-status');
+    clipNote.append(node('strong', '', 'Event clip'), node('p', '', clipStatus.queued === false
+      ? clipStatus.reason || 'The event clip was not queued; no reason was supplied.'
+      : `Preparing an event clip with ${clipStatus.lead_in_seconds ?? 5}s of lead-in and ${clipStatus.aftermath_seconds ?? 10}s of aftermath. It has not been saved yet.`));
+    detail.append(clipNote);
+  }
   if (media.length) renderMediaSection(detail, event, media, generation);
   else { const note = node('div', 'detail-section'); note.append(node('h4', '', 'Recording'), node('p', 'sync-status', 'No finalized recording is linked to this event. Absence of a recording does not establish a result.')); detail.append(note); }
   const evidenceSection = node('div', 'detail-section');
@@ -240,6 +248,20 @@ function nearest(items, target, key) {
   while (lo < hi) { const mid = Math.floor((lo + hi) / 2); if (items[mid][key] < target) lo = mid + 1; else hi = mid; }
   return lo > 0 && Math.abs(items[lo - 1][key] - target) <= Math.abs(items[lo][key] - target) ? items[lo - 1] : items[lo];
 }
+function frameAtOrBefore(frames, videoTime) {
+  if (!frames.length || !Number.isFinite(videoTime)) return null;
+  let lo = 0; let hi = frames.length;
+  while (lo < hi) {
+    const mid = Math.floor((lo + hi) / 2);
+    if (frames[mid].videoTime <= videoTime) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo ? frames[lo - 1] : null;
+}
+function sensorTime(sample, sensor) {
+  const source = sample?.[`${sensor}_source_at`] ?? sample?.[`${sensor}_t_unix`] ?? sample?.sourceTime;
+  return timestamp(source);
+}
 function appendGaps(container, gaps) {
   if (!Array.isArray(gaps) || !gaps.length) return;
   const list = node('ul', 'gap-list');
@@ -260,7 +282,7 @@ async function mountPlayer(container, media, event, isCurrent) {
   meta.append(resolution, open);
   const sync = node('p', 'sync-status', 'Loading source-time alignment…');
   const metrics = node('div', 'telemetry-values');
-  const telemetryFields = [['voltage', 'Voltage', 'V'], ['current_ma', 'Current', 'mA'], ['max_temp_c', 'Max temperature', '°C']];
+  const telemetryFields = [['voltage', 'Voltage', 'V'], ['current_ma', 'Max servo current', 'mA'], ['max_temp_c', 'Max temperature', '°C']];
   const values = {};
   for (const [key, label, unit] of telemetryFields) { const box = node('div', 'telemetry-metric'); const strong = node('strong', '', '—'); values[key] = strong; box.append(node('span', '', label), strong); metrics.append(box); }
   const source = node('p', 'telemetry-source', 'No synchronized telemetry sample selected.');
@@ -278,7 +300,7 @@ async function mountPlayer(container, media, event, isCurrent) {
     if (!isCurrent()) return;
     let sourceAt = NaN; let description = '';
     if (frames.length) {
-      const frame = nearest(frames, video.currentTime, 'videoTime');
+      const frame = frameAtOrBefore(frames, video.currentTime);
       sourceAt = frame?.sourceTime ?? NaN;
       description = Number.isFinite(sourceAt) ? `Source frame · ${formatTime(sourceAt)}${frame.sequence != null ? ` · sequence ${frame.sequence}` : ''}` : 'This video frame has no source capture timestamp. Synchronization is unavailable.';
     } else if (frameState === 'loading') description = 'Loading source frame timestamps…';
@@ -292,15 +314,29 @@ async function mountPlayer(container, media, event, isCurrent) {
     const sample = nearest(samples, sourceAt, 'sourceTime');
     const difference = sample ? Math.abs(sample.sourceTime - sourceAt) / 1000 : Infinity;
     const usable = sample && difference <= 3 && !inGap;
-    const healthAt = sample?.health_source_at != null ? timestamp(sample.health_source_at) : sample?.sourceTime;
+    const healthAt = sensorTime(sample, 'health');
+    const imuAt = sensorTime(sample, 'imu');
     const healthFresh = usable && Number.isFinite(healthAt) && Math.abs(healthAt - sourceAt) <= 3000;
+    const imuFresh = usable && Number.isFinite(imuAt) && Math.abs(imuAt - sourceAt) <= 3000;
     for (const [key, , unit] of telemetryFields) {
       const value = healthFresh ? Number(sample[key]) : NaN;
       const valid = healthFresh && sample[key] != null && Number.isFinite(value);
       values[key].replaceChildren(document.createTextNode(valid ? `${value.toFixed(key === 'voltage' ? 2 : key === 'max_temp_c' ? 1 : 0)} ` : '—'));
       if (valid) values[key].append(node('small', '', unit));
     }
-    source.textContent = telemetryError || (usable && !healthFresh ? 'The nearest telemetry record has stale health measurements; values are withheld.' : usable ? `Telemetry ${formatTime(sample.sourceTime)} · ${difference.toFixed(2)}s from video source${sample.roll_deg != null || sample.pitch_deg != null ? ` · Roll ${sample.roll_deg == null ? '—' : Number(sample.roll_deg).toFixed(1)}° / pitch ${sample.pitch_deg == null ? '—' : Number(sample.pitch_deg).toFixed(1)}°` : ''}` : samples.length && Number.isFinite(sourceAt) ? `No telemetry within 3s of this frame${sample ? ` (nearest ${difference.toFixed(1)}s away)` : ''}.` : 'No synchronized telemetry is available for this recording.');
+    let sampleDescription = samples.length && Number.isFinite(sourceAt)
+      ? `No telemetry within 3s of this frame${sample ? ` (nearest ${difference.toFixed(1)}s away)` : ''}.`
+      : 'No synchronized telemetry is available for this recording.';
+    if (usable) {
+      const parts = [`Telemetry ${formatTime(sample.sourceTime)} · ${difference.toFixed(2)}s from video source`];
+      if (!healthFresh) parts.push('Health measurements stale; values withheld.');
+      if (sample.roll_deg != null || sample.pitch_deg != null) {
+        const angle = value => value != null && Number.isFinite(Number(value)) ? `${Number(value).toFixed(1)}°` : '—';
+        parts.push(imuFresh ? `Roll ${angle(sample.roll_deg)} / pitch ${angle(sample.pitch_deg)}` : 'IMU measurements stale; orientation withheld.');
+      }
+      sampleDescription = parts.join(' · ');
+    }
+    source.textContent = telemetryError || sampleDescription;
   }
   synchronize();
   const tasks = [];

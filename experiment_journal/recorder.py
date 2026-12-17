@@ -131,6 +131,7 @@ class Recorder:
         for folder in ("assets/recordings", "assets/clips", ".spool"):
             (self.data_dir / folder).mkdir(parents=True, exist_ok=True)
         self._ffmpeg = shutil.which("ffmpeg")
+        self._prior_source_times = self._saved_source_times()
 
     def start(self):
         if self._running:
@@ -203,6 +204,28 @@ class Recorder:
                 except (OSError, ValueError):
                     continue
         return sorted(result, key=lambda x: x["start_at"], reverse=True)
+
+    def _saved_source_times(self):
+        """Recover only final source-frame clocks, never container duration/mtime."""
+        latest = {}
+        assets = (self.data_dir / "assets").resolve()
+        for recording in self.recordings():
+            camera = recording.get("camera")
+            if camera not in self._ring:
+                continue
+            try:
+                video = (self.data_dir / recording["url"].lstrip("/")).resolve()
+                frames_path = (self.data_dir / recording["frames_url"].lstrip("/")).resolve()
+                if not video.is_relative_to(assets) or not frames_path.is_relative_to(assets) or not video.is_file():
+                    continue
+                latest.setdefault(camera, None)
+                frames = json.loads(frames_path.read_text())["frames"]
+                source_at = epoch(frames[-1]["captured_at"])
+                if latest[camera] is None or source_at > latest[camera]:
+                    latest[camera] = source_at
+            except (OSError, ValueError, TypeError, KeyError, IndexError):
+                continue
+        return latest
 
     def mark_event(self, event: dict):
         event_id = str(event["id"])
@@ -299,6 +322,12 @@ class Recorder:
     def _accept(self, camera, frame):
         with self._lock:
             previous = self._preview.get(camera)
+            if previous is None and camera in self._prior_source_times:
+                saved_at = self._prior_source_times.pop(camera)
+                if saved_at is None:
+                    self._gap(camera, "Journal restarted; previous final source timestamp unavailable", end=frame.captured)
+                elif frame.captured - saved_at > max(1.5, 2.5 / self.fps):
+                    self._gap(camera, "Journal restarted; no observations during this interval", saved_at, frame.captured)
             if previous and (frame.captured <= previous.captured or frame.sequence == previous.sequence):
                 self._gap(camera, "Repeated or out-of-order source frame", previous.captured, frame.captured)
                 return

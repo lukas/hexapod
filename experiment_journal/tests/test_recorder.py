@@ -43,6 +43,46 @@ def test_duplicate_frames_and_gaps_do_not_enter_video(tmp_path):
     assert recorder.preview(0)[1]["captured_unix"] == 105
 
 
+def saved_segment(tmp_path, camera, source_at):
+    folder = tmp_path / "assets/recordings"
+    folder.mkdir(parents=True, exist_ok=True)
+    stem = f"prior-cam{camera}"
+    (folder / f"{stem}.mp4").write_bytes(b"finalized video")
+    (folder / f"{stem}.frames.json").write_text(json.dumps({"frames": [
+        {"captured_at": iso(source_at), "received_at": iso(999)}]}))
+    (folder / f"{stem}.meta.json").write_text(json.dumps({
+        "camera": camera, "url": f"/assets/recordings/{stem}.mp4",
+        "frames_url": f"/assets/recordings/{stem}.frames.json",
+        "start_at": iso(10), "duration_seconds": 5000}))
+
+
+def test_restart_gap_uses_last_saved_source_time_and_is_persisted_once(tmp_path):
+    saved_segment(tmp_path, 0, 100)
+    saved_segment(tmp_path, 1, 109.5)
+    recorder = Recorder(tmp_path, min_free_bytes=0)
+    recorder._accept(0, frame(110))
+    recorder._accept(0, frame(110.5, 2))
+    recorder._accept(1, frame(110))
+    gaps = [json.loads(line) for line in (tmp_path / "observer-gaps.jsonl").read_text().splitlines()]
+    assert len(gaps) == 1
+    assert gaps[0]["camera"] == 0
+    assert gaps[0]["start_at"] == iso(100)
+    assert gaps[0]["end_at"] == iso(110)
+    assert "Journal restarted" in gaps[0]["reason"]
+
+
+def test_restart_does_not_invent_missing_source_timestamp(tmp_path):
+    saved_segment(tmp_path, 0, 100)
+    (tmp_path / "assets/recordings/prior-cam0.frames.json").write_text(json.dumps({
+        "frames": [{"received_at": iso(999)}]}))
+    recorder = Recorder(tmp_path, min_free_bytes=0)
+    recorder._accept(0, frame(110))
+    gap = recorder.status()["recording"]["recent_gaps"][0]
+    assert gap["start_at"] is None
+    assert gap["end_at"] == iso(110)
+    assert "source timestamp unavailable" in gap["reason"]
+
+
 def test_retention_only_removes_routine_assets(tmp_path):
     recorder = Recorder(tmp_path, routine_budget_bytes=30, notable_budget_bytes=10, min_free_bytes=0)
     routine = tmp_path / "assets/recordings"

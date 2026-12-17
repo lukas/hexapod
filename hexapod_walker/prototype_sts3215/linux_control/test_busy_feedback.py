@@ -100,3 +100,20 @@ def test_raw_watchdog_read_preserves_calibrated_public_feedback(monkeypatch):
     raw = bus._snapshot_from_parsed(snapshot, apply_calib=False)
     assert raw["imu"]["gx_dps"] == 20.0
     assert _api(bus).rl_feedback()["gyro_dps"][0] == 1.0
+
+
+def test_single_joint_read_does_not_replace_full_health_scan(monkeypatch):
+    bus, clock, _ = _bus(monkeypatch)
+    previous = bus._observed_feedback
+    record = bytes([mcu.joint_to_servo_id(0), 1]) + struct.pack(
+        "<hhHBBBh", 2048, 0, 0, 120, 29, 0, 10)
+    bus._bin_req = lambda *_a, **_kw: (1, record)
+    clock.unix, clock.mono = 1001.0, 11.0
+    bus.read_all_feedback([mcu.joint_to_servo_id(0)])
+    assert bus._observed_feedback is previous
+    # Conversely, a full scan with one reply must expose the missing IDs.
+    bus.read_all_feedback()
+    result = _api(bus).rl_feedback()
+    assert result["live"] == 1
+    assert result["joints"][1] is None
+    assert result["health_t_unix"] == 1001.0

@@ -1233,7 +1233,8 @@ class McuFeetechBus:
         self._pos_cache_mono = self._fb_cache_mono
         # Publish whole acquisitions atomically; observers never take the bus
         # lock or refresh the MCU while a motion worker owns it.
-        self._observed_feedback = (out, time.time(), self._fb_cache_mono)
+        if ids is None or set(SERVO_IDS).issubset(ids):
+            self._observed_feedback = (out, time.time(), self._fb_cache_mono)
         if getattr(self, "_telemetry_sink", None) is not None:
             self._emit_telemetry("feedback", {
                 "joint_frame": FRAME_ROBOT_ABS,

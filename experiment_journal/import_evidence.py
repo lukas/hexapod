@@ -201,10 +201,17 @@ class Importer:
         return '/' + str(path.relative_to(self.destination))
 
     def copy_finalized(self):
+        # Serialize import copies and index merges, including repeated --root runs.
+        with (self.destination / '.import.lock').open('a') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            self._copy_finalized()
+            self._publish_indexes()
+
+    def _copy_finalized(self):
         for binary in ['lsof', 'ffprobe']:
             if not shutil.which(binary):
                 raise RuntimeError(f'{binary} is required to verify finalized evidence; install it before importing.')
-        candidates, opened = {}, set()
+        candidates, opened, pending_videos = {}, set(), []
         for root in self.roots:
             if not root.is_dir():
                 self.skipped.append({'path': str(root), 'reason': 'source directory missing'})
@@ -214,7 +221,8 @@ class Importer:
                 if source.is_file() and source.suffix in ALLOWED:
                     candidates[source] = (root, signature(source))
         time.sleep(.3)
-        total = sum(p.stat().st_size for p in (self.destination / 'assets').rglob('*') if p.is_file()) if (self.destination / 'assets').exists() else 0
+        imported_root = self.destination / 'assets/imported'
+        total = sum(p.stat().st_size for p in imported_root.rglob('*') if p.is_file())
         for source, (root, before) in candidates.items():
             try:
                 if str(source.resolve()) in opened or signature(source) != before or time.time_ns() - before[2] < 2_000_000_000:
@@ -240,24 +248,57 @@ class Importer:
                 record = {'source': str(source), 'path': self.url(target), 'sha256': digest, 'bytes': before[1]}
                 self.imported[str(source)] = record
                 if metadata:
-                    media = {**metadata, 'url': self.url(target), 'label': source.name,
-                             'start_at': None, 'notable': True, 'source_path': str(source),
-                             'resolution_note': 'Actual encoded resolution; not native camera resolution.'}
-                    timestamps = timestamps_for(source)
-                    if timestamps:
-                        index = frame_index(timestamps, metadata['fps'])
-                        sidecar = target.with_suffix('.frames.json')
-                        atomic_json(sidecar, index)
-                        media['frames_url'] = self.url(sidecar)
-                        media['gaps'] = index['gaps']
-                        media['start_at'] = next((f['captured_at'] for f in index['frames'] if f['captured_at']), None)
-                    media['sync_note'] = 'Per-frame source timestamps retained.' if media.get('frames_url') else 'Source frame timestamps unavailable; video is not synchronized.'
-                    self.videos.append(media)
+                    pending_videos.append((source, target, metadata))
             except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
                 self.skipped.append({'path': str(source), 'reason': str(error)})
-        atomic_json(self.destination / 'import-manifest.json', {'imported_at': iso(time.time()),
-            'files': list(self.imported.values()), 'skipped': self.skipped, 'bytes': total,
+        # Parse only immutable timestamp copies after all sources were checked.
+        # An open/changing CSV cannot smuggle unfinalized timing into a valid video.
+        for source, target, metadata in pending_videos:
+            media = {**metadata, 'url': self.url(target), 'label': source.name,
+                     'start_at': None, 'notable': True, 'source_path': str(source),
+                     'resolution_note': 'Actual encoded resolution; not native camera resolution.'}
+            timestamps = timestamps_for(source)
+            timestamp_record = self.imported.get(str(timestamps))
+            if timestamp_record:
+                try:
+                    finalized_csv = self.destination / timestamp_record['path'].lstrip('/')
+                    index = frame_index(finalized_csv, metadata['fps'])
+                    sidecar = target.with_suffix('.frames.json')
+                    sidecar_bytes = len((json.dumps(index, separators=(',', ':'), allow_nan=False) + '\n').encode())
+                    previous_bytes = sidecar.stat().st_size if sidecar.exists() else 0
+                    if total + sidecar_bytes - previous_bytes > self.budget_bytes:
+                        raise ValueError('historical evidence storage budget reached before frame index')
+                    atomic_json(sidecar, index)
+                    total += sidecar_bytes - previous_bytes
+                    media['frames_url'] = self.url(sidecar)
+                    media['gaps'] = index['gaps']
+                    media['start_at'] = next((f['captured_at'] for f in index['frames'] if f['captured_at']), None)
+                except (OSError, ValueError, KeyError) as error:
+                    self.skipped.append({'path': str(timestamps), 'reason': 'Video timing unavailable: ' + str(error)})
+            elif timestamps:
+                self.skipped.append({'path': str(timestamps), 'reason': 'Timestamp source was not finalized; video retained without synchronization'})
+            media['sync_note'] = 'Per-frame source timestamps retained.' if media.get('frames_url') else 'Finalized source frame timestamps unavailable; video is not synchronized.'
+            self.videos.append(media)
+
+    def _publish_indexes(self):
+        manifest_path = self.destination / 'import-manifest.json'
+        previous = read_json(manifest_path) if manifest_path.exists() else {}
+        files = {(item['source'], item['sha256'], item['path']): item
+                 for item in previous.get('files', [])}
+        files.update({(item['source'], item['sha256'], item['path']): item
+                      for item in self.imported.values()})
+        skipped = {(item['path'], item['reason']): item
+                   for item in [*previous.get('skipped', []), *self.skipped]}
+        imported_root = self.destination / 'assets/imported'
+        total = sum(p.stat().st_size for p in imported_root.rglob('*') if p.is_file())
+        atomic_json(manifest_path, {**previous, 'imported_at': iso(time.time()),
+            'files': list(files.values()), 'skipped': list(skipped.values()), 'bytes': total,
             'historical_budget_bytes': self.budget_bytes})
+        recordings_path = self.destination / 'imported-recordings.json'
+        recordings = read_json(recordings_path) if recordings_path.exists() else {}
+        by_url = {item['url']: item for item in recordings.get('recordings', [])}
+        by_url.update({item['url']: item for item in self.videos})
+        atomic_json(recordings_path, {**recordings, 'recordings': list(by_url.values())})
 
     def evidence(self, *paths):
         output = []
@@ -445,7 +486,6 @@ def main():
     importer.copy_finalized()
     events = [] if args.no_seed else importer.seed_december16()
     added = importer.append_events(events)
-    atomic_json(importer.destination/'imported-recordings.json', {'recordings': importer.videos})
     print(json.dumps({'imported_files': len(importer.imported), 'videos': len(importer.videos),
                       'skipped': importer.skipped, 'events_added': added, 'destination': str(args.destination)}, indent=2))
 

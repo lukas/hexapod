@@ -35,6 +35,14 @@ directory can be supplied as the outbox when live runner work is authorized
 again. Lifecycle records link to existing local checkpoint/review/audit files.
 These are local evidence paths, not cloud-hosted or playable media assets.
 
+For a bounded close/overhead recording around a supervised recovery, use
+`uv run python -m rl_move.scripts.record_existing_views --output NEW_DIRECTORY
+--seconds 180` from the prototype directory. This reuses the existing preview
+service, captures source timestamps, enforces the disk reserve and stops on stale
+frames. Touch `NEW_DIRECTORY/STOP` to finalize early. It sends no motor commands
+and is not a motion watchdog. This replaces copying a new dual-view recorder
+script for every recovery stage.
+
 Supply campaign, robot and deployed commit identities with `--campaign-id`,
 `--robot-id` and `--code-commit` when known. An IP is not robot identity and host
 HEAD is not proof of deployed code. The run defaults to its unique output name;

@@ -3,7 +3,7 @@
 The physical robot shows visible load-dependent deformation of printed
 brackets/boots/links while standing, so:
 
-    actual leg pose = servo-reported pose + load-dependent deflection
+    servo-reported pose = actual leg pose + actuator torque / stiffness
 
 while a rigid MuJoCo joint reports only one angle. This module models
 that gap with a deliberately low-dimensional approximation: each joint's
@@ -25,11 +25,11 @@ sim_env.py on purpose while the mode-seq work is in flight there;
 wire-up is a follow-up commit):
 
 1. OBS SIDE (encoder-vs-reality gap): the servo encoder measures the
-   servo shaft, the structure deflects downstream, so the REPORTED
-   position understates the true pose under load. In
+   servo shaft. Positive actuator torque puts that shaft ahead of the
+   downstream load coordinate along the SAME generalized joint axis. In
    `sim_env._read_state`, after reading physical joint positions:
 
-       q_reported = comp.reported_q(q_phys, tau)     # q_phys - tau/k
+       q_reported = comp.reported_q(q_phys, tau)     # q_phys + tau/k
 
    where tau = data.qfrc_actuator at the joint DOF addresses.
 
@@ -153,9 +153,11 @@ class StructCompliance:
     # ---- the two integration surfaces -------------------------------
     def deflection(self, tau_nm: np.ndarray,
                    k: np.ndarray | None = None) -> np.ndarray:
-        """Quasi-static structural deflection [rad] under joint torque
-        tau [N·m] (sign: deflection is in the direction the load
-        pushes, i.e. the structure yields WITH the torque)."""
+        """Motor-minus-load twist [rad] for actuator effort [N·m].
+
+        Both values use the same generalized joint coordinate. External
+        resisting load torque has the opposite sign to this actuator effort.
+        """
         kk = self.k if k is None else np.asarray(k, dtype=float)
         return np.asarray(tau_nm, dtype=float) / kk
 
@@ -164,11 +166,40 @@ class StructCompliance:
                    k: np.ndarray | None = None) -> np.ndarray:
         """Servo-encoder view of a physically-deflected pose.
 
-        actual = reported + deflection  =>  reported = actual − tau/k.
+        actuator tau = k * (motor - load), so reported = actual + tau/k.
         Feed the PHYSICAL joint positions and the actuator torques;
         returns what the encoder (and therefore obs + the hardware log
         comparison) would read."""
-        return np.asarray(q_phys, dtype=float) - self.deflection(tau_nm, k)
+        return np.asarray(q_phys, dtype=float) + self.deflection(tau_nm, k)
+
+    def physical_q_from_reported(self, q_encoder: np.ndarray,
+                                 q_goal: np.ndarray, *,
+                                 kp_effective: np.ndarray,
+                                 deadband_rad: np.ndarray,
+                                 torque_limit_nm: np.ndarray,
+                                 k: np.ndarray | None = None) -> np.ndarray:
+        """Invert the existing soft-deadband/saturated actuator observation.
+
+        At zero joint velocity, solve encoder = load + tau/k together with
+        tau = clip(kp_effective * soft_deadband(goal-load), +/-limit).
+        This is constitutive consistency, NOT gravity/contact equilibrium:
+        forces may immediately accelerate the reconstructed pose. Neither
+        measured encoder angles nor held goals are rebased or clipped.
+        """
+        enc, goal, kp, db, limit, kk = [np.asarray(x, dtype=float) for x in (
+            q_encoder, q_goal, kp_effective, deadband_rad, torque_limit_nm,
+            self.k if k is None else k)]
+        if (any(x.shape != (N_JOINTS,) or not np.all(np.isfinite(x))
+                for x in (enc, goal, kp, db, limit, kk))
+                or np.any(kp <= 0) or np.any(kk <= kp)
+                or np.any(db < 0) or np.any(limit <= 0)):
+            raise ValueError("encoder inversion requires 18 finite coordinates, "
+                             "0 < effective kp < structural k, nonnegative "
+                             "deadband, and positive torque limits")
+        error = goal - enc
+        tau = kp / (1. - kp/kk) * np.sign(error) * np.maximum(abs(error)-db, 0.)
+        tau = np.clip(tau, -limit, limit)
+        return enc - tau/kk
 
     def effective_kp(self, kp: np.ndarray,
                      k: np.ndarray | None = None) -> np.ndarray:

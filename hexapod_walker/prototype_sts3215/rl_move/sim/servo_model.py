@@ -714,6 +714,13 @@ def joint_names() -> list[str]:
     return list(SIM_JOINT_NAMES)
 
 
+def deadband_position_target(q: np.ndarray, target: np.ndarray,
+                             deadband_rad: np.ndarray) -> np.ndarray:
+    """Effective position reference for the CPU servo's soft dead zone."""
+    error = target - q
+    return q + np.sign(error) * np.maximum(np.abs(error) - deadband_rad, 0.)
+
+
 def apply_params_to_model(model, params: SimServoParams,
                           *, kp_scale: np.ndarray | None = None,
                           kv_scale: np.ndarray | None = None,

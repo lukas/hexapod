@@ -18,7 +18,40 @@ from rl_move.action_decoder import joint_action_decoder_from_cfg
 from rl_move.config import load_config
 from rl_move.sim.eval_deployed_walk import (
     deployed_walk_config, initial_motor_goal, motion_metrics,
-    require_deployed_observations, seed_initial_motor_target)
+    require_deployed_observations, seed_initial_motor_target, place_encoder_hold)
+
+
+@pytest.mark.parametrize("compliant", [False, True])
+def test_encoder_hold_reconstructs_observation_without_rebasing_goal(monkeypatch, compliant):
+    from hexapod_core.joint_frame import walk_start_pose_degrees
+    from rl_move.sim.servo_model import SimServoParams
+    from rl_move.sim.walk_task import SimHexapodJointWalkEnv
+    monkeypatch.setenv("HEXAPOD_MODEL_SOURCE", "mesh_mjx")
+    cfg = _config()
+    cfg["struct_comp"]["enabled"] = int(compliant)
+    env = SimHexapodJointWalkEnv(cfg=cfg, params=SimServoParams.from_cfg(cfg),
+                               randomize=False, episode_seconds=1., seed=0)
+    try:
+        env.reset(seed=0)
+        reference = env._observation_q_nom().copy()
+        encoder = np.deg2rad(walk_start_pose_degrees())
+        # Opposite effort signs, and a relative knee distinct from absolute tibia.
+        goal = encoder + np.deg2rad([.4, 2., -1., -.4, -2., 1.] * 3)
+        record = place_encoder_hold(env, encoder, goal)
+        env._deployed_transport.reset()
+        measured = env._read_state().joint_position
+        np.testing.assert_allclose(measured, encoder, atol=1e-12)
+        np.testing.assert_array_equal(env._cmd, goal)
+        np.testing.assert_array_equal(env.safety._last_safe, goal)
+        np.testing.assert_array_equal(env._observation_q_nom(), reference)
+        assert record["max_encoder_residual_rad"] < 1e-12
+        assert record["equilibrium_claimed"] is False
+        assert np.max(abs(env.data.qacc)) > 0.  # Constitutive consistency is not force balance.
+        if compliant:
+            physical = env._mujoco_to_logical_q(env.data.qpos[env._qadr])
+            assert np.max(abs(physical - encoder)) > np.deg2rad(.5)
+    finally:
+        env.close()
 
 
 @pytest.mark.parametrize("record", [{}, {"source": "drive.armed", "goal_deg": [0.] * 18},

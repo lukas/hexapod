@@ -42,10 +42,11 @@ def test_single_job_requests_preserve_ordinary_defaults(job):
         assert actual == (f"/api/rl/{job}", body)
 
 
-@pytest.mark.parametrize("job", ["stand", "lower", "walk"])
-def test_measured_job_posts_exact_request_and_monitors_completion(tmp_path, monkeypatch, job):
+@pytest.mark.parametrize("job,speed", [("stand", .08), ("lower", .08),
+                                       ("walk", .08), ("walk", .02)])
+def test_measured_job_posts_exact_request_and_monitors_completion(tmp_path, monkeypatch, job, speed):
     trial = walk_trial.Trial.__new__(walk_trial.Trial)
-    trial.args = _job_args(job, measured=True)
+    trial.args = _job_args(job, measured=True, speed_m_s=speed)
     trial.output_dir = tmp_path
     trial.motion_started = False
     trial.completed = False
@@ -73,7 +74,7 @@ def test_measured_job_posts_exact_request_and_monitors_completion(tmp_path, monk
     trial.request = request
     monkeypatch.setattr(walk_trial.time, "time", lambda: 100.1)
     trial.single_job()
-    expected = ({"vx": 0.08, "vy": 0.0, "duration_s": 3.0, "rot60": False}
+    expected = ({"vx": speed, "vy": 0.0, "duration_s": 3.0, "rot60": False}
                 if job == "walk" else {"learned": True})
     expected["recover_from_present"] = True
     assert [(path, body) for path, body in calls if body is not None] == [
@@ -95,11 +96,15 @@ def test_measured_job_posts_exact_request_and_monitors_completion(tmp_path, monk
     ["--job", "walk", "--course-segment-s", "3"],
     ["--job", "walk", "--phases", "left"],
     ["--job", "walk", "--phases", "forward", "left"],
-    ["--job", "walk", "--speed-m-s", "0.06"],
+    ["--job", "walk", "--phases", "backward"],
+    *[["--job", "walk", "--speed-m-s", value]
+      for value in ("0", "-0.02", "0.080001", "inf", "-inf")],
     ["--job", "walk", "--speed-m-s", "nan"],
     ["--job", "walk", "--duration-s", "5"],
     ["--job", "walk", "--duration-s", "inf"],
     ["--job", "stand", "--duration-s", "10"],
+    ["--job", "stand", "--speed-m-s", "0.02"],
+    ["--job", "lower", "--speed-m-s", "0.02"],
     ["--job", "lower", "--phases", "backward"],
 ])
 def test_invalid_measured_job_refused_before_setup(tmp_path, monkeypatch, options):

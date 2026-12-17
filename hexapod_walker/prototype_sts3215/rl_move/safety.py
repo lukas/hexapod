@@ -7,7 +7,7 @@ from typing import Any
 
 import numpy as np
 
-from hexapod_core.joint_frame import axis_of, leg_of
+from hexapod_core.joint_frame import N_LEGS, axis_of, leg_of, leg_joints
 from hexapod_core import hardware_envelope
 
 from .body_ik import BodyOffset, N_ACT, N_JOINTS
@@ -156,12 +156,14 @@ class SafetyLayer:
         self._incomplete_feedback_ticks = 0
         self._last_feedback_sample_seq: int | None = None
         self._last_safe = np.zeros(N_JOINTS, dtype=float)
+        self._envelope_reentry_ticks = 0
         self._tilt_ref = (0.0, 0.0)
         self._estop = False
         self._t_imu_ok: float | None = None
 
     def set_nominal(self, q_rad: np.ndarray) -> None:
         self._last_safe = np.asarray(q_rad, dtype=float).reshape(N_JOINTS).copy()
+        self._envelope_reentry_ticks = 0
         self._over_current_ticks = 0
         self._over_temp_ticks = 0
         self._over_load_ticks = 0
@@ -386,6 +388,37 @@ class SafetyLayer:
         self.envelope_deg = hardware_envelope.tightest(self.envelope_deg, extra)
         return self.envelope_deg
 
+    def allow_envelope_reentry(self, *, max_knee_excess_deg: float,
+                              timeout_s: float = 0.25) -> None:
+        """Permit a separately admitted measured start to enter the knee cap.
+
+        This does not admit a recovery or generate a pose. The caller must
+        validate its policy/start domain before enabling it. Existing targets
+        still pass every health/tilt guard and the configured envelope. Only
+        the path from an already-outside knee is rate limited instead of
+        snapping to the cap. Its excess decreases monotonically and expires.
+        Hip/servo-axis violations are not admitted. A new nominal clears it.
+        """
+        if self.envelope_deg is None:
+            raise ValueError("envelope reentry requires a configured envelope")
+        if (not math.isfinite(max_knee_excess_deg)
+                or not 0.0 < max_knee_excess_deg <= 15.0
+                or not math.isfinite(timeout_s) or not 0.0 < timeout_s <= 0.25):
+            raise ValueError("reentry needs knee excess in (0,15] deg and timeout in (0,0.25] s")
+        q = self._last_safe
+        hip_min, knee_max = np.radians(self.envelope_deg)
+        if (not np.all(np.isfinite(q))
+                or np.any(q < _JOINT_LIMIT_LO_RAD)
+                or np.any(q > _JOINT_LIMIT_HI_RAD)):
+            raise ValueError("reentry start is outside the servo-axis limits")
+        for leg in range(N_LEGS):
+            _, hip, knee = leg_joints(leg)
+            if q[hip] < hip_min - 1e-9:
+                raise ValueError("reentry does not admit a hip below its configured cap")
+            if q[knee] - q[hip] - knee_max > math.radians(max_knee_excess_deg) + 1e-9:
+                raise ValueError("reentry knee excess exceeds the admitted start domain")
+        self._envelope_reentry_ticks = max(1, int(math.ceil(timeout_s * self._hz)))
+
     def filter(self, proposed_q: np.ndarray, state: RobotState,
                *, ik_ok: bool = True, ik_reason: str = "",
                action: np.ndarray | None = None,
@@ -489,6 +522,31 @@ class SafetyLayer:
             # hinge-frame stops: hip >= hip_min, knee_abs - hip <= hinge max
             q = hardware_envelope.clip_robot_abs(
                 q, self.envelope_deg[0], self.envelope_deg[1], radians=True)
+
+        if self._envelope_reentry_ticks:
+            knee_max = math.radians(self.envelope_deg[1])
+            outside = False
+            for leg in range(N_LEGS):
+                joints = list(leg_joints(leg))
+                _, hip, knee = joints
+                old = self._last_safe
+                if old[knee] - old[hip] > knee_max + 1e-9:
+                    # The target is inside the convex envelope. One scalar
+                    # per leg preserves that inward direction while keeping
+                    # every joint within the active (possibly ramped) slew.
+                    delta = q[joints] - old[joints]
+                    alpha = min(1.0, max_dq / max(float(np.max(np.abs(delta))), 1e-12))
+                    q[joints] = old[joints] + alpha * delta
+                outside |= q[knee] - q[hip] > knee_max + 1e-9
+            self._envelope_reentry_ticks -= 1
+            if not outside:
+                self._envelope_reentry_ticks = 0
+            elif not self._envelope_reentry_ticks:
+                status.ok = False
+                status.terminate = True
+                status.reason = "envelope_reentry_timeout"
+                status.held = True
+                return self._last_safe.copy(), status
 
         self._last_safe = q.copy()
         return q, status

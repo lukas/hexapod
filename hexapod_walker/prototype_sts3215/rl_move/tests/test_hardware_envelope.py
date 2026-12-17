@@ -91,6 +91,64 @@ def test_set_envelope_only_tightens():
     assert legacy.set_envelope(-52.0, 125.0) == (-52.0, 125.0)
 
 
+def test_admitted_reentry_keeps_slew_and_moves_only_inward():
+    gate = SafetyLayer(_cfg(max_delta_q_deg=3.52,
+                            hip_min_deg=-52.0, knee_hinge_max_deg=125.0))
+    q = _pose(20.0, 100.0) * DEG
+    q[4:6] = np.array([-33.93, 102.22]) * DEG
+    gate.set_nominal(q)
+    gate.allow_envelope_reentry(max_knee_excess_deg=12.5)
+    target = _pose(17.0, 100.0) * DEG
+    excess = max(0.0, q[5] - q[4] - 125.0 * DEG)
+    for _ in range(13):
+        out, status = gate.filter(target, _state(q))
+        assert status.ok
+        assert np.max(np.abs(out - q)) <= 3.52 * DEG + 1e-12
+        new_excess = max(0.0, out[5] - out[4] - 125.0 * DEG)
+        assert new_excess <= excess + 1e-12
+        q, excess = out, new_excess
+        if excess < 1e-9:
+            break
+    assert excess < 1e-9
+    assert gate._envelope_reentry_ticks == 0
+    assert gate.envelope_deg == (-52.0, 125.0)
+
+
+def test_reentry_is_explicit_bounded_and_cleared_on_new_nominal():
+    gate = SafetyLayer(_cfg(max_delta_q_deg=3.52,
+                            hip_min_deg=-52.0, knee_hinge_max_deg=125.0))
+    q = _pose(-33.93, 102.22) * DEG
+    gate.set_nominal(q)
+    with pytest.raises(ValueError, match="excess"):
+        gate.allow_envelope_reentry(max_knee_excess_deg=10.0)
+    gate.allow_envelope_reentry(max_knee_excess_deg=12.5)
+    gate.set_nominal(q)
+    assert gate._envelope_reentry_ticks == 0
+    for bad in (float("nan"), 0.0, 16.0):
+        with pytest.raises(ValueError):
+            gate.allow_envelope_reentry(max_knee_excess_deg=bad)
+    gate.set_nominal(_pose(-53, 70) * DEG)
+    with pytest.raises(ValueError, match="hip"):
+        gate.allow_envelope_reentry(max_knee_excess_deg=12.5)
+
+
+def test_reentry_does_not_bypass_faults_or_expire_into_a_snap():
+    gate = SafetyLayer(_cfg(max_delta_q_deg=0.01,
+                            hip_min_deg=-52.0, knee_hinge_max_deg=125.0))
+    q = _pose(-33.93, 102.22) * DEG
+    gate.set_nominal(q)
+    gate.allow_envelope_reentry(max_knee_excess_deg=12.5, timeout_s=0.02)
+    out, status = gate.filter(_pose(17, 100) * DEG, _state(q))
+    assert status.terminate and status.reason == "envelope_reentry_timeout"
+    np.testing.assert_array_equal(out, q)
+    gate.allow_envelope_reentry(max_knee_excess_deg=12.5)
+    state = _state(q)
+    state.bus_ok = False
+    out, status = gate.filter(_pose(17, 100) * DEG, state)
+    assert status.terminate and status.reason == "bus_fail"
+    np.testing.assert_array_equal(out, q)
+
+
 def test_trained_safety_contract_from_command_and_sidecar(tmp_path):
     from rl_move.sim.trained_profile import trained_safety_contract
     ck = tmp_path / "ppo_goal_x.zip"; ck.write_bytes(b"0")

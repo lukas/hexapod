@@ -4,6 +4,16 @@ import copy
 import numpy as np
 import pytest
 
+
+def test_initial_model_attitude_requires_explicit_finite_provenance():
+    from rl_move.sim.eval_deployed_walk import initial_model_attitude
+    rp, record = initial_model_attitude(2., -3., "selected support-plane fit")
+    np.testing.assert_allclose(rp, np.deg2rad([2., -3.]))
+    assert record["provenance"] == "selected support-plane fit"
+    for roll, pitch, source in [(np.nan, 0., "fit"), (0., np.inf, "fit"), (0., 0., " ")]:
+        with pytest.raises(ValueError, match="explicit provenance"):
+            initial_model_attitude(roll, pitch, source)
+
 from rl_move.action_decoder import joint_action_decoder_from_cfg
 from rl_move.config import load_config
 from rl_move.sim.eval_deployed_walk import (

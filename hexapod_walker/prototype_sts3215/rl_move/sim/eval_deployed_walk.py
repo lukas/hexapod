@@ -98,9 +98,21 @@ def motion_metrics(trace: list[dict], duration_s: float) -> dict:
     return result
 
 
+def initial_model_attitude(body_roll_deg: float, body_pitch_deg: float,
+                           provenance: str) -> tuple[np.ndarray, dict]:
+    """Require a caller-owned placement assumption, never an old IMU flag."""
+    rp = np.asarray([body_roll_deg, body_pitch_deg], dtype=float)
+    if not np.all(np.isfinite(rp)) or not str(provenance).strip():
+        raise ValueError("initial model attitude needs finite roll/pitch and explicit provenance")
+    return np.deg2rad(rp), {"roll_deg": float(rp[0]), "pitch_deg": float(rp[1]),
+                           "provenance": str(provenance).strip()}
+
+
 def run_probe(policy_path: Path, training: dict, runtime: dict, feedback: dict,
               *, write_hz: float, snapshot_hz: float, duration_s: float,
-              vx: float, vy: float, rot60: bool, compare: bool, out: Path) -> dict:
+              vx: float, vy: float, rot60: bool, compare: bool, out: Path,
+              body_roll_deg: float, body_pitch_deg: float,
+              attitude_source: str) -> dict:
     import mujoco
     from linux_control.rl_policy import _walk_vel_ref
     from rl_move.np_policy import load_np_policy
@@ -114,16 +126,15 @@ def run_probe(policy_path: Path, training: dict, runtime: dict, feedback: dict,
     decoder = JointActionDecoder.from_meta(model.meta)
     cfg = deployed_walk_config(training, runtime, model.meta,
                                write_hz=write_hz, snapshot_hz=snapshot_hz)
-    if feedback.get("body_frame_calibrated") is not True:
-        raise ValueError("initial pose requires explicitly calibrated body roll/pitch")
+    rp, attitude = initial_model_attitude(body_roll_deg, body_pitch_deg, attitude_source)
     q = np.deg2rad([j["deg"] for j in feedback["joints"]])
-    rp = np.deg2rad([feedback["body_roll_deg"], feedback["body_pitch_deg"]])
     if q.shape != (18,) or not np.all(np.isfinite(np.r_[q, rp])):
         raise ValueError("initial pose requires 18 finite joints and finite body attitude")
     out.mkdir(parents=True, exist_ok=True)
     modes = [(2., True)] if not compare else [(1., False), (2., False), (1., True), (2., True)]
     report = {"policy_sha256": hashlib.sha256(policy_path.read_bytes()).hexdigest(),
               "config": cfg, "initial_feedback": feedback,
+              "initial_model_attitude": attitude,
               "observation_joint_reference": {
                   "mode": "walk_start",
                   "source": "hexapod_core.joint_frame.walk_start_pose_degrees",
@@ -206,6 +217,9 @@ def main() -> None:
         parser.add_argument("--" + key, type=Path, required=True)
     parser.add_argument("--write-hz", type=float, required=True)
     parser.add_argument("--snapshot-hz", type=float, required=True)
+    parser.add_argument("--body-roll-deg", type=float, required=True)
+    parser.add_argument("--body-pitch-deg", type=float, required=True)
+    parser.add_argument("--attitude-source", required=True)
     parser.add_argument("--duration-s", type=float, default=5.)
     parser.add_argument("--vx", type=float, default=.06)
     parser.add_argument("--vy", type=float, default=0.)
@@ -216,7 +230,9 @@ def main() -> None:
                        json.loads(args.runtime_config.read_text()), json.loads(args.feedback.read_text()),
                        write_hz=args.write_hz, snapshot_hz=args.snapshot_hz,
                        duration_s=args.duration_s, vx=args.vx, vy=args.vy,
-                       rot60=args.rot60, compare=args.compare, out=args.out)
+                       rot60=args.rot60, compare=args.compare, out=args.out,
+                       body_roll_deg=args.body_roll_deg, body_pitch_deg=args.body_pitch_deg,
+                       attitude_source=args.attitude_source)
     print(json.dumps(report["cases"], indent=2))
 
 

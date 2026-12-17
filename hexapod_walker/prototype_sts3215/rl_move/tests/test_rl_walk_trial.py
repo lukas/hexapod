@@ -19,6 +19,19 @@ def _complete_job_feedback(stamp=100.0):
                         "load_pct": 4.0, "volt": 12.0} for _ in range(18)]}
 
 
+def test_learned_job_completion_rejects_old_calibration_and_failed_stand():
+    demo = {"name": "rl_policy_stand", "status": "learned RL rise done · maxI 0.2"}
+    terminal = {"name": "rl_policy_stand", "result": {"ok": True, "mode": "stand"}}
+    assert walk_trial.learned_job_completed("stand", demo, terminal)
+    terminal["result"] = {"ok": True, "mode": "calibration_report"}
+    assert not walk_trial.learned_job_completed("stand", demo, terminal)
+    terminal["result"] = {"ok": True, "mode": "stand", "stood": False}
+    assert not walk_trial.learned_job_completed("stand", demo, terminal)
+    terminal["result"] = {"ok": True, "mode": "stand"}
+    demo["status"] = "estopped"
+    assert not walk_trial.learned_job_completed("stand", demo, terminal)
+
+
 def test_job_guard_missing_attitude_cannot_clear_failure_counter():
     guard = walk_trial.JobHealthGuard()
     for index in range(3):

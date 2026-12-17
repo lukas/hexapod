@@ -246,6 +246,23 @@ class TelemetryLost(RuntimeError):
     """Three consecutive invalid/unavailable observations; health is unknown."""
 
 
+def learned_job_completed(job: str, demo: dict, terminal: dict) -> bool:
+    """A historical calibration report is never a learned-job result."""
+    result = terminal.get("result") or {}
+    label = {"stand": "learned RL rise", "lower": "learned RL lower",
+             "walk": "RL walk"}[job]
+    expected_name = f"rl_policy_{job}"
+    return bool(
+        demo.get("name") == terminal.get("name") == expected_name
+        and result.get("mode") == job
+        and result.get("ok") is True
+        and result.get("stood") is not False
+        # The worker publishes result and this explicit done status together.
+        # Abort/preemption statuses cannot inherit an old ok calibration.
+        and str(demo.get("status") or "").startswith(f"{label} done")
+    )
+
+
 class JobHealthGuard:
     """Validate the entire observation before resetting failures or voting."""
 
@@ -468,13 +485,18 @@ class Trial:
                         and (observed_running or self.args.job != "observe")):
                     terminal = self.request("/api/calibrate")
                     result = terminal.get("result") or {}
+                    learned_complete = (
+                        self.args.job != "observe"
+                        and learned_job_completed(self.args.job, demo, terminal))
                     self.results.append({"phase": self.phase, "name": demo.get("name"),
+                                         "observed_terminal": True,
+                                         "learned_completion": learned_complete,
                                          "observed_active_s": (time.monotonic() - active_started
                                                                if active_started is not None else None),
                                          "result": result})
                     self.event("job_terminal", self.results[-1])
                     self.motion_started = False
-                    if result.get("ok") is not True:
+                    if self.args.job != "observe" and not learned_complete:
                         raise RuntimeError(f"job ended: {result.get('error') or demo.get('status')}")
                     self.completed = True
                     return

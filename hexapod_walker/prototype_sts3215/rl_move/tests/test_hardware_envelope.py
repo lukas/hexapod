@@ -149,6 +149,35 @@ def test_reentry_does_not_bypass_faults_or_expire_into_a_snap():
     np.testing.assert_array_equal(out, q)
 
 
+def test_hip_and_knee_reentry_is_bounded_inward_and_rate_limited():
+    gate = SafetyLayer(_cfg(max_delta_q_deg=3.52,
+                            hip_min_deg=-52.0, knee_hinge_max_deg=125.0))
+    q = _pose(-59.06, 66.36) * DEG
+    q[4:6] = np.array([-39.11, 91.93]) * DEG
+    gate.set_nominal(q)
+    for bad in (float("nan"), -0.1, 10.1, 7.0):
+        with pytest.raises(ValueError, match="hip"):
+            gate.allow_envelope_reentry(max_knee_excess_deg=7.1,
+                                       max_hip_excess_deg=bad)
+    gate.allow_envelope_reentry(max_knee_excess_deg=7.1,
+                               max_hip_excess_deg=8.0)
+    # Even an outward policy request must approach both caps monotonically.
+    target = _pose(-75.0, 100.0) * DEG
+    for _ in range(13):
+        out, status = gate.filter(target, _state(q))
+        assert status.ok
+        assert np.max(np.abs(out - q)) <= 3.52 * DEG + 1e-12
+        for cap_error in (lambda a: np.maximum(-52 * DEG - a[1::3], 0),
+                          lambda a: np.maximum(a[2::3] - a[1::3] - 125 * DEG, 0)):
+            assert np.all(cap_error(out) <= cap_error(q) + 1e-12)
+        q = out
+        if not gate._envelope_reentry_ticks:
+            break
+    assert gate._envelope_reentry_ticks == 0
+    assert np.min(q[1::3]) >= -52 * DEG - 1e-9
+    assert np.max(q[2::3] - q[1::3]) <= 125 * DEG + 1e-9
+
+
 def test_trained_safety_contract_from_command_and_sidecar(tmp_path):
     from rl_move.sim.trained_profile import trained_safety_contract
     ck = tmp_path / "ppo_goal_x.zip"; ck.write_bytes(b"0")

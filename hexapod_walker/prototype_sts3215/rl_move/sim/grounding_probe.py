@@ -6,7 +6,9 @@ Example: uv run python -m rl_move.sim.grounding_probe --source preflight.json
   --output /absolute/experiment --roll-deg 0 --pitch-deg 0
   --attitude-provenance 'level chassis hypothesis; not calibrated IMU'
   --write-speed 2000 --write-acc 80
-Only all-case eligible trajectories are emitted as candidate command files.
+The fixed-foot IK path is geometric feasibility evidence only. Dynamic replay
+issues one endpoint with the shared ease_to_pose profile sizing, not that path.
+Only all-case eligible endpoints are emitted as candidate command files.
 """
 from __future__ import annotations
 
@@ -19,7 +21,8 @@ from pathlib import Path
 import numpy as np
 
 from hexapod_core.hardware_envelope import clip_robot_abs, stops_for
-from hexapod_core.joint_frame import (N_JOINTS, N_LEGS,
+from motor_setup.feetech_bus import DEFAULT_SPEED, DEFAULT_ACC, COUNTS_PER_DEG
+from hexapod_core.joint_frame import (N_JOINTS, N_LEGS, SERVO_IDS,
     robot_abs_rad_to_mujoco_rel_rad, mujoco_rel_rad_to_robot_abs_rad)
 from .eval_deployed_walk import initial_motor_goal, place_encoder_hold
 from .compare_standup import CONTACT_N
@@ -188,10 +191,11 @@ def plan(env, measured, held, drop_mm, seconds):
     return commands, maximum_residual
 
 
-def replay(env, commands):
+def replay(env, commands, measured):
     import mujoco
     from unittest.mock import patch
     from .lower_rest import measure_body_support
+    from motor_setup.inplace_demos import _glide_speed_acc
     metric = LoadedFootMetrics()
     rows = []
     start_body = env.data.xpos[env._chassis_bid].copy()
@@ -199,6 +203,9 @@ def replay(env, commands):
     start_time = float(env.data.time)
     stage = "initial_hold"
     real_step = mujoco.mj_step
+    duration = (len(commands)-1)*env.dt
+    speed, acc = _glide_speed_acc(np.degrees(measured).tolist(),
+        np.degrees(commands[-1]).tolist(), set(SERVO_IDS), duration)
 
     def sample(model, data, *a, **kw):
         real_step(model, data, *a, **kw)
@@ -215,18 +222,23 @@ def replay(env, commands):
             **measure_body_support(model, data, env._chassis_bid)))
 
     sequence = [("initial_hold", commands[0])] * round(.5/env.dt)
-    sequence += [("descent", q) for q in commands[1:]]
+    sequence += [("descent", commands[-1])] * (len(commands)-1)
     sequence += [("final_hold", commands[-1])] * round(1./env.dt)
     with patch.object(mujoco, "mj_step", sample):
+        issued = False
         for stage, q in sequence:
-            env._cmd = q.copy()
-            env._profile.command(robot_abs_rad_to_mujoco_rel_rad(q),
-                                 speed_deg_s=env.write_speed_deg_s, acc_units=env.write_acc_units)
+            if stage == "descent" and not issued:
+                env._cmd = q.copy()
+                env._profile.command(robot_abs_rad_to_mujoco_rel_rad(q),
+                                     speed_deg_s=speed/COUNTS_PER_DEG, acc_units=acc)
+                issued = True
             env._advance()
             env._step_i += 1
     warm = [r for r in rows if r["stage"] == "initial_hold"]
     warm_drift = max(float(np.linalg.norm(np.asarray(r["body_xyz_m"])-start_body)*1000) for r in warm)
     report = dict(**metric.report(), max_tilt_deg=max(r["tilt_deg"] for r in rows),
+        execution="one endpoint command, shared ease_to_pose servo trapezoid sizing",
+        glide_speed=speed, glide_acc=acc, endpoint_writes=int(issued),
         self_contact_samples=sum(r["self_contacts"] > 0 for r in rows),
         envelope_ok=all(r["envelope_ok"] for r in rows),
         initial_hold_body_drift_mm=warm_drift,
@@ -251,8 +263,8 @@ def main():
     p.add_argument("--pitch-deg", type=float, required=True)
     p.add_argument("--attitude-provenance", required=True)
     p.add_argument("--seconds", type=float, default=3.)
-    p.add_argument("--write-speed", type=int, required=True)
-    p.add_argument("--write-acc", type=int, required=True)
+    p.add_argument("--write-speed", type=int, default=DEFAULT_SPEED)
+    p.add_argument("--write-acc", type=int, default=DEFAULT_ACC)
     args = p.parse_args()
     if not args.attitude_provenance.strip() or not np.isfinite([args.roll_deg, args.pitch_deg, args.seconds]).all() or args.seconds < 1:
         p.error("explicit finite attitude and duration >=1 second required")
@@ -277,7 +289,8 @@ def main():
         hardware_ready=False, physical_support_claimed=False,
         limitations=["No calibrated mass/compliance/torque-limit equivalence or cable model.",
             "Bus profile is an explicit replay assumption, not inferred from the input hold record.",
-            "50 Hz targets, contacts/collisions measured at every physics substep.",
+            "50 Hz geometric IK samples are not streamed: replay issues one endpoint with ease_to_pose profile sizing.",
+            "Contacts/collisions measured at every physics substep; physical arrival timing is not certified.",
             "Source walk-start preflight rejection is retained; no walk admission is attempted.",
             "Load handoffs: dominant-foot changes sustained for three physics samples."], runs=[])
     for drop in (2., 5.):
@@ -299,7 +312,7 @@ def main():
                 if name == "nominal":
                     commands, residual = plan(env, measured, held, drop, args.seconds)
                     record["max_fixed_foot_solver_residual_mm"] = residual
-                metrics, rows = replay(env, commands)
+                metrics, rows = replay(env, commands, measured)
                 record.update(metrics)
                 (args.output/f"drop{drop:g}-{name}-trace.json").write_text(json.dumps(rows))
             except (ValueError, RuntimeError) as exc:
@@ -315,7 +328,9 @@ def main():
         if len(selected) == 5 and all(r["eligible_model_trajectory"] for r in selected):
             (args.output/f"candidate-drop{drop:g}.json").write_text(json.dumps(dict(
                 source_sha256=result["source_sha256"], hold_revision=source["initial_hold"]["revision"],
-                hardware_ready=False, dt_s=1/50, command_deg=np.degrees(commands).tolist()), indent=2))
+                hardware_ready=False, seconds=args.seconds,
+                q_deg=np.degrees(commands[-1]).tolist(),
+                execution="api/pose endpoint; shared ease_to_pose sizing; physical admission still required"), indent=2))
     (args.output/"report.json").write_text(json.dumps(result, indent=2))
 
 

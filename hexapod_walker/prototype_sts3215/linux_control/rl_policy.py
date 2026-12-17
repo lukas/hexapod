@@ -51,6 +51,7 @@ import threading
 import time
 from dataclasses import dataclass, replace
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 
@@ -3207,6 +3208,114 @@ def measured_recovery_entry(weights_path: Path, mode: str) -> dict:
     return entry
 
 
+def measured_walk_entry(weights_path: Path) -> dict:
+    """Admit only a recorded, evaluated three-second measured-pose walk.
+
+    The metadata records offline evidence; it is not a force-start switch.
+    No source hashing or simulator work occurs during hardware preflight.
+    """
+    from hexapod_core.joint_frame import walk_start_pose_degrees
+
+    meta = json.loads(Path(weights_path).read_text())["meta"]
+    require_robot_abs_joint_frame(meta, source=str(weights_path))
+    entry = dict(meta.get("measured_walk_entry") or {})
+    anchor = np.asarray(entry.get("q_anchor_deg"), dtype=float)
+    if (entry.get("version") != 1 or entry.get("mode") != "walk"
+            or meta.get("architecture") != "mlp" or meta.get("obs_dim") not in (72, 75)
+            or meta.get("act_dim") != N_JOINTS
+            or anchor.shape != (N_JOINTS,) or not np.all(np.isfinite(anchor))):
+        raise ValueError("walk requires an evaluated measured_walk_entry artifact")
+    p = SimpleNamespace(meta=meta)
+    hz = _policy_timing(p).policy_hz
+    speed, acc = _policy_bus_profile(p, {})
+    dq, explicit = _policy_safety_max_delta_q_deg(p, {}, hz)
+    raw_dq = meta.get("safety_max_delta_q_deg", meta.get("max_delta_q_deg",
+                      (meta.get("safety") or {}).get("max_delta_q_deg")))
+    contract = {"obs_dim": meta["obs_dim"], "training_hz": hz,
+                "write_speed": speed, "write_acc": acc, "max_delta_q_deg": dq}
+    if (hz != 50.0 or meta.get("training_hz") != hz
+            or meta.get("control_hz") != hz or not explicit or raw_dq != dq
+            or (speed, acc, dq) not in ((4095, 254, 3.5), (400, 20, .75))
+            or meta.get("bus_write_speed") != speed or meta.get("bus_write_acc") != acc
+            or entry.get("policy_contract") != contract):
+        raise ValueError("measured walk differs from its evaluated policy/motor contract")
+    for key, upper in (("q_radius_deg", .5), ("max_tilt_deg", 8.0)):
+        value = float(entry.get(key, float("nan")))
+        if not math.isfinite(value) or not 0 < value <= upper:
+            raise ValueError(f"measured walk {key} must be in (0,{upper}]")
+        entry[key] = value
+    command = entry.get("command") or {}
+    vx = float(command.get("vx", float("nan")))
+    if (command.get("duration_s") != 3.0 or command.get("vy") != 0.0
+            or not math.isfinite(vx) or not 0 < vx <= .08
+            or type(command.get("rot60")) is not bool):
+        raise ValueError("measured walk requires its evaluated forward three-second command")
+    for key in ("source_policy_sha256", "evaluation_sha256"):
+        value = str(entry.get(key, ""))
+        if len(value) != 64 or any(c not in "0123456789abcdef" for c in value):
+            raise ValueError(f"measured walk requires recorded {key}")
+    if np.max(np.abs(anchor - np.asarray(walk_start_pose_degrees()))) > WALK_START_TOL_DEG:
+        raise ValueError("measured walk anchor is outside the normal walk start domain")
+    safety = SafetyLayer(load_config(str(_HERE.parent / "rl_move/config.yaml")))
+    _apply_policy_envelope(safety, p, host="hexapod2")
+    _measured_walk_geometry(anchor, safety)
+    return entry
+
+
+def _measured_walk_geometry(q_deg, safety: SafetyLayer) -> None:
+    from hexapod_core.hardware_envelope import clip_robot_abs
+    from motor_setup.feetech_bus import robot_pose_to_raw_degrees
+
+    robot_pose_to_raw_degrees(q_deg)  # refuse, never clip, servo-axis violations
+    clipped = clip_robot_abs(q_deg, *safety.envelope_deg)
+    if not np.allclose(clipped, q_deg, rtol=0, atol=1e-9):
+        raise ValueError("measured walk pose is outside the existing joint envelope")
+
+
+def _measured_walk_command_error(entry, *, vx, vy, duration_s, rot60, turn,
+                                 allow_step_stand=False) -> str:
+    command = {"vx": vx, "vy": vy, "duration_s": duration_s, "rot60": rot60}
+    if allow_step_stand or turn is not None or command != entry["command"]:
+        return "measured walk requires its exact evaluated command and start path"
+    return ""
+
+
+def _measured_walk_sample_error(state, previous, entry: dict,
+                                safety: SafetyLayer) -> str:
+    """Check one existing post-arm warmup sample; no additional bus reads."""
+    try:
+        if state is None or not state.bus_ok or not state.imu_ok:
+            return "position/IMU unavailable"
+        timing, prev = state.timing or {}, previous.timing or {}
+        if (not _u16_seq_advanced(timing["snapshot_seq"], prev["snapshot_seq"])
+                or state.timestamp <= previous.timestamp
+                or timing["feedback_sample_seq"] == prev["feedback_sample_seq"]
+                or not timing.get("feedback_sample_fresh")):
+            return "warmup samples are not physically distinct"
+        age = time.monotonic() - float(state.timestamp)
+        ages = [float(timing[k]) / 1000 for k in ("pos_age_ms", "imu_age_ms")]
+        if (not all(math.isfinite(a) and a >= 0 for a in [age, *ages])
+                or age + max(ages) > DRIVE_ASYNC_STATE_MAX_AGE_S):
+            return "warmup sample is stale"
+        tagged = replace(state, timing={**timing, "async_feedback_fresh": True})
+        error = _async_health_safety_error(safety, tagged)
+        if error:
+            return error
+        tilt = np.asarray([state.imu_roll, state.imu_pitch]) * RAD2DEG
+        gyro = np.asarray(state.imu_gyro) * RAD2DEG
+        if (not np.all(np.isfinite(tilt)) or not np.all(np.isfinite(gyro))
+                or np.max(np.abs(tilt)) > entry["max_tilt_deg"]
+                or np.max(np.abs(gyro)) > 30.0):
+            return "measured walk start is not upright and quiet"
+        q = np.asarray(state.joint_position) * RAD2DEG
+        _measured_walk_geometry(q, safety)
+        if np.max(np.abs(q - np.asarray(entry["q_anchor_deg"]))) > entry["q_radius_deg"]:
+            return "pose drifted outside the evaluated measured walk domain"
+    except (AttributeError, KeyError, TypeError, ValueError) as error:
+        return f"invalid measured walk warmup: {error}"
+    return ""
+
+
 def _recovery_trip_can_hold(reason: str, state, entry: dict | None, bus) -> bool:
     """Keep support on a quiet recovery-domain boundary, never a hard fault."""
     if reason == "envelope_reentry_timeout":
@@ -3274,7 +3383,8 @@ def _expected_start_options_deg(
 
 def preflight(bus, mode: str, *, allow_step_stand: bool = False,
               replant_tol_deg: float | None = None,
-              recovery_entry: dict | None = None
+              recovery_entry: dict | None = None,
+              walk_entry: dict | None = None
               ) -> tuple[bool, str, dict]:
     """All checks are read-only. Returns (ok, reason, details).
 
@@ -3304,6 +3414,13 @@ def preflight(bus, mode: str, *, allow_step_stand: bool = False,
     options, err = _expected_start_options_deg(
         mode, allow_step_stand=allow_step_stand,
         recovery_entry=recovery_entry)
+    if walk_entry is not None:
+        if mode != "walk" or recovery_entry is not None or allow_step_stand:
+            return False, "measured walk entry cannot select another start path", {}
+        options = [("evaluated_measured_walk", np.asarray(walk_entry["q_anchor_deg"]),
+                    walk_entry["q_radius_deg"])]
+        if max(abs(roll), abs(pitch)) > walk_entry["max_tilt_deg"]:
+            return False, "measured walk tilt exceeds its evaluated start domain", {}
     if options is None:
         return False, err, {}
     checks = []
@@ -3564,6 +3681,10 @@ def _run_policy_move_impl(drive, mode: str, *, on_progress=None,
     ``stand_handoff`` (stand only): normal interactive learned stands
     finish once the trained ramp is done and tilt/current stay calm for
     a short window. Disable it for full-profile validation/soak runs.
+    ``recover_from_present`` requires an artifact with an evaluated entry.
+    For walk it skips scripted replanting, retains the canonical observation
+    nominal, and starts slew from three fresh healthy measured warmup samples.
+    Only the artifact's exact bounded command is admitted.
     """
     assert mode in ("stand", "lower", "walk")
     if turn is not None and mode != "walk":
@@ -3577,6 +3698,9 @@ def _run_policy_move_impl(drive, mode: str, *, on_progress=None,
     if bus is None or drive.dry_run:
         return {"ok": False, "error": "no bus"}
 
+    requested_walk_command = dict(vx=vx, vy=vy, duration_s=duration_s,
+                                  rot60=rot60, turn=turn,
+                                  allow_step_stand=allow_step_stand_start)
     cfg = load_config(str(_HERE.parent / "rl_move" / "config.yaml"))
     canon = None
     mirror = None
@@ -3694,15 +3818,30 @@ def _run_policy_move_impl(drive, mode: str, *, on_progress=None,
     })
 
     recovery_entry = None
+    walk_entry = None
     if recover_from_present:
         if tilt_trip_deg or extra_hold_s:
             return {"ok": False, "error": "recovery uses its evaluated tilt and duration contract"}
         try:
-            recovery_entry = measured_recovery_entry(wpath, mode)
+            if mode == "walk":
+                walk_entry = measured_walk_entry(wpath)
+                error = _measured_walk_command_error(walk_entry, **requested_walk_command)
+                if error:
+                    raise ValueError(error)
+                error = _measured_walk_command_error(
+                    walk_entry, vx=vx, vy=vy, duration_s=total_s,
+                    rot60=canon is not None, turn=turn,
+                    allow_step_stand=allow_step_stand_start)
+                if error:
+                    raise ValueError(error)
+            else:
+                recovery_entry = measured_recovery_entry(wpath, mode)
         except (KeyError, TypeError, ValueError, OSError) as error:
             return {"ok": False, "error": str(error)}
     preflight_kw = ({"recovery_entry": recovery_entry}
                     if recovery_entry is not None else {})
+    if walk_entry is not None:
+        preflight_kw["walk_entry"] = walk_entry
     ok, reason, details = preflight(
         bus, mode,
         allow_step_stand=bool(allow_step_stand_start and mode == "walk"),
@@ -3713,9 +3852,13 @@ def _run_policy_move_impl(drive, mode: str, *, on_progress=None,
             debug, {"ok": False, "error": f"preflight: {reason}", **details})
     start_target_deg = None
     if mode == "walk":
-        start_target_deg, start_err = _preflight_start_target_deg(
-            mode, details,
-            allow_step_stand=bool(allow_step_stand_start and mode == "walk"))
+        if walk_entry is not None:
+            from hexapod_core.joint_frame import walk_start_pose_degrees
+            start_target_deg = np.asarray(walk_start_pose_degrees(), dtype=float)
+        else:
+            start_target_deg, start_err = _preflight_start_target_deg(
+                mode, details,
+                allow_step_stand=bool(allow_step_stand_start and mode == "walk"))
         if start_target_deg is None:
             return _finish_debug(
                 debug, {"ok": False, "error": f"preflight: {start_err}",
@@ -3747,7 +3890,7 @@ def _run_policy_move_impl(drive, mode: str, *, on_progress=None,
 
     est = RobotStateEstimator(bus, cfg)
     try:
-        _arm_present_pose(
+        armed_state = _arm_present_pose(
             bus, drive, est, write_speed=write_speed, write_acc=write_acc,
             abort_check=abort_check, status="rl policy armed")
     except Exception as e:
@@ -3776,16 +3919,20 @@ def _run_policy_move_impl(drive, mode: str, *, on_progress=None,
     # Walk policies expect the simulator's normal walk-start frame. Do not let
     # a sag during arming become the new nominal pose.
     if mode == "walk" and start_target_deg is not None:
-        state_robot, refresh, start_err = _refresh_verified_start_pose(
-            bus, est, start_target_deg, timing=timing,
-            write_speed=write_speed, write_acc=write_acc,
-            abort_check=abort_check, label=str(details.get("start_pose")),
-            debug=debug)
-        details["start_refresh"] = refresh
-        if start_err:
-            return _finish_debug(
-                debug, {"ok": False, "error": start_err, "held_pose": True,
-                        "limped": False, "preflight": details})
+        if walk_entry is not None:
+            state_robot = armed_state
+            details["start_mode"] = "evaluated_measured_walk"
+        else:
+            state_robot, refresh, start_err = _refresh_verified_start_pose(
+                bus, est, start_target_deg, timing=timing,
+                write_speed=write_speed, write_acc=write_acc,
+                abort_check=abort_check, label=str(details.get("start_pose")),
+                debug=debug)
+            details["start_refresh"] = refresh
+            if start_err:
+                return _finish_debug(
+                    debug, {"ok": False, "error": start_err, "held_pose": True,
+                            "limped": False, "preflight": details})
         q_nom_robot = np.asarray(start_target_deg, dtype=float) * DEG2RAD
     else:
         # Stance/lower policies still use the exact pose they start from.
@@ -3799,33 +3946,43 @@ def _run_policy_move_impl(drive, mode: str, *, on_progress=None,
                     "error": "feedback unavailable during settle"}
         q_nom_robot = state_robot.joint_position.copy()
     q_nom = q_nom_robot.copy()
-    est.set_commanded(q_nom_robot)
-    bus.write_all((q_nom_robot * RAD2DEG).tolist(), speed=write_speed,
+    # Observation reference stays canonical; every hold and slew seed must
+    # instead use the actual pose for an explicitly evaluated measured entry.
+    q_initial = (state_robot.joint_position.copy() if walk_entry is not None
+                 else q_nom_robot.copy())
+    est.set_commanded(q_initial)
+    bus.write_all((q_initial * RAD2DEG).tolist(), speed=write_speed,
                   acc=write_acc)
-    last_q_robot_cmd = q_nom_robot.copy()
+    last_q_robot_cmd = q_initial.copy()
     est.reset_episode_filters()
     warmup_good = 0
     warmup_stale = 0
+    warmup_error = ""
     for _ in range(3):
         try:
-            sampled = est.update(want_full_feedback=False)
+            sampled = est.update(want_full_feedback=walk_entry is not None)
         except Exception:
             sampled = None
-        if sampled is not None and sampled.bus_ok:
+        sample_error = (_measured_walk_sample_error(sampled, state_robot, walk_entry, safety)
+                        if walk_entry is not None else "")
+        if sampled is not None and sampled.bus_ok and not sample_error:
             state_robot = sampled
             warmup_good += 1
         else:
             warmup_stale += 1
+            warmup_error = sample_error
         time.sleep(timing.policy_dt)
     if warmup_stale:
         details["start_warmup"] = {
             "snapshot_samples": warmup_good,
             "stale_samples": warmup_stale,
         }
-    if state_robot is None or not state_robot.bus_ok:
+    if (state_robot is None or not state_robot.bus_ok
+            or (walk_entry is not None and warmup_good != 3)):
         return _finish_debug(
             debug, {"ok": False,
-                    "error": "feedback unavailable during start warmup",
+                    "error": warmup_error or "feedback unavailable during start warmup",
+                    "held_pose": True, "limped": False,
                     "preflight": details,
                     "start_warmup": details.get("start_warmup")})
     if recovery_entry is not None:
@@ -3876,9 +4033,16 @@ def _run_policy_move_impl(drive, mode: str, *, on_progress=None,
                         "preflight": details,
                         "async_snapshot": async_sampler_last_stats})
         state_robot = state_ready
+    if walk_entry is not None:
+        last_q_robot_cmd = state_robot.joint_position.copy()
+        est.set_commanded(last_q_robot_cmd)
+        debug.event("measured_walk_entry", contract=walk_entry,
+                    initial_hold_deg=(q_initial * RAD2DEG).tolist(),
+                    slew_seed_deg=(last_q_robot_cmd * RAD2DEG).tolist(),
+                    observation_nominal_deg=(q_nom * RAD2DEG).tolist())
     state = _state_for_policy_frame(state_robot, joint_frame)
     tilt_ref0 = (state.imu_roll, state.imu_pitch)
-    safety.set_nominal(q_nom)
+    safety.set_nominal(last_q_robot_cmd if walk_entry is not None else q_nom)
     safety.set_tilt_reference(*tilt_ref0)
     if recovery_entry is not None:
         safety.allow_envelope_reentry(
@@ -3945,6 +4109,8 @@ def _run_policy_move_impl(drive, mode: str, *, on_progress=None,
                     "training_hz": timing.policy_hz,
                     "policy_joint_frame": joint_frame,
                     "policy_joint_contract": JOINT_CONTRACT}
+    if walk_entry is not None:
+        result["start_mode"] = "evaluated_measured_walk"
     last_good_stream_state = state_robot
     stale_stream_ticks = 0
     stale_stream_samples = 0

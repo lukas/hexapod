@@ -1272,8 +1272,8 @@ class RlApi:
         mode = (mode or "stand").strip().lower()
         if mode not in ("stand", "lower", "walk"):
             return {"ok": False, "error": f"bad mode {mode!r}"}
-        if recover_from_present and (mode not in ("stand", "lower") or not learned):
-            return {"ok": False, "error": "measured recovery requires an explicit learned stance role"}
+        if recover_from_present and mode != "walk" and not learned:
+            return {"ok": False, "error": "measured recovery requires an explicit learned role"}
         if self.drive.bus is not None:
             blocked = self._bus_admission_error()
             if blocked is not None:
@@ -1310,6 +1310,24 @@ class RlApi:
             return {"ok": False, "error": f"rl_policy missing: {e}"}
         if self.drive.dry_run or not self.drive.bus:
             return {"ok": False, "error": "no bus"}
+        recovery_kw = {}
+        if recover_from_present:
+            if tilt_trip_deg or extra_hold_s:
+                return {"ok": False, "error": "recovery uses its evaluated tilt and duration contract"}
+            try:
+                from rl_policy import (measured_recovery_entry, measured_walk_entry,
+                                       _measured_walk_command_error)
+                if mode == "walk":
+                    entry = measured_walk_entry(weights_path)
+                    error = _measured_walk_command_error(entry, vx=vx, vy=vy,
+                        duration_s=duration_s, turn=turn, rot60=rot60)
+                    if error:
+                        return {"ok": False, "error": error}
+                    recovery_kw["walk_entry"] = entry
+                else:
+                    recovery_kw["recovery_entry"] = measured_recovery_entry(weights_path, mode)
+            except (KeyError, TypeError, ValueError, OSError) as error:
+                return {"ok": False, "error": str(error)}
         if self._demo_thread and self._demo_thread.is_alive():
             if self._drive_active():
                 # Stand/Sit during a drive session flips models
@@ -1324,15 +1342,6 @@ class RlApi:
 
         # Preflight before claiming the worker slot so refusals are
         # instant and motion-free.
-        recovery_kw = {}
-        if recover_from_present:
-            if tilt_trip_deg or extra_hold_s:
-                return {"ok": False, "error": "recovery uses its evaluated tilt and duration contract"}
-            try:
-                from rl_policy import measured_recovery_entry
-                recovery_kw["recovery_entry"] = measured_recovery_entry(weights_path, mode)
-            except (KeyError, TypeError, ValueError, OSError) as error:
-                return {"ok": False, "error": str(error)}
         ok, reason, details = preflight(self.drive.bus, mode, **recovery_kw)
         acquire_first: str | None = None
         if not ok:

@@ -71,7 +71,7 @@ def test_explicit_entry_does_not_change_normal_preflight(artifact, monkeypatch):
     assert not policy.preflight(bus, "lower", recovery_entry=entry)[0]
 
 
-@pytest.mark.parametrize("mode,learned", [("stand", False), ("lower", False), ("walk", True)])
+@pytest.mark.parametrize("mode,learned", [("stand", False), ("lower", False)])
 def test_recovery_never_selects_scripted_or_wrong_role(mode, learned):
     api = RlApi()
     result = api.rl_policy_move(mode=mode, learned=learned, recover_from_present=True)

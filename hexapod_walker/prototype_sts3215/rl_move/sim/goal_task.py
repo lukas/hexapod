@@ -210,7 +210,17 @@ class GoalGenerator:
         # Lower targets stay slightly shy of the full plant->belly drop
         # (~60 mm) so the commanded end height is physically reachable
         # without resting ON the ref error.
-        self.lower_m = (min(25.0, max_h) * 0.001, min(55.0, max_h) * 0.001)
+        depths = g.get("lower_depth_mm")
+        self.lower_depth_explicit = depths is not None
+        if depths is None:
+            self.lower_m = (min(25.0, max_h) * 0.001, min(55.0, max_h) * 0.001)
+        else:
+            if (not isinstance(depths, (list, tuple)) or len(depths) != 2
+                    or not all(math.isfinite(float(x)) for x in depths)
+                    or not 0 < float(depths[0]) <= float(depths[1]) <= max_h):
+                raise ValueError("goal.lower_depth_mm must be [min,max] with "
+                                 "0 < min <= max <= actions.max_height_mm")
+            self.lower_m = tuple(float(x) * 0.001 for x in depths)
         self.lower_hold_s = 1.0
         # Fraction of lower episodes that start AT the belly-rest target
         # pose with a flat height ref ("rest here quietly") instead of
@@ -601,6 +611,11 @@ class GoalGenerator:
                     end = min(hold_n + ramp_n, n_steps)
                     height[hold_n:end] = np.linspace(
                         -lower_partial_depth, target, end - hold_n)
+                    if self.lower_depth_explicit:
+                        # The new depth contract names the full plant drop.
+                        # Reset captures the crouched body's height as z0:
+                        # command only the remaining drop from that start.
+                        height += lower_partial_depth
                 else:
                     height = np.full(n_steps, target)
                     height[:hold_n] = 0.0

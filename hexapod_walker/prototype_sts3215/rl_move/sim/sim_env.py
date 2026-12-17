@@ -89,6 +89,7 @@ from .balance_reward_rise import (
 from .balance_bc_anchor import (
     bc_anchor_target,
 )
+from .lower_rest import lower_supported_rest_reward, rest_weight
 
 G0 = 9.80665
 N_OBS = 47
@@ -248,6 +249,7 @@ class SimHexapodBalanceEnv(_GymBase):
         import mujoco
         self._mujoco = mujoco
         self.cfg = cfg if cfg is not None else load_config()
+        rest_weight(self.cfg)  # validate the opt-in objective before rollout
         self._leg_mount_flex = leg_mount_flex_from_cfg(self.cfg)
         self._joint_series_flex = joint_series_flex_from_cfg(self.cfg)
         self._struct_comp = StructCompliance.from_cfg(self.cfg)
@@ -2213,6 +2215,7 @@ class SimHexapodBalanceEnv(_GymBase):
         # Per-episode cache: first charged tick of the terminal
         # end-posture window (computed lazily from the goal schedule).
         self._end_posture_from = None
+        self._lower_rest_s = 0.0
         # RSI episodes: align the reference clock to the path point the
         # robot ACTUALLY settled at (the limp-settle stage sags mid-rise
         # poses; nearest-neighbor re-alignment makes the mechanism
@@ -3599,6 +3602,7 @@ class SimHexapodBalanceEnv(_GymBase):
         self._prev_h_err_abs = 0.0
         self._score_best = None
         self._lower_score_best = None
+        self._lower_rest_s = 0.0
         self._is_rise = mode == "rise"
         self._is_getup = False
         self._getup_best = None
@@ -3737,6 +3741,7 @@ class SimHexapodBalanceEnv(_GymBase):
         reward = terminal_settlement_reward(self, depth_frac,
             lower_score_mode, parts, pen, reward, terminated)
         reward = rise_curl_only_pretrain_reward(self, parts, reward)
+        reward = lower_supported_rest_reward(self, goal, parts, reward)
         truncated = self._step_i >= self._active_episode_steps()
         self._prev_prev_action = self._prev_action
         self._prev_action = clipped.copy()

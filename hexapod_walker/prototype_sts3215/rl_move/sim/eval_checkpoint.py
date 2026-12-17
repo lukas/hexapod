@@ -138,6 +138,8 @@ def _success(mode: str, term: bool, ep: dict,
         return bool(term and ep.get("term_reason") == "recover_success")
     if term:
         return False
+    if mode == "lower" and "lower_supported_rest_success" in ep:
+        return bool(ep["lower_supported_rest_success"])
     if end_posture_gate and mode in STAND_END_MODES + ("lower",) \
             and ep.get("end_posture_ok") is False:
         return False
@@ -907,6 +909,9 @@ def run_episode(env, model, *, deterministic: bool, video: bool,
         "forward_dist_m": round(float(np.linalg.norm(
             env.data.xpos[env._chassis_bid, :2] - chassis0)), 3),
     }
+    ep.update({key: value for key, value in info.items()
+               if key.startswith("lower_rest_")
+               or key == "lower_supported_rest_success"})
     if info0.get("reset_start_jitter"):
         ep["reset_start_jitter"] = info0["reset_start_jitter"]
     # Per-episode DR draw (standwalk STATUS Next#1, 09-04): sim_env's

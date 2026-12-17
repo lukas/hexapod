@@ -2166,9 +2166,12 @@ def _rollout_stats(env, act_fn, episodes: int) -> dict:
                 raise_done += 1
         elif mode == "lower":
             lower_total += 1
-            # Gentle-descent success: survived (no topple/overcurrent)
-            # AND parked near the commanded belly height.
-            if not term and last_h_err is not None and last_h_err <= 15.0:
+            # The opt-in sitting task requires actual sustained body support.
+            # Height-only reports retain their historical criterion.
+            completed = (bool(info["lower_supported_rest_success"])
+                         if "lower_supported_rest_success" in info else
+                         last_h_err is not None and last_h_err <= 15.0)
+            if not term and completed:
                 lower_done += 1
     stats = {
         "return_mean": float(np.mean(returns)),

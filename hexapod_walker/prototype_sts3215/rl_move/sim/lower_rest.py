@@ -1,0 +1,122 @@
+"""Opt-in supported sitting objective for the CPU MuJoCo lower task.
+
+Only contacts welded to the chassis count. Feet, knees and self-contact
+cannot certify that releasing actuator forces would leave the body supported.
+This training/evaluation metric is not a hardware landing detector.
+"""
+from __future__ import annotations
+
+import math
+import numpy as np
+
+from rl_move.config import cfg_get
+from .balance_helpers import support_margin_m
+
+REST_LOAD_FRACTION = 0.90
+REST_MARGIN_M = 0.002
+REST_VERTICAL_MPS = 0.005
+REST_GYRO_DPS = 5.0
+REST_TILT_DEG = 10.0
+REST_SECONDS = 1.0
+
+
+def rest_weight(cfg):
+    value = float(cfg_get(cfg, "reward", "k_lower_supported_rest", default=0.0))
+    if not math.isfinite(value) or value < 0:
+        raise ValueError("reward.k_lower_supported_rest must be finite and nonnegative")
+    return value
+
+
+def measure_body_support(model, data, chassis_bid):
+    """World vertical load and support polygon of chassis-welded floor contacts."""
+    import mujoco
+
+    if not isinstance(data, mujoco.MjData):
+        raise ValueError("lower supported rest requires CPU MuJoCo contact forces")
+    gravity = np.asarray(model.opt.gravity)
+    if np.linalg.norm(gravity[:2]) > 1e-9 or gravity[2] >= 0:
+        raise ValueError("lower supported rest requires downward world-Z gravity")
+    ground = {i for i in range(model.ngeom)
+              if model.geom_bodyid[i] == 0 and model.geom_type[i] in
+              (mujoco.mjtGeom.mjGEOM_PLANE, mujoco.mjtGeom.mjGEOM_HFIELD)}
+    if not ground:
+        raise ValueError("lower supported rest requires a world floor plane or heightfield")
+    weld = int(model.body_weldid[chassis_bid])
+    points, load_n = [], 0.0
+    for ci, contact in enumerate(data.contact):
+        g1, g2 = map(int, contact.geom)
+        if g1 in ground:
+            body_geom, sign = g2, 1.0
+        elif g2 in ground:
+            body_geom, sign = g1, -1.0
+        else:
+            continue
+        if int(model.body_weldid[model.geom_bodyid[body_geom]]) != weld:
+            continue
+        force = np.zeros(6)
+        mujoco.mj_contactForce(model, data, ci, force)
+        vertical = sign * float((contact.frame.reshape(3, 3).T @ force[:3])[2])
+        if vertical > 0.01:
+            load_n += vertical
+            points.append(contact.pos[:2].copy())
+    weight_n = float(model.body_subtreemass[chassis_bid] * -gravity[2])
+    if weight_n <= 0:
+        raise ValueError("lower supported rest requires positive robot weight")
+    margin = (support_margin_m(np.asarray(points), data.subtree_com[chassis_bid, :2])
+              if len(points) >= 3 else 0.0)
+    velocity = np.zeros(6)
+    mujoco.mj_objectVelocity(model, data, mujoco.mjtObj.mjOBJ_BODY,
+                            chassis_bid, velocity, 0)
+    tilt = math.degrees(math.acos(float(np.clip(data.xmat[chassis_bid, 8], -1, 1))))
+    return {"body_load_fraction": load_n / weight_n, "body_load_n": load_n,
+            "body_margin_m": margin, "vertical_mps": abs(float(velocity[5])),
+            "gyro_dps": float(np.degrees(np.linalg.norm(velocity[:3]))),
+            "tilt_deg": tilt}
+
+
+def rest_status(measured, previous_s, dt):
+    """A bad tick resets the dwell; success never latches after support is lost."""
+    if not math.isfinite(dt) or dt <= 0:
+        raise ValueError("supported-rest dt must be positive and finite")
+    finite = all(math.isfinite(float(v)) for v in measured.values())
+    good = bool(finite
+                and measured["body_load_fraction"] >= REST_LOAD_FRACTION
+                and measured["body_margin_m"] >= REST_MARGIN_M
+                and measured["vertical_mps"] <= REST_VERTICAL_MPS
+                and measured["gyro_dps"] <= REST_GYRO_DPS
+                and measured["tilt_deg"] <= REST_TILT_DEG)
+    held_s = previous_s + dt if good else 0.0
+    score = 0.0
+    if finite:
+        score = float(np.clip(measured["body_load_fraction"] / REST_LOAD_FRACTION, 0, 1)
+                      * np.clip(measured["body_margin_m"] / REST_MARGIN_M, 0, 1))
+        score *= math.exp(-0.5 * (
+            (measured["vertical_mps"] / REST_VERTICAL_MPS) ** 2
+            + (measured["gyro_dps"] / REST_GYRO_DPS) ** 2
+            + (measured["tilt_deg"] / REST_TILT_DEG) ** 2))
+    return held_s, held_s + 1e-9 >= REST_SECONDS, score
+
+
+def lower_supported_rest_reward(env, goal, parts, reward):
+    weight = rest_weight(env.cfg)
+    if weight == 0:
+        return reward
+    if getattr(env._goal_traj, "mode", None) != "lower":
+        env._lower_rest_s = 0.0
+        return reward
+    measured = measure_body_support(env.model, env.data, env._chassis_bid)
+    env._lower_rest_s, success, score = rest_status(
+        measured, env._lower_rest_s, env.dt)
+    parts.update({"lower_rest_" + key: value for key, value in measured.items()})
+    parts["lower_rest_held_s"] = env._lower_rest_s
+    parts["lower_supported_rest_success"] = success
+    # Keep the descent ramp's shaping. At its end, being at a height cannot
+    # substitute for supported rest, and pressing below the floor is not paid.
+    if goal is not None and abs(goal.height_ref - env._goal_traj.height[-1]) < 1e-9:
+        for key in ("reward_task", "reward_still", "reward_height",
+                    "reward_rise_finish"):
+            reward -= parts.get(key, 0.0)
+            parts[key] = 0.0
+        parts["reward_lower_supported_rest"] = weight * score
+        reward += parts["reward_lower_supported_rest"]
+    return reward

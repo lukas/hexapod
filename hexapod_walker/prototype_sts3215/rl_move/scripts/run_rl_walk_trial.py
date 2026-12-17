@@ -9,7 +9,7 @@ planned STEP lower and limps. Robot-side policy guards remain authoritative.
 
 ``--job stand|lower|walk --recover-from-present`` explicitly requests the
 selected role's evaluated measured-entry path, with no automatic transition.
-Measured walk is limited to forward 0.08 m/s for 3 s without rot60; the
+Measured walk is limited to forward speeds in (0, 0.08] m/s for 3 s without rot60; the
 controller must admit the selected artifact's exact pose and command contract.
 """
 from __future__ import annotations
@@ -73,11 +73,14 @@ def single_job_request(args: argparse.Namespace) -> tuple[str, dict] | None:
             raise ValueError(
                 "--recover-from-present cannot combine with posture transitions, "
                 "drive/joystick options, filter overrides, or rise/course overrides")
-        if (args.phases != ["forward"] or args.speed_m_s != 0.08
+        speed_valid = (math.isfinite(args.speed_m_s) and 0 < args.speed_m_s <= 0.08
+                       if args.job == "walk" else args.speed_m_s == 0.08)
+        if (args.phases != ["forward"] or not speed_valid
                 or args.duration_s != 3.0):
             raise ValueError(
-                "--recover-from-present requires --phases forward --speed-m-s 0.08 "
-                "--duration-s 3; stand/lower use their artifact's evaluated duration")
+                "--recover-from-present requires --phases forward --duration-s 3; "
+                "walk speed must be finite in (0, 0.08] m/s; stand/lower retain "
+                "--speed-m-s 0.08 and use their artifact's evaluated duration")
     if args.job in (None, "observe"):
         return None
     body: dict = {"learned": True}

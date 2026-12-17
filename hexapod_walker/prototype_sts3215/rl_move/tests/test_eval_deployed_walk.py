@@ -29,6 +29,12 @@ def test_motor_seed_cannot_be_inferred_from_unverified_state(record):
         initial_motor_goal(record)
 
 
+def test_readback_motor_seed_keeps_explicit_goal():
+    held = [0., 22., 102.] * 6
+    np.testing.assert_allclose(initial_motor_goal({
+        "source": "servo_register_readback", "goal_deg": held}), np.deg2rad(held))
+
+
 def test_motor_seed_preserves_measured_pose_and_observation_reference(monkeypatch):
     from hexapod_core.joint_frame import robot_abs_rad_to_mujoco_rel_rad
     from rl_move.sim.servo_model import SimServoParams

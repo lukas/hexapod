@@ -219,10 +219,16 @@ class CoreApi:
             armed = bool(self.drive.armed)
         if state.get("bus_quarantined"):
             armed = False
+        provenance = None
+        if not state.get("bus_quarantined"):
+            read_provenance = getattr(self.drive.bus, "hold_provenance_status", None)
+            if callable(read_provenance):
+                provenance = read_provenance()
         return {
             "ok": True,
             **state,
             "armed": armed,
+            "hold_provenance": provenance,
             **({"code": "bus_quarantined"}
                if state.get("bus_quarantined") else {}),
         }
@@ -864,6 +870,50 @@ class CoreApi:
             "degrees": degrees, "live": live, "ts": time.time(), "geom": geom,
             "demo": demo,
         }
+
+    def recover_pose_hold(self, expected_goal_counts) -> dict:
+        """Read back an unchanged loaded hold; no target or torque writes."""
+        from mcu_feetech_bus import validate_hold_goal_counts
+        try:
+            expected_goal_counts = validate_hold_goal_counts(expected_goal_counts)
+        except ValueError as error:
+            return {"ok": False, "error": str(error)}
+        if self.drive.dry_run or self.drive.bus is None:
+            return {"ok": False, "error": "physical bus required for hold readback"}
+        blocked = self._bus_admission_error()
+        if blocked is not None:
+            return blocked
+        recover = getattr(self.drive.bus, "recover_acknowledged_hold", None)
+        if not callable(recover):
+            return {"ok": False, "error": "deploy the MCU hold-register readback contract"}
+        d = self.drive
+        with d._lock:
+            if d.mode != "idle" or (self._demo_thread and self._demo_thread.is_alive()):
+                return {"ok": False, "error": "hold recovery requires an idle motion owner; stop the active job first"}
+            self._demo_gen += 1
+            gen = self._demo_gen
+            self._demo_abort.clear()
+            try:
+                held = recover(expected_goal_counts)
+                if gen != self._demo_gen or self._demo_abort.is_set():
+                    return {"ok": False, "aborted": True, "error": "hold recovery superseded"}
+                d.armed = True
+                d.status = "held goals and enabled torque verified by register readback"
+                self._set_activity("armed", d.status)
+                return {"ok": True, "armed": True, "initial_hold": held,
+                        "torque_state": "on", "motion_state": "unverified",
+                        "writes": 0, "health_admission_required": True}
+            except Exception as error:
+                if gen != self._demo_gen or self._demo_abort.is_set():
+                    return {"ok": False, "aborted": True, "error": "hold recovery superseded"}
+                # Revoke logical motion permission, not physical support.
+                # Strict pose admission still sees unknown, never torque off.
+                d.armed = False
+                d.status = f"held register readback unverified: {error}"
+                self._set_activity("error", d.status)
+                return {"ok": False, "error": str(error), "armed": False,
+                        "torque_state": "unverified", "motion_state": "unverified",
+                        "limped": False, "writes": 0}
 
     def command_pose(self, q_deg, *, seconds: float = 2.0,
                      torque: int = 450, force: bool = False,

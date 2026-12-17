@@ -12,6 +12,7 @@ from hexapod_core.joint_frame import FRAME_ROBOT_ABS, JOINT_CONTRACT
 from rl_move.np_policy import (
     ARCH_DUAL_GRU,
     ARCH_SINGLE_GRU,
+    ARCH_SAC_MLP,
     MAX_POLICY_BYTES,
     NumpyDualGruModel,
     NumpyGruModel,
@@ -40,6 +41,54 @@ class _ExportEnv(gym.Env):
 def _stamp(model) -> None:
     model.joint_frame = FRAME_ROBOT_ABS
     model.joint_contract = JOINT_CONTRACT
+
+
+def test_export_sac_preserves_deterministic_tanh_and_motor_contract(tmp_path):
+    import torch
+    from stable_baselines3 import SAC
+
+    model = SAC("MlpPolicy", _ExportEnv(68), buffer_size=32, seed=7,
+                device="cpu", policy_kwargs={"net_arch": [10, 9]})
+    _stamp(model)
+    # Include both unsaturated means (where clip != tanh) and saturation.
+    with torch.no_grad():
+        model.actor.mu.bias.copy_(torch.linspace(-5.0, 5.0, 18))
+    checkpoint = tmp_path / "sac.zip"
+    artifact = tmp_path / "sac.json"
+    model.save(checkpoint)
+    payload = export(str(checkpoint), str(artifact), training_hz=50,
+                     extra_meta={"bus_write_speed": 2000, "bus_write_acc": 80,
+                                 "safety": {"max_delta_q_deg": 0.75}})
+    assert payload["meta"]["architecture"] == ARCH_SAC_MLP
+    assert payload["meta"]["activation"] == "relu"
+    assert payload["meta"]["output_activation"] == "tanh"
+    assert payload["meta"]["bus_write_speed"] == 2000
+    assert payload["meta"]["bus_write_acc"] == 80
+    assert payload["meta"]["safety"]["max_delta_q_deg"] == 0.75
+    loaded = load_np_policy(artifact)
+    rng = np.random.default_rng(9)
+    for scale in (0.0, 1.0, 10.0):
+        for _ in range(12):
+            obs = rng.normal(0, scale, 68).astype(np.float32)
+            expected, _ = model.predict(obs, deterministic=True)
+            np.testing.assert_allclose(loaded.act(obs), expected, atol=1e-6)
+    zero_action = loaded.act(np.zeros(68))
+    assert np.any((np.abs(zero_action) > 0.2) & (np.abs(zero_action) < 0.9))
+    assert np.max(np.abs(zero_action)) > 0.99
+
+
+def test_export_sac_refuses_rescaled_actions(tmp_path):
+    from stable_baselines3 import SAC
+
+    env = _ExportEnv(68)
+    env.action_space = spaces.Box(-2.0, 2.0, (18,), dtype=np.float32)
+    model = SAC("MlpPolicy", env, buffer_size=32,
+                policy_kwargs={"net_arch": [4, 3]}, device="cpu")
+    _stamp(model)
+    checkpoint = tmp_path / "scaled.zip"
+    model.save(checkpoint)
+    with pytest.raises(ValueError, match="exact action bounds"):
+        export(str(checkpoint), str(tmp_path / "bad.json"), training_hz=50)
 
 
 def test_export_dual_gru_is_compact_valid_and_loadable(tmp_path):

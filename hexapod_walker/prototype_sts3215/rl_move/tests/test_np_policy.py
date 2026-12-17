@@ -5,6 +5,7 @@ import pytest
 
 from rl_move.np_policy import (
     ARCH_DUAL_GRU,
+    ARCH_SAC_MLP,
     MODE_ONEHOT_ORDER,
     NumpyDualGruModel,
     NumpyMLPNLayerModel,
@@ -86,6 +87,22 @@ def test_nlayer_mlp_rejects_bad_activation():
     obj = _nlayer_policy(activation="relu")
     errs, _ = validate_np_policy(obj)
     assert any("activation" in e for e in errs)
+
+
+@pytest.mark.parametrize("corruption", ["no_layers", "missing_tanh", "clip", "ppo_tanh"])
+def test_sac_output_contract_cannot_fall_back_to_ppo(corruption):
+    obj = _nlayer_policy(activation="tanh")
+    obj["meta"].update(architecture=ARCH_SAC_MLP, output_activation="tanh")
+    assert validate_np_policy(obj)[0] == []
+    if corruption == "no_layers":
+        del obj["layers"]
+    elif corruption == "missing_tanh":
+        del obj["meta"]["output_activation"]
+    elif corruption == "clip":
+        obj["meta"]["output_activation"] = "clip"
+    else:
+        obj["meta"]["architecture"] = "mlp"
+    assert validate_np_policy(obj)[0]
 
 
 def test_nlayer_mlp_rejects_shape_mismatch():

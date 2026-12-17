@@ -52,10 +52,12 @@ N-layer format instead of the legacy two-matrix layout: a top-level
 per hidden layer, in order) plus the usual ``"Wout"``/``"bout"`` head,
 with ``meta.activation`` one of ``"tanh"``/``"elu"`` naming the single
 activation shared by every hidden layer.  ``NumpyMLPNLayerModel`` is
-the stateless, torch-free runner for this format; it is selected by
-``"layers" in obj``, never by ``meta.architecture`` (which stays
-``"mlp"`` for both layouts) so old validators/loaders that only know
-about ``ARCH_MLP`` still route correctly.
+the stateless, torch-free runner for this format. PPO keeps architecture
+``"mlp"`` and clipped output. Stock SAC uses the distinct ``"sac_mlp"``
+architecture, mandatory ``output_activation="tanh"``, and may also use
+ReLU hidden layers. Older runtimes reject that architecture instead of
+silently clipping the SAC mean. The artifact stores only the deterministic
+actor; observation-normalization provenance must be checked at export.
 
 Validation is strict enough to make an upload safe to run: obs_dim
 must fit a known slot, act_dim 18, training_hz must declare the trained
@@ -89,6 +91,7 @@ MODE_ONEHOT_ORDER = ("hold", "rise", "lower", "walk", "turn", "quad")
 ARCH_MLP = "mlp"
 ARCH_DUAL_GRU = "dual_gru"
 ARCH_SINGLE_GRU = "gru"
+ARCH_SAC_MLP = "sac_mlp"
 _MATS = ("W1", "b1", "W2", "b2", "Wout", "bout")
 _GRU_MATS = ("weight_ih", "weight_hh", "bias_ih", "bias_hh")
 # meta.activation values accepted for the generic N-layer MLP format
@@ -98,6 +101,7 @@ _NLAYER_ACTIVATIONS = {
     # torch.nn.ELU default alpha=1.0: x if x>0 else exp(x)-1.
     "elu": lambda x: np.where(x > 0.0, x, np.expm1(x)),
 }
+_SAC_ACTIVATIONS = {**_NLAYER_ACTIVATIONS, "relu": lambda x: np.maximum(x, 0.0)}
 
 
 def pack_f32(array) -> dict:
@@ -407,15 +411,23 @@ def validate_np_policy(obj) -> tuple[list[str], dict]:
         require_robot_abs_joint_frame(meta, source="numpy policy")
     except ValueError as exc:
         errs.append(str(exc))
-    if architecture not in (ARCH_MLP, ARCH_DUAL_GRU, ARCH_SINGLE_GRU):
+    if architecture not in (ARCH_MLP, ARCH_DUAL_GRU, ARCH_SINGLE_GRU, ARCH_SAC_MLP):
         errs.append(f"unsupported meta.architecture {architecture!r}")
-    is_nlayer = architecture == ARCH_MLP and isinstance(obj, dict) and "layers" in obj
+    is_sac = architecture == ARCH_SAC_MLP
+    is_nlayer = architecture in (ARCH_MLP, ARCH_SAC_MLP) and "layers" in obj
+    if is_sac and not is_nlayer:
+        errs.append("sac_mlp requires the layers format")
+    if is_sac and meta.get("output_activation") != "tanh":
+        errs.append("sac_mlp requires meta.output_activation='tanh'")
+    if not is_sac and "output_activation" in meta and meta["output_activation"] != "clip":
+        errs.append("non-SAC policies require clipped output; use sac_mlp for tanh")
     activation = meta.get("activation", "tanh")
     if is_nlayer:
-        if activation not in _NLAYER_ACTIVATIONS:
+        activations = _SAC_ACTIVATIONS if is_sac else _NLAYER_ACTIVATIONS
+        if activation not in activations:
             errs.append(
                 "meta.activation must be one of "
-                f"{sorted(_NLAYER_ACTIVATIONS)} for the layers format, "
+                f"{sorted(activations)} for the layers format, "
                 f"got {activation!r}")
     elif activation != "tanh":
         errs.append("activation must be tanh (export_policy_np contract)")
@@ -581,11 +593,9 @@ class NumpyMLPNLayerModel:
     ``.predict``, ``.reset``, ``.observation_space``/``.action_space``,
     ``.hidden``, ``.recurrent``), so every existing caller of
     ``load_np_policy`` keeps working unchanged. Selected by ``"layers"
-    in obj`` (see :func:`validate_np_policy`), not by
-    ``meta.architecture`` — deeper nets and non-tanh activations (e.g.
-    the ``net-arch 256,256,128`` + ELU PPO shape) export here instead
-    of the legacy fixed two-matrix layout, which stays byte-for-byte
-    unchanged for existing artifacts.
+    in obj`` (see :func:`validate_np_policy`); architecture selects PPO
+    clipped output or SAC tanh-squashed output. The legacy fixed
+    two-matrix layout stays unchanged for existing PPO artifacts.
     """
 
     def __init__(self, obj: dict, path: Path | None = None):
@@ -599,9 +609,13 @@ class NumpyMLPNLayerModel:
         self.Wo = unpack_f32(obj["Wout"], name="Wout")
         self.bo = unpack_f32(obj["bout"], name="bout")
         activation = str(self.meta.get("activation", "tanh"))
-        if activation not in _NLAYER_ACTIVATIONS:
+        self._sac = self.meta.get("architecture") == ARCH_SAC_MLP
+        activations = _SAC_ACTIVATIONS if self._sac else _NLAYER_ACTIVATIONS
+        if self._sac and self.meta.get("output_activation") != "tanh":
+            raise ValueError("sac_mlp requires meta.output_activation='tanh'")
+        if activation not in activations:
             raise ValueError(f"unsupported activation {activation!r}")
-        self._act_fn = _NLAYER_ACTIVATIONS[activation]
+        self._act_fn = activations[activation]
         self.observation_space = _Space(int(self.meta["obs_dim"]))
         self.action_space = _Space(int(self.meta.get("act_dim", 18)))
         self.hidden = [int(W.shape[0]) for W, _ in self.layers]
@@ -614,7 +628,8 @@ class NumpyMLPNLayerModel:
         h = np.asarray(obs, dtype=np.float64)
         for W, b in self.layers:
             h = self._act_fn(W @ h + b)
-        return np.clip(self.Wo @ h + self.bo, -1.0, 1.0)
+        mean = self.Wo @ h + self.bo
+        return np.tanh(mean) if self._sac else np.clip(mean, -1.0, 1.0)
 
     def predict(self, obs, deterministic: bool = True, **_kw):
         return self.act(np.asarray(obs, dtype=np.float64)), None

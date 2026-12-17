@@ -9,6 +9,8 @@ Supported actor architectures:
   ``"layers"`` format instead (see ``rl_move/np_policy.py``); the
   legacy two-matrix layout above is untouched when the actor actually
   is Linear,Tanh,Linear,Tanh.
+* Stock SAC ``MlpPolicy``: deterministic tanh-squashed mean, explicitly
+  tagged ``sac_mlp`` so older clipped-output runtimes refuse the artifact.
 * ``DualGruActorCriticPolicy``: the two actor GRU cells plus their two
   tanh action heads. Both hidden states persist and advance every tick;
   the six-wide mode one-hot at the observation tail selects the output.
@@ -47,6 +49,7 @@ from rl_move.np_policy import (
     ARCH_DUAL_GRU,
     ARCH_MLP,
     ARCH_SINGLE_GRU,
+    ARCH_SAC_MLP,
     MODE_ONEHOT_ORDER,
     NumpyDualGruModel,
     NumpyGruModel,
@@ -77,13 +80,11 @@ def _two_layer_tanh(net, *, name: str):
     return net[0], net[2]
 
 
-def _generic_hidden_layers(net, *, name: str):
+def _generic_hidden_layers(net, *, name: str, allow_relu: bool = False):
     """Split an arbitrary-depth Sequential into (Linear, activation) pairs.
 
-    Every hidden layer must share ONE activation (all ``Tanh`` or all
-    ``ELU``) so a single ``meta.activation`` string describes the whole
-    stack; this matches every net-arch this project trains today
-    (SB3's ``MlpExtractor`` applies one ``activation_fn`` throughout).
+    Every hidden layer must share one activation (Tanh/ELU, or ReLU
+    for SAC) so one ``meta.activation`` describes the whole stack.
     Returns ``(linears, activation_name)``.
     """
     import torch.nn as nn
@@ -102,11 +103,15 @@ def _generic_hidden_layers(net, *, name: str):
         if isinstance(act, nn.Tanh):
             this_name = "tanh"
         elif isinstance(act, nn.ELU):
+            if act.alpha != 1.0:
+                raise ValueError(f"{name}: only ELU alpha=1 is exportable")
             this_name = "elu"
+        elif allow_relu and type(act) is nn.ReLU:
+            this_name = "relu"
         else:
             raise ValueError(
                 f"{name}: unsupported activation {act!r} at index {i + 1} "
-                "(only Tanh/ELU are exportable)")
+                "(only Tanh/ELU, plus ReLU for SAC, are exportable)")
         if activation_name is None:
             activation_name = this_name
         elif activation_name != this_name:
@@ -160,7 +165,42 @@ def _structural_meta(pol, architecture: str) -> dict:
         meta.update({
             "recurrent_hidden_size": int(pol.lstm_actor.hidden_size),
         })
+    elif architecture == ARCH_SAC_MLP:
+        meta["output_activation"] = "tanh"
     return meta
+
+
+def _sac_payload(pol, meta: dict) -> dict:
+    """Export only the stock normalized-action SAC deterministic actor."""
+    from gymnasium.spaces import Box
+    from stable_baselines3.common.torch_layers import FlattenExtractor
+    from stable_baselines3.sac.policies import Actor, SACPolicy
+
+    actor = pol.actor
+    if type(pol) is not SACPolicy or type(actor) is not Actor:
+        raise ValueError("SAC export requires stock SACPolicy and Actor")
+    if (not isinstance(pol.observation_space, Box)
+            or len(pol.observation_space.shape) != 1
+            or not np.issubdtype(pol.observation_space.dtype, np.floating)
+            or type(actor.features_extractor) is not FlattenExtractor):
+        raise ValueError("SAC export requires unnormalized 1-D floating Box observations and FlattenExtractor")
+    if (not isinstance(pol.action_space, Box)
+            or not np.all(pol.action_space.low == -1.0)
+            or not np.all(pol.action_space.high == 1.0)):
+        raise ValueError("SAC export requires exact action bounds [-1, 1]")
+    if actor.use_sde:
+        raise ValueError("SAC export does not support gSDE")
+    linears, activation = _generic_hidden_layers(
+        actor.latent_pi, name="SAC actor", allow_relu=True)
+    meta["hidden"] = [int(lin.out_features) for lin in linears]
+    meta["activation"] = activation
+    return {
+        "meta": meta,
+        "layers": [{"W": _tpack(lin.weight), "b": _tpack(lin.bias)}
+                   for lin in linears],
+        "Wout": _tpack(actor.mu.weight),
+        "bout": _tpack(actor.mu.bias),
+    }
 
 
 def _mlp_payload(pol, meta: dict) -> dict:
@@ -475,7 +515,15 @@ def export(policy_path: str, out_path: str, *, name: str = "",
             f"{JOINT_CONTRACT!r} coordinate contract; old checkpoints "
             "cannot be relabeled during export")
     pol = model.policy
-    if getattr(pol, "lstm_actor", None) is not None:
+    from stable_baselines3 import SAC
+    if isinstance(model, SAC):
+        # A detached checkpoint cannot prove whether training used external
+        # observation normalization. Require source provenance separately;
+        # refuse a live VecNormalize environment when one is attached.
+        if type(model) is not SAC or model.get_vec_normalize_env() is not None:
+            raise ValueError("SAC export requires stock SAC without VecNormalize")
+        architecture = ARCH_SAC_MLP
+    elif getattr(pol, "lstm_actor", None) is not None:
         if isinstance(pol, DualGruActorCriticPolicy):
             architecture = ARCH_DUAL_GRU
         elif type(pol) is GruActorCriticPolicy:
@@ -543,6 +591,7 @@ def export(policy_path: str, out_path: str, *, name: str = "",
     payload = (_dual_gru_payload(pol, meta) if architecture == ARCH_DUAL_GRU
                else _single_gru_payload(pol, meta)
                if architecture == ARCH_SINGLE_GRU
+               else _sac_payload(pol, meta) if architecture == ARCH_SAC_MLP
                else _mlp_payload(pol, meta))
     errors, _ = validate_np_policy(payload)
     if errors:

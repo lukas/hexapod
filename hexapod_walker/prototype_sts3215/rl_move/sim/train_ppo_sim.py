@@ -1975,6 +1975,9 @@ def train(args) -> int:
         # arms use 0.005-0.01, not the historic 1e-3).
         model.ent_coef = float(args.ent_coef)
         print(f"[train] ent_coef overridden to {args.ent_coef}")
+    # A checkpoint carries its ancestor's TensorBoard path. The current
+    # logging choice must own it, including an explicitly offline warm start.
+    model.tensorboard_log = str(POLICY_DIR / "tb") if run else None
     if getattr(args, "batch_size", None) is not None:
         batch_size = int(args.batch_size)
         rollout_size = int(model.n_steps) * int(args.n_envs)

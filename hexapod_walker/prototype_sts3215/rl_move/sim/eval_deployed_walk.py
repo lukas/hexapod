@@ -117,6 +117,71 @@ def initial_motor_goal(initial_hold: dict) -> np.ndarray:
     return np.deg2rad(q)
 
 
+class _PreparedEpisode:
+    """Feed the existing gait evaluator an explicitly prepared reset once."""
+    def __init__(self, env, obs, info):
+        self._env, self._reset = env, (obs, info)
+
+    def __getattr__(self, name):
+        return getattr(self._env, name)
+
+    def reset(self):
+        if self._reset is None:
+            raise RuntimeError("prepared gait episode can only reset once")
+        result, self._reset = self._reset, None
+        return result
+
+
+class _FiniteWalkActor:
+    """After the bounded command, preserve the final motor goal explicitly."""
+    def __init__(self, actor, env, duration_s):
+        self.actor, self.env, self.duration_s = actor, env, duration_s
+        self.held_goal = None
+
+    def reset(self):
+        self.held_goal = None
+        if hasattr(self.actor, "reset"):
+            self.actor.reset()
+
+    def predict(self, obs, deterministic=True):
+        if self.env._step_i * self.env.dt >= self.duration_s - 1e-9:
+            if self.held_goal is None:
+                self.held_goal = self.env._cmd.copy()
+            return self.env._prev_action.copy(), None
+        return self.actor.predict(obs, deterministic=deterministic)
+
+
+def episode_window_metrics(trace: list[dict], duration_s: float,
+                           vx: float, vy: float) -> dict:
+    """Measure actual motion/smoothness separately during starting and stopping."""
+    t = np.asarray([r["t_s"] for r in trace])
+    speed = float(np.hypot(vx, vy))
+    direction = np.asarray([vx, vy]) / speed if speed else np.zeros(2)
+    result = {}
+    for name, lo, hi in (("starting", 0., 1.),
+                          ("plateau", 2., duration_s - 1.),
+                          ("stopping", duration_s - 1., duration_s),
+                          ("stopped", duration_s, duration_s + 1.)):
+        rows = [r for r, use in zip(trace, (t >= lo) & (t < hi)) if use]
+        if len(rows) < 3:
+            result[name] = None
+            continue
+        xy = np.asarray([r["body_xy_m"] for r in rows])
+        cmd = np.asarray([r["command_deg"] for r in rows])
+        gyro = np.rad2deg([r["imu_gyro_rad_s"] for r in rows])
+        delta = xy[-1] - xy[0]
+        result[name] = {
+            "samples": len(rows),
+            "displacement_m": float(np.linalg.norm(delta)),
+            "along_command_m": float(delta @ direction),
+            "cross_command_m": float(delta @ np.asarray([-direction[1], direction[0]])),
+            "gyro_rms_dps": float(np.sqrt(np.mean(np.sum(gyro**2, axis=1)))),
+            "command_delta_rms_deg_tick": float(np.sqrt(np.mean(np.diff(cmd, axis=0)**2))),
+            "command_accel_rms_deg_tick2": float(np.sqrt(np.mean(np.diff(cmd, n=2, axis=0)**2))),
+            "max_command_range_deg": float(np.ptp(cmd, axis=0).max())}
+    return result
+
+
 def seed_initial_motor_target(env, q_goal: np.ndarray) -> None:
     """Set command history/profile/actuators/slew, preserving physical qpos."""
     q_goal = np.asarray(q_goal, dtype=float)
@@ -131,7 +196,9 @@ def run_probe(policy_path: Path, training: dict, runtime: dict, feedback: dict,
               *, write_hz: float, snapshot_hz: float, duration_s: float,
               vx: float, vy: float, rot60: bool, compare: bool, out: Path,
               body_roll_deg: float, body_pitch_deg: float,
-              attitude_source: str, initial_hold: dict) -> dict:
+              attitude_source: str, initial_hold: dict,
+              gait_metrics: bool = False, video: bool = False,
+              tail_mode: str = "hold_last_target") -> dict:
     import mujoco
     from linux_control.rl_policy import _walk_vel_ref
     from rl_move.np_policy import load_np_policy
@@ -141,6 +208,10 @@ def run_probe(policy_path: Path, training: dict, runtime: dict, feedback: dict,
 
     if not np.isfinite(duration_s) or duration_s < 5:
         raise ValueError("use at least five seconds to measure a two-second command plateau")
+    if video and not gait_metrics:
+        raise ValueError("video requires gait_metrics so rendered rollouts retain all gait measurements")
+    if tail_mode not in ("hold_last_target", "continue_actor_zero_reference"):
+        raise ValueError("tail_mode must explicitly select goal hold or zero-reference actor continuation")
     model = load_np_policy(policy_path)
     decoder = JointActionDecoder.from_meta(model.meta)
     cfg = deployed_walk_config(training, runtime, model.meta,
@@ -163,6 +234,7 @@ def run_probe(policy_path: Path, training: dict, runtime: dict, feedback: dict,
                   "slew_seed": initial_hold["source"],
                   "initial_slew_seed_deg": np.rad2deg(q_goal).tolist()},
               "command": {"vx": vx, "vy": vy, "duration_s": duration_s, "rot60": rot60},
+              "tail_mode": tail_mode if gait_metrics else None,
               "hardware_equivalence_claimed": False,
               "limitations": ["Initial height inferred from lowest collision geometry.",
                               "IMU mounting and real contact/actuator parameters are not established by this probe.",
@@ -177,7 +249,8 @@ def run_probe(policy_path: Path, training: dict, runtime: dict, feedback: dict,
             require_deployed_observations(case)
         name = f"velocity_{int(velocity_mode)}_filtered_{filtered}"
         env = SimHexapodJointWalkEnv(cfg=case, params=SimServoParams.from_cfg(case),
-                                      randomize=False, episode_seconds=duration_s + 1, seed=0)
+                                      randomize=False, episode_seconds=duration_s + 1, seed=0,
+                                      render_mode="rgb_array" if video else None)
         try:
             for key in vars(env._goal_gen):
                 if key.startswith("p_"):
@@ -201,27 +274,58 @@ def run_probe(policy_path: Path, training: dict, runtime: dict, feedback: dict,
             for i in range(len(env._goal_traj.vx)):
                 env._goal_traj.vx[i], env._goal_traj.vy[i] = _walk_vel_ref(i*env.dt, duration_s, vx, vy)
             env._goal_traj.height[:] = env._goal_traj.roll[:] = env._goal_traj.pitch[:] = 0.
-            obs, _ = env._reset_finalize()
+            obs, reset_info = env._reset_finalize()
             env.safety.set_nominal(q_goal)  # reset_finalize rebases safety, not motor state
             env._act_to_q = lambda a: (decoder.decode(a), True, "")
             model.reset()
             adapter = SimpleNamespace(predict=lambda o, deterministic=True: (model.act(o), None))
             actor = Rot60Policy(adapter) if rot60 else adapter
+            if gait_metrics and tail_mode == "hold_last_target":
+                actor = _FiniteWalkActor(actor, env, duration_s)
+                env._act_to_q = lambda a: (
+                    actor.held_goal.copy() if actor.held_goal is not None else decoder.decode(a),
+                    True, "")
             start_xy = env.data.xpos[env._chassis_bid, :2].copy()
             trace = []
-            for i in range(round(duration_s / env.dt)):
-                action, _ = actor.predict(obs, deterministic=True)
-                obs, _, term, trunc, info = env.step(action)
-                trace.append({"t_s": (i+1)*env.dt, "command_deg": np.rad2deg(env._cmd).tolist(),
-                              "body_xy_m": env.data.xpos[env._chassis_bid, :2].tolist(),
-                              "body_height_m": float(env.data.xpos[env._chassis_bid, 2])})
-                if term or trunc:
-                    break
+            episode_metrics = None
+            if gait_metrics:
+                from .eval_checkpoint import run_episode, _save_video
+                from .frame_annotate import _annotate_frame
+                raw_trace = []
+                timing = {}
+                episode_metrics, frames = run_episode(
+                    _PreparedEpisode(env, obs, reset_info), actor,
+                    deterministic=True, video=video, annotate=_annotate_frame,
+                    trace_sink=raw_trace, video_fps=15., video_timing=timing)
+                if video:
+                    _save_video(frames, out / name, timing=timing)
+                for row in raw_trace:
+                    trace.append({"t_s": row["t_s"],
+                                  "command_deg": np.rad2deg(row["commanded_position"]).tolist(),
+                                  "body_xy_m": row["body_xy_m"].tolist(),
+                                  "imu_gyro_rad_s": row["imu_gyro_rad_s"].tolist(),
+                                  "command_ref_m_s": row["command_ref_m_s"].tolist(),
+                                  "contact": row["contact"].tolist(),
+                                  "body_height_m": row["height_mm"] / 1000.})
+                term = episode_metrics["terminated"]
+                info = {"termination_reason": episode_metrics["term_reason"]}
+            else:
+                for i in range(round(duration_s / env.dt)):
+                    action, _ = actor.predict(obs, deterministic=True)
+                    obs, _, term, trunc, info = env.step(action)
+                    trace.append({"t_s": (i+1)*env.dt, "command_deg": np.rad2deg(env._cmd).tolist(),
+                                  "body_xy_m": env.data.xpos[env._chassis_bid, :2].tolist(),
+                                  "body_height_m": float(env.data.xpos[env._chassis_bid, 2])})
+                    if term or trunc:
+                        break
             result = {"name": name, "deployed_observation_pipeline": deployed,
                       "duration_s": trace[-1]["t_s"], "terminated": bool(term),
                       "reason": str(info.get("termination_reason", "")),
                       "total_displacement_xy_m": (env.data.xpos[env._chassis_bid, :2]-start_xy).tolist(),
                       **motion_metrics(trace, duration_s)}
+            if episode_metrics is not None:
+                result.update(gait=episode_metrics,
+                              windows=episode_window_metrics(trace, duration_s, vx, vy))
             report["cases"].append(result)
             (out / f"{name}.json").write_text(json.dumps(trace))
         finally:
@@ -244,6 +348,12 @@ def main() -> None:
     parser.add_argument("--vy", type=float, default=0.)
     parser.add_argument("--rot60", action="store_true")
     parser.add_argument("--compare", action="store_true")
+    parser.add_argument("--gait-metrics", action="store_true",
+                        help="reuse the gait/gyro evaluator and include one stopped second")
+    parser.add_argument("--video", action="store_true",
+                        help="render the gait-metrics rollout at15fps (no physics ticks skipped)")
+    parser.add_argument("--tail-mode", choices=("hold_last_target", "continue_actor_zero_reference"),
+                        default="hold_last_target")
     args = parser.parse_args()
     hold_record = json.loads(args.initial_hold.read_text())
     hold_record = hold_record.get("initial_hold", hold_record)
@@ -253,7 +363,8 @@ def main() -> None:
                        duration_s=args.duration_s, vx=args.vx, vy=args.vy,
                        rot60=args.rot60, compare=args.compare, out=args.out,
                        body_roll_deg=args.body_roll_deg, body_pitch_deg=args.body_pitch_deg,
-                       attitude_source=args.attitude_source, initial_hold=hold_record)
+                       attitude_source=args.attitude_source, initial_hold=hold_record,
+                       gait_metrics=args.gait_metrics, video=args.video, tail_mode=args.tail_mode)
     print(json.dumps(report["cases"], indent=2))
 
 

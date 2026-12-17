@@ -140,3 +140,51 @@ def test_startup_motion_does_not_count_as_sustained_plateau_progress():
     metrics = motion_metrics(trace, 5.)
     assert metrics["last_plateau_second"]["displacement_m"] == 0.
     assert metrics["last_plateau_second"]["max_command_range_deg"] == 0.
+
+
+def test_prepared_episode_does_not_repeat_a_physical_reset():
+    from types import SimpleNamespace
+    from rl_move.sim.eval_deployed_walk import _PreparedEpisode
+    env = SimpleNamespace(dt=.02, reset=lambda: pytest.fail("physical reset repeated"))
+    obs, info = np.ones(72), {"goal_mode": "walk"}
+    wrapped = _PreparedEpisode(env, obs, info)
+    assert wrapped.dt == .02
+    got_obs, got_info = wrapped.reset()
+    assert got_obs is obs and got_info is info
+    with pytest.raises(RuntimeError, match="only reset once"):
+        wrapped.reset()
+
+
+def test_finite_actor_retains_final_goal_instead_of_continuing_zero_command():
+    from types import SimpleNamespace
+    from rl_move.sim.eval_deployed_walk import _FiniteWalkActor
+    calls = []
+    inner = SimpleNamespace(predict=lambda obs, **kw: (calls.append(1) or np.zeros(18), None))
+    env = SimpleNamespace(_step_i=249, dt=.02, _cmd=np.full(18, .5),
+                          _prev_action=np.full(18, .2))
+    actor = _FiniteWalkActor(inner, env, 5.)
+    actor.predict(np.zeros(72))
+    assert len(calls) == 1 and actor.held_goal is None
+    env._step_i = 250
+    action, _ = actor.predict(np.zeros(72))
+    np.testing.assert_array_equal(action, env._prev_action)
+    np.testing.assert_array_equal(actor.held_goal, np.full(18, .5))
+    env._cmd[:] = .4  # later feedback/commands cannot rebase the held target
+    actor.predict(np.zeros(72))
+    np.testing.assert_array_equal(actor.held_goal, np.full(18, .5))
+    assert len(calls) == 1
+
+
+def test_window_metrics_separate_startup_travel_from_stopped_motion():
+    from rl_move.sim.eval_deployed_walk import episode_window_metrics
+    trace = [{"t_s": i*.02, "command_deg": [20.]*18,
+              "body_xy_m": [min(i*.001, .02), 0.],
+              "imu_gyro_rad_s": [0., 0., 0.]}
+             for i in range(300)]
+    metrics = episode_window_metrics(trace, 5., .06, 0.)
+    assert metrics["starting"]["along_command_m"] == pytest.approx(.02)
+    for window in ("plateau", "stopping", "stopped"):
+        assert metrics[window]["along_command_m"] == 0.
+        assert metrics[window]["cross_command_m"] == 0.
+        assert metrics[window]["gyro_rms_dps"] == 0.
+        assert metrics[window]["command_delta_rms_deg_tick"] == 0.

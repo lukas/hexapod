@@ -713,6 +713,11 @@ def run_episode(env, model, *, deterministic: bool, video: bool,
                     np.asarray(st.commanded_position,
                                dtype=np.float64).copy()
                     if st.commanded_position is not None else None),
+                "body_xy_m": env.data.xpos[env._chassis_bid, :2].copy(),
+                "imu_gyro_rad_s": np.asarray(st.imu_gyro).copy(),
+                "command_ref_m_s": np.asarray([
+                    env._current_goal().vx_ref, env._current_goal().vy_ref])
+                    if cur_mode in ("walk", "quadwalk") else np.zeros(2),
                 # Action-pipeline probe fields (2026-09-08 clip-
                 # controllability preflight): only present when the
                 # env has debug_pipeline_record set (see sim_env.
@@ -831,20 +836,30 @@ def run_episode(env, model, *, deterministic: bool, video: bool,
     # Gait metrics: swing = contiguous no-contact run; slip = XY motion
     # of a pad while in contact.
     duty = contact.mean(axis=0)
-    swings, swing_len_s, strides, slips = [], [], [], []
+    swings, placements, swing_len_s, strides, slips = [], [], [], [], []
+    leg_swings = []
     for f in range(6):
         c = contact[:, f]
         d = np.diff(c.astype(int))
         lifts = np.where(d == -1)[0]
         downs = np.where(d == 1)[0]
         swings.append(len(lifts))
+        placements.append(len(downs))
+        completed = []
         for lo in lifts:
             hi_c = downs[downs > lo]
             if len(hi_c):
                 hi = int(hi_c[0])
                 swing_len_s.append((hi - lo) * env.dt)
-                strides.append(float(np.linalg.norm(
-                    pad_xy[hi, f] - pad_xy[lo, f])))
+                stride = float(np.linalg.norm(pad_xy[hi, f] - pad_xy[lo, f]))
+                strides.append(stride)
+                completed.append({
+                    "duration_s": float((hi - lo) * env.dt),
+                    "stride_m": stride,
+                    "rise_above_liftoff_mm": float(
+                        (pad_xyz[lo:hi + 1, f, 2].max() - pad_xyz[lo, f, 2]) * 1000),
+                })
+        leg_swings.append(completed)
         moved = np.linalg.norm(np.diff(pad_xy[:, f], axis=0), axis=1)
         slips.append(float(moved[c[:-1]].sum()))
 
@@ -879,6 +894,11 @@ def run_episode(env, model, *, deterministic: bool, video: bool,
         # gait (RL_PLAN_NEXT §5)
         "duty_cycle": [round(float(x), 2) for x in duty],
         "swing_count": swings,
+        "place_count": placements,
+        # Raw contact transitions can chatter. Preserve each completed
+        # lift/place duration and geometric rise rather than calling every
+        # threshold crossing a useful step.
+        "completed_leg_swings": leg_swings,
         "swing_s_mean": (round(float(np.mean(swing_len_s)), 2)
                          if swing_len_s else 0.0),
         "stride_m_mean": (round(float(np.mean(strides)), 3)

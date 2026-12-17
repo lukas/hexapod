@@ -42,6 +42,10 @@ service, captures source timestamps, enforces the disk reserve and stops on stal
 frames. Touch `NEW_DIRECTORY/STOP` to finalize early. It sends no motor commands
 and is not a motion watchdog. This replaces copying a new dual-view recorder
 script for every recovery stage.
+Add `--extra-view http://127.0.0.1:PORT/preview/INDEX.jpg` for another existing
+camera service; repeat it for additional views. The recorder assigns these
+`camera2`, `camera3`, and subsequent filenames and saves each source URL in its
+metadata. It does not restart or take ownership of any camera.
 
 Supply campaign, robot and deployed commit identities with `--campaign-id`,
 `--robot-id` and `--code-commit` when known. An IP is not robot identity and host

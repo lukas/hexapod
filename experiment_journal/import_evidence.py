@@ -263,7 +263,8 @@ class Importer:
                 try:
                     finalized_csv = self.destination / timestamp_record['path'].lstrip('/')
                     index = frame_index(finalized_csv, metadata['fps'])
-                    sidecar = target.with_suffix('.frames.json')
+                    # Keep existing event links stable if a later CSV version changes.
+                    sidecar = target.with_name(target.stem + '-frames-' + timestamp_record['sha256'][:12] + '.json')
                     sidecar_bytes = len((json.dumps(index, separators=(',', ':'), allow_nan=False) + '\n').encode())
                     previous_bytes = sidecar.stat().st_size if sidecar.exists() else 0
                     if total + sidecar_bytes - previous_bytes > self.budget_bytes:
@@ -297,7 +298,11 @@ class Importer:
         recordings_path = self.destination / 'imported-recordings.json'
         recordings = read_json(recordings_path) if recordings_path.exists() else {}
         by_url = {item['url']: item for item in recordings.get('recordings', [])}
-        by_url.update({item['url']: item for item in self.videos})
+        for item in self.videos:
+            prior = by_url.get(item['url'])
+            if prior and prior.get('frames_url') and not item.get('frames_url'):
+                continue  # Keep a previously verified sync when today's CSV is open.
+            by_url[item['url']] = item
         atomic_json(recordings_path, {**recordings, 'recordings': list(by_url.values())})
 
     def evidence(self, *paths):

@@ -111,3 +111,14 @@ def test_open_timestamp_csv_leaves_finalized_video_unsynchronized(tmp_path, monk
     assert 'not synchronized' in importer.videos[0]['sync_note']
     assert str(times) not in importer.imported
     assert any('not finalized' in item['reason'] for item in importer.skipped)
+
+
+def test_reimport_keeps_verified_sync_when_current_timestamps_open(tmp_path, monkeypatch):
+    from experiment_journal import import_evidence as module
+    importer = Importer(tmp_path, [])
+    prior = {'url':'/assets/imported/clip.mp4','frames_url':'/assets/imported/frames-old.json',
+             'start_at':'2026-12-16T19:55:55-08:00','sync_note':'verified source timing'}
+    module.atomic_json(tmp_path/'imported-recordings.json', {'recordings':[prior]})
+    importer.videos = [{'url':prior['url'], 'start_at':None, 'sync_note':'unavailable'}]
+    importer._publish_indexes()
+    assert json.loads((tmp_path/'imported-recordings.json').read_text())['recordings'] == [prior]

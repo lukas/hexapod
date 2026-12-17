@@ -61,3 +61,104 @@ def test_handoffs_require_three_samples_of_new_dominant_foot():
         metric.add(xyz, force, 0.)
     assert metric.handoffs == 1
     assert metric.peak_share == pytest.approx(6/11)
+
+
+def test_unstable_source_skips_ik_endpoints_variants_and_candidate(monkeypatch, tmp_path):
+    import types
+    import rl_move.sim.grounding_probe as probe
+    calls = []
+    env = types.SimpleNamespace(close=lambda: None)
+    monkeypatch.setattr(probe, "initialize", lambda *a: (calls.append("source") or env, {}))
+    monkeypatch.setattr(probe, "clone_env", lambda e: e)
+    monkeypatch.setattr(probe, "source_hold", lambda e: (
+        dict(eligible_source=False, endpoint_writes=0, refusal="unstable source"), []))
+    monkeypatch.setattr(probe, "plan", lambda *a: pytest.fail("IK ran before source admission"))
+    monkeypatch.setattr(probe, "replay", lambda *a: pytest.fail("endpoint command after source refusal"))
+    result = dict(model_geometry_sha256="test", source_sha256="source", initial_hold=dict(revision=864))
+    probe.evaluate({}, np.zeros(N_JOINTS), np.zeros(N_JOINTS), 0, 0, 3, tmp_path, result)
+    assert calls == ["source"]
+    assert result["runs"] == []
+    assert result["source_checks"][0]["endpoint_writes"] == 0
+    assert not list(tmp_path.glob("candidate-*.json"))
+    assert (tmp_path/"source-nominal-trace.json").exists()
+
+
+def test_stable_source_is_cached_and_retains_exact_endpoint_path(monkeypatch, tmp_path):
+    import copy
+    import json
+    import types
+    import rl_move.sim.grounding_probe as probe
+    source_checks = []
+    endpoints = []
+    monkeypatch.setattr(probe, "initialize", lambda *a: (
+        types.SimpleNamespace(ready=False, close=lambda: None), {}))
+    monkeypatch.setattr(probe, "clone_env", copy.copy)
+    def hold(env):
+        source_checks.append(1)
+        env.ready = True
+        return dict(eligible_source=True, endpoint_writes=0), []
+    monkeypatch.setattr(probe, "source_hold", hold)
+    commands = [np.zeros(N_JOINTS), np.full(N_JOINTS, .01)]
+    def plan(env, *a):
+        assert not env.ready  # Geometry stays tied to the original source.
+        return commands, 0.
+    monkeypatch.setattr(probe, "plan", plan)
+    def replay(env, received, measured):
+        assert env.ready  # Fork the verified held state without settling again.
+        assert received is commands
+        endpoints.append(received[-1])
+        return dict(eligible_model_trajectory=True, endpoint_writes=1), []
+    monkeypatch.setattr(probe, "replay", replay)
+    result = dict(model_geometry_sha256="test", source_sha256="source", initial_hold=dict(revision=864))
+    probe.evaluate({}, np.zeros(N_JOINTS), np.zeros(N_JOINTS), 0, 0, 3, tmp_path, result)
+    assert len(source_checks) == 5  # Once per attitude, shared by both endpoints.
+    assert len(endpoints) == 10
+    for path in tmp_path.glob("candidate-*.json"):
+        np.testing.assert_allclose(json.loads(path.read_text())["q_deg"], np.degrees(commands[-1]))
+
+
+def test_endpoint_replay_contains_no_initial_hold_or_streamed_ik(monkeypatch):
+    import types
+    import rl_move.sim.grounding_probe as probe
+    endpoint = np.full(N_JOINTS, .01)
+    commands = [np.zeros(N_JOINTS), np.ones(N_JOINTS), endpoint]
+    def measure(env, sequence, *, endpoint: np.ndarray, profile):
+        assert sequence == ["descent"] * 2 + ["final_hold"] * 50
+        np.testing.assert_array_equal(endpoint, commands[-1])
+        assert profile == (40, 8)
+        return {}, []
+    monkeypatch.setattr(probe, "_measure_sequence", measure)
+    probe.replay(types.SimpleNamespace(dt=.02), commands, np.zeros(N_JOINTS))
+
+
+def test_clone_keeps_physics_profile_and_contact_anchors_independent(monkeypatch):
+    from rl_move.config import load_config
+    from hexapod_core.joint_frame import walk_start_pose_degrees
+    from rl_move.sim.grounding_probe import initialize, clone_env
+    monkeypatch.setenv("HEXAPOD_MODEL_SOURCE", "mesh")
+    cfg = load_config()
+    q = np.radians(walk_start_pose_degrees())
+    env, _ = initialize(cfg, q, q, 0, 0)
+    cloned = None
+    try:
+        env._grounding_source_metric = LoadedFootMetrics()
+        env._grounding_source_metric.add(np.zeros((N_LEGS, 3)), np.ones(N_LEGS), 0)
+        cloned = clone_env(env)
+        assert cloned.model is not env.model and cloned.data is not env.data
+        assert cloned._profile is not env._profile
+        before_q = env.data.qpos.copy()
+        before_geometry = env.model.geom_pos.copy()
+        before_target = env._profile.target.copy()
+        cloned.data.qpos[0] += .01
+        cloned.model.geom_pos[0, 0] += .01
+        cloned._profile.reset(before_target + .01)
+        cloned._grounding_source_metric.anchor[0][0] += .01
+        np.testing.assert_array_equal(env.data.qpos, before_q)
+        np.testing.assert_array_equal(env.model.geom_pos, before_geometry)
+        np.testing.assert_array_equal(env._profile.target, before_target)
+        assert env._grounding_source_metric.anchor[0][0] == 0
+        np.testing.assert_allclose(cloned._profile.target, before_target + .01)
+    finally:
+        if cloned is not None:
+            cloned.close()
+        env.close()

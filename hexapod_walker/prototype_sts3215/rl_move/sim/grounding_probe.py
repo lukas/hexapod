@@ -5,7 +5,7 @@ geometry, here retaining every leg's yaw, body attitude and asymmetric pose.
 Example: uv run python -m rl_move.sim.grounding_probe --source preflight.json
   --output /absolute/experiment --roll-deg 0 --pitch-deg 0
   --attitude-provenance 'level chassis hypothesis; not calibrated IMU'
-  --write-speed 2000 --write-acc 80
+  # Pose defaults are imported from motor_setup.feetech_bus.
 The fixed-foot IK path is geometric feasibility evidence only. Dynamic replay
 issues one endpoint with the shared ease_to_pose profile sizing, not that path.
 Only all-case eligible endpoints are emitted as candidate command files.
@@ -162,7 +162,7 @@ def plan(env, measured, held, drop_mm, seconds):
     maximum_residual = 0.
     qlast = qphys.copy()
     try:
-        # Solve at each exact 50 Hz commanded sample, not just an endpoint.
+        # Sample geometric feasibility at 50 Hz; these IK poses are not commands.
         for tick in range(1, round(seconds / env.dt) + 1):
             u = tick / round(seconds / env.dt)
             u = u*u*(3-2*u)
@@ -191,27 +191,35 @@ def plan(env, measured, held, drop_mm, seconds):
     return commands, maximum_residual
 
 
-def replay(env, commands, measured):
+def clone_env(env):
+    """Fork complete CPU physics/profile state without replaying the held source."""
+    import types
+    return copy.deepcopy(env, {id(v): v for v in env.__dict__.values()
+                               if isinstance(v, types.ModuleType)})
+
+
+def _measure_sequence(env, sequence, *, endpoint=None, profile=None):
     import mujoco
     from unittest.mock import patch
     from .lower_rest import measure_body_support
-    from motor_setup.inplace_demos import _glide_speed_acc
     metric = LoadedFootMetrics()
+    # Retain continuous-contact anchors for the unchanged whole-trajectory
+    # slip gate, while keeping source and descent measurements separate.
+    whole_metric = getattr(env, "_grounding_source_metric", None)
     rows = []
     start_body = env.data.xpos[env._chassis_bid].copy()
     start_q = env.data.qpos[env._qadr].copy()
     start_time = float(env.data.time)
-    stage = "initial_hold"
+    stage = sequence[0]
     real_step = mujoco.mj_step
-    duration = (len(commands)-1)*env.dt
-    speed, acc = _glide_speed_acc(np.degrees(measured).tolist(),
-        np.degrees(commands[-1]).tolist(), set(SERVO_IDS), duration)
 
     def sample(model, data, *a, **kw):
         real_step(model, data, *a, **kw)
         feet, body, collision = contacts(env)
         xyz = data.xpos[env._pad_bids].copy()
         metric.add(xyz, feet, body)
+        if whole_metric is not None:
+            whole_metric.add(xyz, feet, body)
         q = mujoco_rel_rad_to_robot_abs_rad(data.qpos[env._qadr])
         envelope = np.allclose(q, clip_robot_abs(q, *stops_for("hexapod2"), radians=True), atol=1e-8)
         rows.append(dict(t_s=float(data.time)-start_time, stage=stage,
@@ -221,36 +229,130 @@ def replay(env, commands, measured):
             self_contacts=collision, envelope_ok=bool(envelope),
             **measure_body_support(model, data, env._chassis_bid)))
 
-    sequence = [("initial_hold", commands[0])] * round(.5/env.dt)
-    sequence += [("descent", commands[-1])] * (len(commands)-1)
-    sequence += [("final_hold", commands[-1])] * round(1./env.dt)
+    issued = False
     with patch.object(mujoco, "mj_step", sample):
-        issued = False
-        for stage, q in sequence:
+        for stage in sequence:
             if stage == "descent" and not issued:
-                env._cmd = q.copy()
-                env._profile.command(robot_abs_rad_to_mujoco_rel_rad(q),
-                                     speed_deg_s=speed/COUNTS_PER_DEG, acc_units=acc)
+                env._cmd = endpoint.copy()
+                env._profile.command(robot_abs_rad_to_mujoco_rel_rad(endpoint),
+                                     speed_deg_s=profile[0]/COUNTS_PER_DEG, acc_units=profile[1])
                 issued = True
             env._advance()
             env._step_i += 1
-    warm = [r for r in rows if r["stage"] == "initial_hold"]
-    warm_drift = max(float(np.linalg.norm(np.asarray(r["body_xyz_m"])-start_body)*1000) for r in warm)
     report = dict(**metric.report(), max_tilt_deg=max(r["tilt_deg"] for r in rows),
-        execution="one endpoint command, shared ease_to_pose servo trapezoid sizing",
-        glide_speed=speed, glide_acc=acc, endpoint_writes=int(issued),
+        endpoint_writes=int(issued),
         self_contact_samples=sum(r["self_contacts"] > 0 for r in rows),
         envelope_ok=all(r["envelope_ok"] for r in rows),
-        initial_hold_body_drift_mm=warm_drift,
-        initial_hold_pose_drift_deg=max(r["pose_drift_deg"] for r in warm),
+        body_drift_mm=max(float(np.linalg.norm(np.asarray(r["body_xyz_m"])-start_body)*1000) for r in rows),
+        pose_drift_deg=max(r["pose_drift_deg"] for r in rows),
         body_descent_mm=float((start_body[2]-rows[-1]["body_xyz_m"][2])*1000),
         final_model_support={k:rows[-1][k] for k in ("body_load_fraction", "body_margin_m", "vertical_mps", "gyro_dps")})
     report["eligible_model_trajectory"] = bool(report["PASS_zero_slip"] and
-        report["max_tilt_deg"] < 10 and not report["self_contact_samples"] and report["envelope_ok"] and
-        warm_drift <= 2 and report["initial_hold_pose_drift_deg"] <= 2)
-    if warm_drift > 2 or report["initial_hold_pose_drift_deg"] > 2:
-        report["refusal"] = "held source is not stable in this model placement; do not treat descent as qualified"
+        report["max_tilt_deg"] < 10 and not report["self_contact_samples"] and report["envelope_ok"])
+    if whole_metric is not None:
+        report["source_to_endpoint_worst_loaded_slip_mm"] = whole_metric.worst_mm
+        report["eligible_model_trajectory"] &= whole_metric.worst_mm <= SLIP_GATE_MM
+    else:
+        env._grounding_source_metric = metric
     return report, rows
+
+
+def source_hold(env):
+    """One unchanged 0.5 s hold, no IK or endpoint write; thresholds unchanged."""
+    report, rows = _measure_sequence(env, ["initial_hold"] * round(.5/env.dt))
+    report["body_vertical_change_mm"] = -report.pop("body_descent_mm")
+    report["metric_scope"] = "unchanged initial hold only; no endpoint commanded"
+    report["eligible_source"] = bool(report.pop("eligible_model_trajectory") and
+        report["body_drift_mm"] <= 2 and report["pose_drift_deg"] <= 2)
+    if not report["eligible_source"]:
+        report["refusal"] = "held source is not stable in this model placement; IK and endpoint replay skipped"
+    return report, rows
+
+
+def replay(env, commands, measured):
+    """Continue a verified source snapshot with the exact one-endpoint path."""
+    from motor_setup.inplace_demos import _glide_speed_acc
+    duration = (len(commands)-1)*env.dt
+    speed, acc = _glide_speed_acc(np.degrees(measured).tolist(),
+        np.degrees(commands[-1]).tolist(), set(SERVO_IDS), duration)
+    sequence = ["descent"] * (len(commands)-1) + ["final_hold"] * round(1./env.dt)
+    report, rows = _measure_sequence(env, sequence, endpoint=commands[-1], profile=(speed, acc))
+    report.update(execution="one endpoint command, shared ease_to_pose servo trapezoid sizing",
+                  glide_speed=speed, glide_acc=acc,
+                  metric_scope="descent and final hold only; initial source hold recorded separately")
+    return report, rows
+
+
+def evaluate(cfg, measured, held, roll, pitch, seconds, output, result):
+    """Cache source checks by attitude; unstable sources terminate before descendants."""
+    cache = {}
+    result["source_checks"] = []
+    result.setdefault("runs", [])
+
+    def prepared(name, dr, dp):
+        if name in cache:
+            return cache[name]
+        env, placement = initialize(cfg, measured, held, roll+dr, pitch+dp)
+        original = clone_env(env)
+        try:
+            if "model_geometry_sha256" not in result:
+                digest = hashlib.sha256()
+                for field in ("body_pos", "body_quat", "geom_type", "geom_size", "geom_pos", "geom_quat",
+                              "mesh_vert", "mesh_face", "jnt_pos", "jnt_axis", "actuator_forcerange"):
+                    digest.update(field.encode()); digest.update(np.asarray(getattr(env.model, field)).tobytes())
+                result["model_geometry_sha256"] = digest.hexdigest()
+                result["physics_timestep_s"] = float(env.model.opt.timestep)
+            check, rows = source_hold(env)
+            check.update(case=name, roll_deg=roll+dr, pitch_deg=pitch+dp, encoder_placement=placement)
+            result["source_checks"].append(check)
+            (output/f"source-{name}-trace.json").write_text(json.dumps(rows))
+            if not check["eligible_source"]:
+                result["refusal"] = check["refusal"]
+                result["refused_source"] = name
+                env.close(); original.close()
+                return None
+            cache[name] = (original, env)
+            return cache[name]
+        except BaseException:
+            env.close(); original.close()
+            raise
+
+    try:
+        if prepared("nominal", 0, 0) is None:
+            return
+        for drop in (2., 5.):
+            geometry = clone_env(cache["nominal"][0])
+            try:
+                commands, residual = plan(geometry, measured, held, drop, seconds)
+            except (ValueError, RuntimeError) as exc:
+                result["runs"].append(dict(drop_mm=drop, case="nominal", eligible_model_trajectory=False, refusal=str(exc)))
+                continue
+            finally:
+                geometry.close()
+            for name, dr, dp in (("nominal",0,0),("roll_plus2",2,0),("roll_minus2",-2,0),
+                                ("pitch_plus2",0,2),("pitch_minus2",0,-2)):
+                source = prepared(name, dr, dp)
+                if source is None:
+                    return
+                env = clone_env(source[1])
+                try:
+                    record, rows = replay(env, commands, measured)
+                    record.update(drop_mm=drop, case=name, max_fixed_foot_solver_residual_mm=residual)
+                    result["runs"].append(record)
+                    (output/f"drop{drop:g}-{name}-trace.json").write_text(json.dumps(rows))
+                finally:
+                    env.close()
+                if not record["eligible_model_trajectory"]:
+                    break
+            selected = [r for r in result["runs"] if r["drop_mm"] == drop]
+            if len(selected) == 5 and all(r["eligible_model_trajectory"] for r in selected):
+                (output/f"candidate-drop{drop:g}.json").write_text(json.dumps(dict(
+                    source_sha256=result["source_sha256"], hold_revision=result["initial_hold"]["revision"],
+                    hardware_ready=False, seconds=seconds, q_deg=np.degrees(commands[-1]).tolist(),
+                    execution="api/pose endpoint; shared ease_to_pose sizing; physical admission still required"), indent=2))
+    finally:
+        for original, ready in cache.values():
+            original.close(); ready.close()
 
 
 def main():
@@ -293,44 +395,10 @@ def main():
             "Contacts/collisions measured at every physics substep; physical arrival timing is not certified.",
             "Source walk-start preflight rejection is retained; no walk admission is attempted.",
             "Load handoffs: dominant-foot changes sustained for three physics samples."], runs=[])
-    for drop in (2., 5.):
-        commands = None
-        for name, dr, dp in (("nominal",0,0),("roll_plus2",2,0),("roll_minus2",-2,0),
-                            ("pitch_plus2",0,2),("pitch_minus2",0,-2)):
-            env = None
-            record = dict(drop_mm=drop, case=name, roll_deg=args.roll_deg+dr, pitch_deg=args.pitch_deg+dp)
-            try:
-                env, placement = initialize(cfg, measured, held, args.roll_deg+dr, args.pitch_deg+dp)
-                record["encoder_placement"] = placement
-                if "model_geometry_sha256" not in result:
-                    digest = hashlib.sha256()
-                    for field in ("body_pos", "body_quat", "geom_type", "geom_size", "geom_pos", "geom_quat",
-                                  "mesh_vert", "mesh_face", "jnt_pos", "jnt_axis", "actuator_forcerange"):
-                        digest.update(field.encode()); digest.update(np.asarray(getattr(env.model, field)).tobytes())
-                    result["model_geometry_sha256"] = digest.hexdigest()
-                    result["physics_timestep_s"] = float(env.model.opt.timestep)
-                if name == "nominal":
-                    commands, residual = plan(env, measured, held, drop, args.seconds)
-                    record["max_fixed_foot_solver_residual_mm"] = residual
-                metrics, rows = replay(env, commands, measured)
-                record.update(metrics)
-                (args.output/f"drop{drop:g}-{name}-trace.json").write_text(json.dumps(rows))
-            except (ValueError, RuntimeError) as exc:
-                record.update(eligible_model_trajectory=False, refusal=str(exc))
-            finally:
-                if env is not None:
-                    env.close()
-            result["runs"].append(record)
-            print(json.dumps(record), flush=True)
-            if not record["eligible_model_trajectory"]:
-                break
-        selected = [r for r in result["runs"] if r["drop_mm"] == drop]
-        if len(selected) == 5 and all(r["eligible_model_trajectory"] for r in selected):
-            (args.output/f"candidate-drop{drop:g}.json").write_text(json.dumps(dict(
-                source_sha256=result["source_sha256"], hold_revision=source["initial_hold"]["revision"],
-                hardware_ready=False, seconds=args.seconds,
-                q_deg=np.degrees(commands[-1]).tolist(),
-                execution="api/pose endpoint; shared ease_to_pose sizing; physical admission still required"), indent=2))
+    evaluate(cfg, measured, held, args.roll_deg, args.pitch_deg, args.seconds, args.output, result)
+    print(json.dumps(dict(refusal=result.get("refusal"), source_checks=[
+        {k:v for k,v in check.items() if k != "encoder_placement"}
+        for check in result["source_checks"]], endpoint_replays=len(result["runs"]))), flush=True)
     (args.output/"report.json").write_text(json.dumps(result, indent=2))
 
 

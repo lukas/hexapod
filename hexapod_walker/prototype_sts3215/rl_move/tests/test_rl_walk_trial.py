@@ -20,7 +20,8 @@ def _complete_job_feedback(stamp=100.0):
 
 
 def _job_args(job, *, measured=False, **changes):
-    args = dict(job=job, recover_from_present=measured, phases=["forward"],
+    args = dict(job=job, recover_from_present=measured, measured_walk_entry_version=1,
+                phases=["forward"],
                 speed_m_s=0.08, duration_s=3.0, learned_rise=False,
                 resume_walk_ready=False, acquire_current=False, tuck_recovery=False,
                 keep_current_walk_ready=False, joystick_response=False,
@@ -42,11 +43,16 @@ def test_single_job_requests_preserve_ordinary_defaults(job):
         assert actual == (f"/api/rl/{job}", body)
 
 
-@pytest.mark.parametrize("job,speed", [("stand", .08), ("lower", .08),
-                                       ("walk", .08), ("walk", .02)])
-def test_measured_job_posts_exact_request_and_monitors_completion(tmp_path, monkeypatch, job, speed):
+@pytest.mark.parametrize("job,speed,version,phase", [
+    ("stand", .08, 1, "forward"), ("lower", .08, 1, "forward"),
+    ("walk", .08, 1, "forward"), ("walk", .02, 1, "forward"),
+    ("walk", .02, 2, "forward"), ("walk", .02, 2, "backward"),
+])
+def test_measured_job_posts_exact_request_and_monitors_completion(tmp_path, monkeypatch, job, speed, version, phase):
     trial = walk_trial.Trial.__new__(walk_trial.Trial)
-    trial.args = _job_args(job, measured=True, speed_m_s=speed)
+    trial.args = _job_args(job, measured=True, speed_m_s=speed,
+                          measured_walk_entry_version=version, phases=[phase])
+    vx = -speed if phase == "backward" else speed
     trial.output_dir = tmp_path
     trial.motion_started = False
     trial.completed = False
@@ -62,6 +68,11 @@ def test_measured_job_posts_exact_request_and_monitors_completion(tmp_path, monk
 
     def request(path, body=None):
         calls.append((path, body))
+        if version == 2 and path == "/api/rl/roles":
+            return {"ok": True, "roles": {"walk": {"file": "evaluated.json"}}}
+        if version == 2 and path == "/api/rl/policies/evaluated.json":
+            return {"meta": {"measured_walk_entry": {"version": 2, "mode": "walk",
+                "command": {"vx": vx, "vy": 0., "duration_s": 3., "rot60": False}}}}
         if path == "/api/feedback":
             return next(feedback)
         if path == "/api/robot":
@@ -74,7 +85,7 @@ def test_measured_job_posts_exact_request_and_monitors_completion(tmp_path, monk
     trial.request = request
     monkeypatch.setattr(walk_trial.time, "time", lambda: 100.1)
     trial.single_job()
-    expected = ({"vx": speed, "vy": 0.0, "duration_s": 3.0, "rot60": False}
+    expected = ({"vx": vx, "vy": 0.0, "duration_s": 3.0, "rot60": False}
                 if job == "walk" else {"learned": True})
     expected["recover_from_present"] = True
     assert [(path, body) for path, body in calls if body is not None] == [
@@ -82,6 +93,7 @@ def test_measured_job_posts_exact_request_and_monitors_completion(tmp_path, monk
     assert ("job_request", {"path": f"/api/rl/{job}", "body": expected}) in events
     assert trial.completed
     assert trial.results[0]["learned_completion"]
+    assert sum(path == "/api/feedback" for path, _ in calls) == 2
 
 
 @pytest.mark.parametrize("options", [
@@ -106,6 +118,16 @@ def test_measured_job_posts_exact_request_and_monitors_completion(tmp_path, monk
     ["--job", "stand", "--speed-m-s", "0.02"],
     ["--job", "lower", "--speed-m-s", "0.02"],
     ["--job", "lower", "--phases", "backward"],
+    *[["--job", job, "--measured-walk-entry-version", "2"]
+      for job in ("stand", "lower", "observe")],
+    *[["--job", "walk", "--measured-walk-entry-version", "2", "--phases", phase]
+      for phase in ("left", "right", "course")],
+    ["--job", "walk", "--measured-walk-entry-version", "2", "--phases", "forward", "backward"],
+    *[["--job", "walk", "--measured-walk-entry-version", "2", "--speed-m-s", value]
+      for value in ("0", "-0.02", "0.080001", "nan", "inf")],
+    ["--job", "walk", "--measured-walk-entry-version", "2", "--duration-s", "5"],
+    ["--job", "walk", "--measured-walk-entry-version", "2", "--learned-rise"],
+    ["--job", "walk", "--measured-walk-entry-version", "2", "--walk-transport", "drive"],
 ])
 def test_invalid_measured_job_refused_before_setup(tmp_path, monkeypatch, options):
     monkeypatch.setattr(sys, "argv", ["trial", "--output-dir", str(tmp_path),
@@ -116,6 +138,64 @@ def test_invalid_measured_job_refused_before_setup(tmp_path, monkeypatch, option
         walk_trial.main()
     assert error.value.code == 2
     assert list(tmp_path.iterdir()) == []
+
+
+def test_v2_intent_requires_measured_walk_opt_in():
+    with pytest.raises(ValueError, match="requires --job walk --recover-from-present"):
+        walk_trial.single_job_request(_job_args("walk", measured_walk_entry_version=2))
+
+
+@pytest.mark.parametrize("role_file", ["evaluated.json", None])
+@pytest.mark.parametrize("bad", [None, "v1", "wrong_command", "missing_entry", "bad_roles"])
+def test_v2_intent_checks_selected_role_or_live_slot_without_bus_reads(role_file, bad):
+    body = {"vx": -.02, "vy": 0., "duration_s": 3., "rot60": False,
+            "recover_from_present": True}
+    entry = {"version": 2, "mode": "walk", "command": {
+        k: body[k] for k in ("vx", "vy", "duration_s", "rot60")}}
+    if bad == "v1": entry["version"] = 1
+    if bad == "wrong_command": entry["command"]["vx"] = .02
+    meta = {} if bad == "missing_entry" else {"measured_walk_entry": entry}
+    calls = []
+    def request(path):
+        calls.append(path)
+        if path == "/api/rl/roles":
+            return None if bad == "bad_roles" else {
+                "ok": True, "roles": {"walk": {"file": role_file}}}
+        if role_file and path == "/api/rl/policies/evaluated.json":
+            return {"meta": meta}
+        if not role_file and path == "/api/rl/policy":
+            return {"ok": True, "walk": meta}
+        pytest.fail("intent check must not read health or issue commands")
+    if bad:
+        with pytest.raises(ValueError):
+            walk_trial.measured_walk_v2_intent(request, body)
+    else:
+        assert walk_trial.measured_walk_v2_intent(request, body) == {
+            "role_file": role_file, "entry_version": 2, "command": entry["command"]}
+    assert len(calls) == (1 if bad == "bad_roles" else 2)
+
+
+def test_v2_metadata_refusal_never_starts_or_stops_a_job(tmp_path):
+    trial = walk_trial.Trial.__new__(walk_trial.Trial)
+    trial.args = _job_args("walk", measured=True, measured_walk_entry_version=2,
+                          phases=["backward"], speed_m_s=.02)
+    trial.output_dir = tmp_path
+    trial.motion_started = False
+    trial.recorder = SimpleNamespace(assert_live=lambda: pytest.fail("metadata refused first"))
+    trial.event = lambda *a: pytest.fail("invalid intent must not be recorded as admitted")
+    trial.stop_monitored_job = lambda *a: pytest.fail("refusal must preserve existing hold")
+    calls = []
+    def request(path, body=None):
+        calls.append((path, body))
+        if path == "/api/rl/roles":
+            return {"ok": True, "roles": {"walk": {"file": "old-v1.json"}}}
+        assert path == "/api/rl/policies/old-v1.json" and body is None
+        return {"meta": {"measured_walk_entry": {"version": 1}}}
+    trial.request = request
+    with pytest.raises(ValueError, match="does not match explicit v2"):
+        trial.single_job()
+    assert not trial.motion_started
+    assert len(calls) == 2 and all(body is None for _, body in calls)
 
 
 def test_learned_job_completion_rejects_old_calibration_and_failed_stand():

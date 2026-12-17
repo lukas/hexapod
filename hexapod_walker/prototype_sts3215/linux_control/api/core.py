@@ -948,6 +948,8 @@ class CoreApi:
         live: set[int] = set()
         tracker = CurrentPeakTracker()
         ok = False
+        bus_hot = False
+        limp_completed = False
         try:
             with d._lock:
                 d.mode = "demo"
@@ -956,6 +958,7 @@ class CoreApi:
                     d._torque_all(True)
                     d.armed = True
             self._bus_hot_begin()
+            bus_hot = True
             live = _live_robot_ids(d.bus)
             if not live:
                 with d._lock:
@@ -978,6 +981,7 @@ class CoreApi:
                         "error": "superseded by another job"}
             if limp_after:
                 _limp_all(d.bus, live)
+                limp_completed = True
             with d._lock:
                 d.armed = not limp_after
                 if d.mode == "demo":
@@ -1010,22 +1014,66 @@ class CoreApi:
                 "robot": self.robot_state(),
             }
         except Exception as e:
-            try:
-                if live:
-                    _limp_all(d.bus, live)
-            except Exception:
-                pass
-            with d._lock:
+            if gen != self._demo_gen:
+                return {"ok": False, "aborted": True,
+                        "error": "superseded by another job"}
+            # A polling/reporting bug is not a physical fault. Do not remove
+            # support or replace loaded goals with measured positions. The
+            # servo-side glide may still be moving: retention is not a
+            # stationary-hold or physical torque-readback claim.
+            with d._lock, self._lock:
+                if gen != self._demo_gen:
+                    return {"ok": False, "aborted": True,
+                            "error": "superseded by another job"}
+                access = bus_quarantine_status(d.bus)
+                held = None
+                try:
+                    read_hold = getattr(d.bus, "acknowledged_hold", None)
+                    if not access["bus_quarantined"] and callable(read_hold):
+                        held = read_hold()  # no I/O; retain drive ownership
+                except Exception:
+                    access = bus_quarantine_status(d.bus)
+                # A newer owner may have superseded this request while the
+                # provenance lookup waited for the bus lock.
+                if gen != self._demo_gen:
+                    return {"ok": False, "aborted": True,
+                            "error": "superseded by another job"}
+                retained = bool(d.armed and held is not None
+                                and not limp_completed)
+                stopped = not d.armed and self._activity == "limp"
                 if d.mode == "demo":
                     d.mode = "idle"
-                d.armed = False
-            with self._lock:
+                d.armed = retained
                 self._demo_status = f"error: {e}"
-            self._set_activity("limp", self._demo_status)
-            return {"ok": False, "error": str(e),
-                    "demo": self.demo_state(), "robot": self.robot_state()}
+                if not stopped:
+                    d.status = self._demo_status
+                    self._activity = "limp" if limp_completed else "error"
+                    self._activity_detail = self._demo_status
+                result = {
+                    "ok": False, "error": str(e), "armed": retained,
+                    "limped": limp_completed,
+                    "last_goal_preserved": True if retained else None,
+                    "torque_command_state": ("on" if retained else
+                                             "off" if limp_completed else
+                                             "unverified"),
+                    "torque_state": "off" if limp_completed else "unverified",
+                    "motion_state": "unverified",
+                    "bus_quarantined": access["bus_quarantined"],
+                    "bus_available": access["bus_available"],
+                }
+                self._demo_telemetry = dict(result)
+            # Do not re-enter the status/reporting function that may have
+            # caused the original exception, or write through a quarantine.
+            try:
+                from event_log import emit
+                emit("error", f"api_pose: {e}", src="bench", level="error",
+                     data=result)
+            except Exception:
+                pass
+            return result
         finally:
-            self._bus_hot_end()
+            if bus_hot:
+                self._bus_hot_end()
 
     def _enter_stand_hold(self) -> None:
         """Keep re-holding the sim walk-ready stance after planted demos."""

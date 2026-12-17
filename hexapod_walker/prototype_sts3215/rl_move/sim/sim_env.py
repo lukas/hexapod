@@ -46,6 +46,7 @@ from .domain_rand import (DomainRandomizer, EpisodeRandomization,
 from .deployed_transport import DeployedTransport
 from .servo_model import (
     ServoProfile, SimServoParams, apply_params_to_model, build_model,
+    deadband_position_target,
     joint_qpos_addrs, joint_qvel_addrs, lowest_collidable_z,
     position_actuator_ids, resolve_model_source, write_acc_for_speed,
 )
@@ -1404,9 +1405,7 @@ class SimHexapodBalanceEnv(_GymBase):
                 # "draws" 3 A lying still (belly-rest episodes tripped
                 # over_current doing nothing). Soft dead-zone: torque
                 # grows smoothly from zero past the band.
-                err = target - q
-                db = self._profile.deadband_rad
-                eff = q + np.sign(err) * np.maximum(np.abs(err) - db, 0.0)
+                eff = deadband_position_target(q, target, self._profile.deadband_rad)
             self.data.ctrl[self._pos_act] = eff
             # Takeoff push torque about the chassis's CURRENT x-axis
             # (world-frame xfrc row). Overwritten every substep, zeroed

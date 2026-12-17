@@ -192,6 +192,52 @@ def seed_initial_motor_target(env, q_goal: np.ndarray) -> None:
     env.safety.set_nominal(q_goal)
 
 
+def place_encoder_hold(env, q_encoder: np.ndarray, q_goal: np.ndarray) -> dict:
+    """Reconstruct the measured encoder/held-goal pair, not an equilibrium.
+
+    Use only after reset has installed this episode's actuator parameters.
+    Body attitude/floor placement remain explicit caller assumptions. No
+    settling, parameter fitting, goal rebasing, or admission widening occurs.
+    """
+    import mujoco
+    from .servo_model import deadband_position_target
+    enc = robot_abs_rad_to_mujoco_rel_rad(q_encoder)
+    goal = robot_abs_rad_to_mujoco_rel_rad(q_goal)
+    if not np.all(np.isfinite(np.r_[enc, goal])):
+        raise ValueError("encoder hold requires finite measured angles and held goals")
+    kp = env.model.actuator_gainprm[env._pos_act, 0]
+    db = env._profile.deadband_rad
+    physical = enc.copy()
+    if env._struct_comp is not None:
+        ranges = env.model.actuator_forcerange[env._pos_act]
+        if (env._struct_comp_k is None or not np.allclose(ranges[:, 0], -ranges[:, 1])
+                or not np.all(env.model.actuator_forcelimited[env._pos_act])
+                or not np.all(env.model.actuator_gear[env._pos_act, 0] == 1.)):
+            raise ValueError("encoder hold requires sampled compliance and unit-gear "
+                             "position actuators with symmetric torque limits")
+        physical = env._struct_comp.physical_q_from_reported(
+            enc, goal, kp_effective=kp, deadband_rad=db,
+            torque_limit_nm=ranges[:, 1], k=env._struct_comp_k)
+    env._place_at_plant(physical)
+    seed_initial_motor_target(env, q_goal)
+    env.data.ctrl[env._pos_act] = deadband_position_target(physical, goal, db)
+    mujoco.mj_forward(env.model, env.data)
+    reported = physical
+    if env._struct_comp is not None:
+        reported = env._struct_comp.reported_q(
+            physical, env.data.qfrc_actuator[env._vadr], k=env._struct_comp_k)
+    residual = float(np.max(np.abs(reported - enc)))
+    if residual > 1e-9:
+        raise ValueError(f"encoder reconstruction residual {residual:g} rad; "
+                         "actuator law does not match the offline inverse")
+    return {"method": "series_encoder_inverse_v1",
+            "measured_encoder_robot_abs_deg": np.rad2deg(q_encoder).tolist(),
+            "held_goal_robot_abs_deg": np.rad2deg(q_goal).tolist(),
+            "physical_mujoco_rel_deg": np.rad2deg(physical).tolist(),
+            "max_encoder_residual_rad": residual,
+            "equilibrium_claimed": False}
+
+
 def run_probe(policy_path: Path, training: dict, runtime: dict, feedback: dict,
               *, write_hz: float, snapshot_hz: float, duration_s: float,
               vx: float, vy: float, rot60: bool, compare: bool, out: Path,
@@ -257,16 +303,13 @@ def run_probe(policy_path: Path, training: dict, runtime: dict, feedback: dict,
                     setattr(env._goal_gen, key, 0.)
             env._goal_gen.p_walk = 1.
             env.reset(seed=0)
-            qm = robot_abs_rad_to_mujoco_rel_rad(q)
-            env._place_at_plant(qm)
+            initialization = place_encoder_hold(env, q, q_goal)
             r, p = rp
             env.data.qpos[3:7] = [np.cos(r/2)*np.cos(p/2), np.sin(r/2)*np.cos(p/2),
                                   np.cos(r/2)*np.sin(p/2), -np.sin(r/2)*np.sin(p/2)]
             mujoco.mj_forward(env.model, env.data)
             env.data.qpos[2] += .0005 - lowest_collidable_z(env.model, env.data)
             env.data.qvel[:] = 0.
-            env.data.ctrl[:] = 0.
-            seed_initial_motor_target(env, q_goal)
             mujoco.mj_forward(env.model, env.data)
             env._q_nom = np.deg2rad(walk_start_pose_degrees())
             env._prev_action[:] = env._prev_prev_action[:] = 0.
@@ -319,6 +362,7 @@ def run_probe(policy_path: Path, training: dict, runtime: dict, feedback: dict,
                     if term or trunc:
                         break
             result = {"name": name, "deployed_observation_pipeline": deployed,
+                      "encoder_initialization": initialization,
                       "duration_s": trace[-1]["t_s"], "terminated": bool(term),
                       "reason": str(info.get("termination_reason", "")),
                       "total_displacement_xy_m": (env.data.xpos[env._chassis_bid, :2]-start_xy).tolist(),

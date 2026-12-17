@@ -157,6 +157,9 @@ class SafetyLayer:
         self._last_feedback_sample_seq: int | None = None
         self._last_safe = np.zeros(N_JOINTS, dtype=float)
         self._envelope_reentry_ticks = 0
+        self._tilt_sample: tuple[str, float] | None = None
+        self._tilt_roll_samples = 0
+        self._tilt_pitch_samples = 0
         self._tilt_ref = (0.0, 0.0)
         self._estop = False
         self._t_imu_ok: float | None = None
@@ -164,6 +167,9 @@ class SafetyLayer:
     def set_nominal(self, q_rad: np.ndarray) -> None:
         self._last_safe = np.asarray(q_rad, dtype=float).reshape(N_JOINTS).copy()
         self._envelope_reentry_ticks = 0
+        self._tilt_sample = None
+        self._tilt_roll_samples = 0
+        self._tilt_pitch_samples = 0
         self._over_current_ticks = 0
         self._over_temp_ticks = 0
         self._over_load_ticks = 0
@@ -463,16 +469,38 @@ class SafetyLayer:
                 status.held = True
                 return self._last_safe.copy(), status
 
-        if abs(state.imu_roll - self._tilt_ref[0]) > self.max_roll:
+        # Three distinct fresh IMU observations establish excessive tilt.
+        # Re-filtering one cached snapshot at a faster control rate must not
+        # turn a single contact/accelerometer transient into a torque-off.
+        timing = state.timing or {}
+        has_seq = "snapshot_seq" in timing
+        value = timing.get("snapshot_seq") if has_seq else state.timestamp
+        sample = None
+        try:
+            age_ms = float(timing.get("imu_age_ms", 0.0))
+            value = float(value)
+            if (state.imu_ok and math.isfinite(value)
+                    and math.isfinite(age_ms)
+                    and 0.0 <= age_ms <= self.imu_stale_s * 1000.0):
+                sample = ("snapshot" if has_seq else "timestamp", value)
+        except (TypeError, ValueError):
+            pass
+        if sample is not None and (
+                self._tilt_sample is None
+                or (sample[0] == self._tilt_sample[0]
+                    and sample[1] > self._tilt_sample[1])):
+            self._tilt_sample = sample
+            self._tilt_roll_samples = (
+                self._tilt_roll_samples + 1
+                if abs(state.imu_roll - self._tilt_ref[0]) > self.max_roll else 0)
+            self._tilt_pitch_samples = (
+                self._tilt_pitch_samples + 1
+                if abs(state.imu_pitch - self._tilt_ref[1]) > self.max_pitch else 0)
+        if self._tilt_roll_samples >= 3 or self._tilt_pitch_samples >= 3:
             status.ok = False
             status.terminate = True
-            status.reason = "tilt_roll"
-            status.held = True
-            return self._last_safe.copy(), status
-        if abs(state.imu_pitch - self._tilt_ref[1]) > self.max_pitch:
-            status.ok = False
-            status.terminate = True
-            status.reason = "tilt_pitch"
+            status.reason = ("tilt_roll" if self._tilt_roll_samples >= 3
+                             else "tilt_pitch")
             status.held = True
             return self._last_safe.copy(), status
 

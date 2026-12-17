@@ -60,6 +60,55 @@ def test_default_off_bit_exact():
     assert all(abs(d - 1.5) < 1e-9 for d in deltas)
 
 
+def test_tilt_requires_three_advancing_snapshot_samples():
+    q = np.zeros(N_JOINTS)
+    layer = SafetyLayer(_cfg(max_roll_deg=10))
+    layer.set_nominal(q)
+    state = _state(q)
+    state.imu_roll = 10.04 * DEG
+    for tick, seq in enumerate((1, 1, 1, 2, 2, 3)):
+        state.timestamp = tick * 0.02
+        state.timing = {"snapshot_seq": seq, "imu_age_ms": 2.0}
+        out, status = layer.filter(q, state)
+        assert status.terminate == (seq == 3)
+        np.testing.assert_array_equal(out, q)
+    assert status.reason == "tilt_roll"
+
+
+def test_tilt_transient_clears_and_axes_do_not_share_votes():
+    q = np.zeros(N_JOINTS)
+    layer = SafetyLayer(_cfg(max_roll_deg=10, max_pitch_deg=10))
+    layer.set_nominal(q)
+    state = _state(q)
+    angles = [(11, 0), (0, 11), (11, 0), (11, 0), (0, 0),
+              (0, 11), (0, 11), (0, 11)]
+    for i, (roll, pitch) in enumerate(angles):
+        state.timestamp = (i + 1) * 0.02
+        state.imu_roll, state.imu_pitch = np.radians([roll, pitch])
+        _, status = layer.filter(q, state)
+        assert status.terminate == (i == len(angles) - 1)
+    assert status.reason == "tilt_pitch"
+
+
+def test_stale_reordered_or_missing_snapshot_cannot_confirm_tilt():
+    q = np.zeros(N_JOINTS)
+    layer = SafetyLayer(_cfg(max_roll_deg=10))
+    layer.set_nominal(q)
+    state = _state(q)
+    state.imu_roll = 11 * DEG
+    for seq, age in ((5, 0), (4, 0), (6, 101), (None, 0), (7, 0)):
+        state.timestamp += 0.02
+        state.timing = {"snapshot_seq": seq, "imu_age_ms": age}
+        _, status = layer.filter(q, state)
+        assert not status.terminate
+    state.timing = {"snapshot_seq": 8, "imu_age_ms": 0}
+    _, status = layer.filter(q, state)
+    assert status.terminate
+    layer.set_nominal(q)
+    _, status = layer.filter(q, state)
+    assert not status.terminate
+
+
 def test_ramp_throttles_then_recovers():
     layer = SafetyLayer(_cfg(entry_slew_ramp_s=1.0,
                              entry_slew_start_deg=0.25))

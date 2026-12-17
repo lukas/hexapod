@@ -13,6 +13,7 @@ import pytest
 _ROOT = Path(__file__).resolve().parents[2]
 
 import rl_policy
+from rl_move.action_decoder import JointActionDecoder, joint_action_decoder_from_cfg
 from rl_move.robot_state import RobotState, RobotStateEstimator
 
 
@@ -231,7 +232,8 @@ def test_persistent_drive_uses_combined_snapshot_every_policy_tick(
         "control_hz": 100, "joint_frame": "robot_abs",
         "joint_contract": rl_policy.JOINT_CONTRACT,
         "walk_speed_min_m_s": 0.08, "walk_speed_max_m_s": 0.08,
-    }, act=lambda _obs: np.zeros(18), reset=lambda: None)
+    }, action_decoder=JointActionDecoder.from_contract(joint_action_decoder_from_cfg({})),
+       act=lambda _obs: np.zeros(18), reset=lambda: None)
     monkeypatch.setattr(rl_policy, "load_config", lambda _path: cfg)
     monkeypatch.setattr(rl_policy, "NumpyPolicy", lambda _path: policy)
     monkeypatch.setattr(rl_policy, "preflight", lambda *_a, **_kw: (
@@ -721,6 +723,7 @@ def test_only_high_rate_stance_moves_use_async_transport():
 def test_every_learned_move_requires_sequenced_transport_before_arm(
         monkeypatch, mode, training_hz):
     class _Policy:
+        action_decoder = JointActionDecoder.from_contract(joint_action_decoder_from_cfg({}))
         meta = {
             "name": "probe-test",
             "obs_dim": 72 if mode == "walk" else 68,
@@ -1658,6 +1661,7 @@ def test_drive_joint_hold_trips_current_at_fresh_feedback_cadence(monkeypatch):
     }
 
     class _Policy:
+        action_decoder = JointActionDecoder.from_contract(joint_action_decoder_from_cfg({}))
         meta = {
             "name": "drive-cadence-test",
             "obs_dim": 74,
@@ -1979,6 +1983,7 @@ def _run_direct_pending_policy_harness(monkeypatch, snapshots, *,
     }
 
     class _RecordingPolicy:
+        action_decoder = JointActionDecoder.from_contract(joint_action_decoder_from_cfg({}))
         meta = {
             "name": "direct-pending-test",
             "obs_dim": 74 if mode == "walk" else 68,

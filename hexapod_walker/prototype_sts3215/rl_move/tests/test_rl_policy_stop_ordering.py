@@ -6,6 +6,7 @@ import pytest
 
 
 import rl_policy
+from rl_move.action_decoder import JointActionDecoder, joint_action_decoder_from_cfg
 from rl_move.robot_state import RobotState
 
 
@@ -416,6 +417,7 @@ def _run_drive_stop_harness(monkeypatch, *, fault, hold_result):
     }
 
     class _Policy:
+        action_decoder = JointActionDecoder.from_contract(joint_action_decoder_from_cfg({}))
         meta = {
             "name": "stop-ordering-drive-policy",
             "obs_dim": 74,

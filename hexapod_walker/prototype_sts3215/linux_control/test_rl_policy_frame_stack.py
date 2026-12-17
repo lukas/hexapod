@@ -12,6 +12,7 @@ import numpy as np
 import pytest
 
 import rl_policy
+from rl_move.action_decoder import joint_action_decoder_from_cfg
 from hexapod_core.joint_frame import FRAME_ROBOT_ABS, JOINT_CONTRACT
 
 
@@ -24,7 +25,8 @@ class _FakeStacked:
         self.meta = {"obs_dim": frames * width, "act_dim": 18,
                      "architecture": "transformer", "tf_n_frames": frames,
                      "joint_frame": FRAME_ROBOT_ABS,
-                     "joint_contract": JOINT_CONTRACT}
+                     "joint_contract": JOINT_CONTRACT,
+                     "action_decoder": joint_action_decoder_from_cfg({})}
         self.recurrent = False
         self.seen: list[np.ndarray] = []
         self.resets = 0
@@ -43,7 +45,8 @@ class _FakeFlat:
     """An MLP-style artifact: no frames attribute at all."""
 
     meta = {"obs_dim": 74, "act_dim": 18, "joint_frame": FRAME_ROBOT_ABS,
-            "joint_contract": JOINT_CONTRACT}
+            "joint_contract": JOINT_CONTRACT,
+                     "action_decoder": joint_action_decoder_from_cfg({})}
     recurrent = False
 
     def act(self, obs):

@@ -8,6 +8,7 @@ import numpy as np
 
 from hexapod_core.joint_frame import FRAME_ROBOT_ABS, JOINT_CONTRACT
 from rl_move.np_policy import ARCH_DUAL_GRU, MODE_ONEHOT_ORDER, pack_f32
+from rl_move.action_decoder import joint_action_decoder_from_cfg
 
 
 import rl_policy
@@ -45,6 +46,7 @@ def _tiny_dual_gru_payload() -> dict:
             "recurrent_hidden_size": hidden,
             "joint_frame": FRAME_ROBOT_ABS,
             "joint_contract": JOINT_CONTRACT,
+            "action_decoder": joint_action_decoder_from_cfg({}),
         },
         "dual_gru": {
             "core_a": core,

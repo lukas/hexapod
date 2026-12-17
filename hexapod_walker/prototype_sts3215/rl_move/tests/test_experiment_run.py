@@ -77,7 +77,8 @@ def test_assess_cli_failure_never_stops_worker_or_mutates_communication_recorder
     monkeypatch.setattr(runner.time, "monotonic", clock.monotonic)
     monkeypatch.setattr(runner.time, "time", clock.time)
     monkeypatch.setattr(sys, "argv", ["trial", "--output-dir", str(tmp_path), "--job", "assess",
-                                      "--vision-frame-url", "http://example.invalid/frame"])
+                                      "--vision-frame-url", "http://example.invalid/frame",
+                                      "--labbook-outbox", str(tmp_path / "outbox")])
     assert runner.main() == 1
     assert calls == ["/api/robot"]
     checkpoint = json.loads(next(tmp_path.rglob("checkpoint.json")).read_text())
@@ -85,6 +86,9 @@ def test_assess_cli_failure_never_stops_worker_or_mutates_communication_recorder
     report = json.loads(next(tmp_path.rglob("efficiency_review.json")).read_text())
     assert report["event_count"] >= 3 and report["model_calls"] == 0
     assert checkpoint["efficiency_review"] == "efficiency_review.json"
+    lifecycle = [json.loads(path.read_text()) for path in (tmp_path / "outbox").glob("*.json")]
+    finished = next(event for event in lifecycle if event["title"] == "run_finished")
+    assert len(finished["evidence"]) == 3  # actual CLI finalization follows offline review
 
 
 def test_assessment_camera_failure_records_gap_without_stopping_support():
@@ -123,6 +127,23 @@ def test_empty_lifecycle_detail_still_has_valid_summary(tmp_path):
     journal = journal_module.RunJournal(tmp_path, run_id="run", outbox=tmp_path / "outbox")
     journal.lifecycle("trial_complete", occurred_unix_s=1000., phase="walk", status="completed", summary="")
     assert json.loads(next((tmp_path / "outbox").glob("*.json")).read_text())["summary"]
+
+
+def test_lifecycle_links_only_existing_local_evidence_and_final_review_artifacts(tmp_path):
+    journal = journal_module.RunJournal(tmp_path, run_id="run", outbox=tmp_path / "outbox")
+    journal.lifecycle("run_started", occurred_unix_s=1000., phase="walk", status="incomplete", summary="started")
+    started = json.loads(next((tmp_path / "outbox").glob("*.json")).read_text())
+    assert started["evidence"] == [{"path": str((tmp_path / "checkpoint.json").resolve()),
+                                    "label": "Local historical run checkpoint"}]
+    journal.audit_event("usage", "final_summary", summary_calls=1)
+    journal.review()
+    journal.lifecycle("run_finished", occurred_unix_s=1030., phase="walk", status="completed", summary="finished")
+    events = [json.loads(path.read_text()) for path in (tmp_path / "outbox").glob("*.json")]
+    finished = next(event for event in events if event["title"] == "run_finished")
+    assert {item["path"] for item in finished["evidence"]} == {
+        str((tmp_path / name).resolve()) for name in
+        ("checkpoint.json", "efficiency_review.json", "efficiency_audit.jsonl")}
+    assert all(item["label"].startswith("Local ") for item in finished["evidence"])
 
 
 def test_automatic_review_creates_backlog_from_public_metadata_without_retaining_bodies(tmp_path):

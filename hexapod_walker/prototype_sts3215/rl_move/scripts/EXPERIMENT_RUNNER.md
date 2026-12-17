@@ -30,6 +30,10 @@ created at the runner's event time, never restamped by ingestion. The independen
 Labbook ingester owns delivery and receipts. Outbox/checkpoint write failures are
 reported and counted; they do not remove physical support. No additional live
 preflight reads or camera owners are added, and no clip is implicitly requested.
+The local Labbook observer consumes `/Users/lukas/.hexapod/labbook-outbox`; that
+directory can be supplied as the outbox when live runner work is authorized
+again. Lifecycle records link to existing local checkpoint/review/audit files.
+These are local evidence paths, not cloud-hosted or playable media assets.
 
 Supply campaign, robot and deployed commit identities with `--campaign-id`,
 `--robot-id` and `--code-commit` when known. An IP is not robot identity and host

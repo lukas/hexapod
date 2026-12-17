@@ -212,12 +212,19 @@ class RunJournal:
         if policy_id:
             self.state["policy_id"] = policy_id
         self.usage["lifecycle_events"] += 1
+        self.checkpoint(force=True)
         event_id = "runner-" + hashlib.sha256(
             f"{self.identity['run_id']}:{self.sequence}:{title}:{occurred_unix_s}".encode()).hexdigest()[:24]
         event = {"id": event_id, "occurred_at": utc_stamp(occurred_unix_s),
                  "title": title, "kind": "experiment", "environment": "hardware",
                  "status": status, "summary": (summary.strip() or f"{title}: {phase}")[:1000], **self.identity,
                  "policy_id": self.state["policy_id"],
+                 "evidence": [{"path": str(path.resolve()), "label": label}
+                              for path, label in (
+                                  (self.path, "Local historical run checkpoint"),
+                                  (self.path.parent / "efficiency_review.json", "Local offline efficiency review"),
+                                  (self.path.parent / "efficiency_audit.jsonl", "Local public execution metadata"),
+                              ) if path.is_file()],
                  "metrics": [{"name": key, "value": value,
                               "unit": "bytes" if key.endswith("bytes") else
                                       "tokens" if key.endswith("tokens") else "count"}
@@ -228,4 +235,3 @@ class RunJournal:
                 atomic_json(self.outbox / f"{event_id}.json", event)
             except Exception as error:
                 self.error(error)
-        self.checkpoint(force=True)

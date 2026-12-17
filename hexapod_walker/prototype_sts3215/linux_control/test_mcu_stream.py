@@ -714,13 +714,60 @@ def test_acknowledged_hold_preserves_exact_wire_targets_and_trims():
 
 @pytest.mark.parametrize("command,reply", [
     ("TA 0", b"OK\n"), ("T 3 0", b"OK\n"),
-    ("W1 3 40 1", b"OK\n"), ("W2 3 42 2000", b"OK\n"),
+    ("W1 3 41 1", b"OK\n"), ("W2 3 42 2000", b"OK\n"),
     ("STREAM 1", b"OK STREAM 1\n"), ("TA 1", b"ERR\n"),
     ("RP 3", b"HELLO feetech_bridge\nOK 2000\n"),
 ])
 def test_unknown_or_changed_session_cannot_reuse_loaded_hold(command, reply):
     bus = _supported_bus(reply)
     bus._transact(command)
+    assert bus.acknowledged_hold() is None
+
+
+def test_pose_helper_byte_torque_enable_preserves_loaded_support():
+    from inplace_demos import _enable_torque, _set_torque_limit
+
+    bus = _supported_bus(b"OK\n" * (2 * N_JOINTS + 1))
+    before = bus.acknowledged_hold()
+    live = set(mcu_feetech_bus.SERVO_IDS)
+    _set_torque_limit(bus, live, 450)
+    _enable_torque(bus, live)
+    enabled = bus.acknowledged_hold()
+    assert enabled["goal_counts"] == before["goal_counts"]
+    assert enabled["revision"] > before["revision"]
+    bus.write_all([0., -20., 92.] * 6)
+    moved = bus.acknowledged_hold()
+    assert moved is not None
+    assert moved["goal_counts"] != before["goal_counts"]
+
+
+def test_byte_torque_enable_requires_all_ids_and_cannot_restore_released_goals():
+    bus = _mk_bus(b"OK\n" * (N_JOINTS + 2))
+    bus._pending = []
+    bus.pkt = mcu_feetech_bus._PktProxy(bus)
+    bus.write_all([0., 20., 100.] * 6)
+    ids = mcu_feetech_bus.SERVO_IDS
+    for sid in ids[:-1]:
+        bus.pkt.write1ByteTxRx(sid, mcu_feetech_bus.ADDR_TORQUE_ENABLE, 1)
+        assert bus.acknowledged_hold() is None
+    bus.pkt.write1ByteTxRx(ids[-1], mcu_feetech_bus.ADDR_TORQUE_ENABLE, 1)
+    assert bus.acknowledged_hold() is not None
+    bus.pkt.write1ByteTxRx(ids[0], mcu_feetech_bus.ADDR_TORQUE_ENABLE, 0)
+    assert bus.acknowledged_hold() is None
+    bus._ser._rx.extend(b"OK\n" * N_JOINTS)
+    for sid in ids:
+        bus.pkt.write1ByteTxRx(sid, mcu_feetech_bus.ADDR_TORQUE_ENABLE, 1)
+    assert bus.acknowledged_hold() is None
+
+
+@pytest.mark.parametrize("sid,value,reply", [
+    (3, 0, b"OK\n"), (3, 2, b"OK\n"), (3, 128, b"OK\n"),
+    (3, 257, b"OK\n"), (1, 1, b"OK\n"), (254, 1, b"OK\n"),
+    (3, 1, b"ERR\n"),
+])
+def test_byte_torque_off_invalid_or_unacknowledged_erases_support(sid, value, reply):
+    bus = _supported_bus(reply)
+    bus.pkt.write1ByteTxRx(sid, mcu_feetech_bus.ADDR_TORQUE_ENABLE, value)
     assert bus.acknowledged_hold() is None
 
 

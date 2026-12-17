@@ -842,10 +842,16 @@ class McuFeetechBus:
         else:
             fields = command.split()
             kind = fields[0] if fields else ""
-            if kind in ("T", "TA"):
+            torque_register = (kind == "W1" and len(fields) == 4
+                               and int(fields[2]) == ADDR_TORQUE_ENABLE)
+            if kind in ("T", "TA") or torque_register:
                 on = int(fields[-1])
                 ids = set(SERVO_IDS) if kind == "TA" else {int(fields[1])}
-                if on != 1:
+                # The existing pose/demo helper enables each servo through
+                # W1, not T/TA. An acknowledged byte write to this exact
+                # register has the same torque semantics; other registers
+                # remain unknown mutations below.
+                if on != 1 or not ids.issubset(SERVO_IDS):
                     self._invalidate_hold()
                 else:
                     self._held_torque = getattr(self, "_held_torque", set()) | ids

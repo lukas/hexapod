@@ -3107,9 +3107,60 @@ def _step_stand_final_deg() -> np.ndarray | None:
         return None
 
 
+def measured_recovery_entry(weights_path: Path, mode: str) -> dict:
+    """Read the explicitly evaluated, narrow start domain of a lower artifact.
+
+    Ordinary role files have no such domain and keep their existing start
+    gate. This is experimental admission from an observed pose, not a force
+    switch or a generic promise that the policy recovers arbitrary positions.
+    """
+    if mode != "lower":
+        raise ValueError("measured-pose recovery is lower-only")
+    meta = json.loads(Path(weights_path).read_text())["meta"]
+    require_robot_abs_joint_frame(meta, source=str(weights_path))
+    if (meta.get("source_run") != "cw-stand50hz-gru-dr07-contract2000-s0"
+            or meta.get("architecture") != "gru" or meta.get("act_dim") != N_JOINTS
+            or meta.get("obs_dim") != 68 or meta.get("training_hz") != 50.0
+            or meta.get("control_hz") != 50.0
+            or meta.get("bus_write_speed") != 2000
+            or meta.get("bus_write_acc") != 80):
+        raise ValueError("recovery requires the evaluated 68-observation, 50 Hz, 2000/80 stance policy")
+    entry = dict(meta.get("measured_recovery_entry") or {})
+    anchor = np.asarray(entry.get("q_anchor_deg"), dtype=float)
+    upright = np.asarray(entry.get("upright_imu_deg"), dtype=float)
+    if (entry.get("version") != 1 or entry.get("mode") != "lower"
+            or anchor.shape != (N_JOINTS,) or not np.all(np.isfinite(anchor))
+            or upright.shape != (2,) or not np.all(np.isfinite(upright))
+            or np.max(np.abs(upright)) > 5.0):
+        raise ValueError("policy has no valid evaluated measured-pose lower entry; prepare an evaluated recovery artifact")
+    # These bounds are the domain tested for this recovery, not configurable
+    # ways to enlarge normal hardware protection.
+    bounds = {"q_radius_deg": (0.0, 0.5), "entry_tilt_deg": (10.0, 12.0),
+              "settled_tilt_deg": (5.0, 10.0), "entry_s": (0.0, 0.25),
+              "max_knee_excess_deg": (0.0, 12.5)}
+    for key, (lo, hi) in bounds.items():
+        value = float(entry.get(key, float("nan")))
+        if not math.isfinite(value) or not lo < value <= hi:
+            raise ValueError(f"recovery {key} must be in ({lo}, {hi}]")
+        entry[key] = value
+    expected_lower = {"hold_s": 1.0, "ramp_s": 5.0,
+                      "target_m": -0.04, "total_s": 12.0}
+    if (meta.get("profile", {}).get("lower") != expected_lower
+            or meta.get("safety", {}).get("max_delta_q_deg") != 3.52):
+        raise ValueError("recovery policy profile differs from the evaluated lower contract")
+    return entry
+
+
 def _expected_start_options_deg(
-        mode: str, *, allow_step_stand: bool = False
+        mode: str, *, allow_step_stand: bool = False,
+        recovery_entry: dict | None = None
         ) -> tuple[list[tuple[str, np.ndarray, float]] | None, str]:
+    if recovery_entry is not None:
+        if mode != "lower":
+            return None, "measured-pose recovery is lower-only"
+        return [("evaluated_measured_lower", np.asarray(
+            recovery_entry["q_anchor_deg"], dtype=float),
+            recovery_entry["q_radius_deg"])], ""
     if mode == "stand":
         # Rise training starts belly-down at logical zero (legs straight
         # out). Partial curls were also trained, so the gate is loose.
@@ -3135,7 +3186,8 @@ def _expected_start_options_deg(
 
 
 def preflight(bus, mode: str, *, allow_step_stand: bool = False,
-              replant_tol_deg: float | None = None
+              replant_tol_deg: float | None = None,
+              recovery_entry: dict | None = None
               ) -> tuple[bool, str, dict]:
     """All checks are read-only. Returns (ok, reason, details).
 
@@ -3163,7 +3215,8 @@ def preflight(bus, mode: str, *, allow_step_stand: bool = False,
     pitch = math.degrees(math.atan2(-imu["ax_g"],
                                     math.hypot(imu["ay_g"], imu["az_g"])))
     options, err = _expected_start_options_deg(
-        mode, allow_step_stand=allow_step_stand)
+        mode, allow_step_stand=allow_step_stand,
+        recovery_entry=recovery_entry)
     if options is None:
         return False, err, {}
     checks = []
@@ -3179,6 +3232,13 @@ def preflight(bus, mode: str, *, allow_step_stand: bool = False,
         "pose_tol_deg": best_tol,
         "start_pose": best_name,
     }
+    if recovery_entry is not None:
+        upright = recovery_entry["upright_imu_deg"]
+        tilt = max(abs(roll - upright[0]), abs(pitch - upright[1]))
+        details.update(experimental_recovery=True,
+                       upright_relative_tilt_deg=round(tilt, 2))
+        if tilt > recovery_entry["entry_tilt_deg"]:
+            return False, "pose tilt is outside the evaluated recovery domain", details
     if mode in ("stand", "walk") and (abs(roll) > PREFLIGHT_MAX_TILT_DEG
                                       or abs(pitch) > PREFLIGHT_MAX_TILT_DEG):
         # A tipped body usually means a leg is folded under it: point at
@@ -3386,7 +3446,8 @@ def _run_policy_move_impl(drive, mode: str, *, on_progress=None,
                           tilt_trip_deg: float | None = None,
                           extra_hold_s: float = 0.0,
                           allow_step_stand_start: bool = False,
-                          stand_handoff: bool = True) -> dict:
+                          stand_handoff: bool = True,
+                          recover_from_present: bool = False) -> dict:
     """Blocking policy episode. Call from a worker thread.
 
     ``drive`` is web_drive's DriveController (bus + arm state).
@@ -3543,9 +3604,20 @@ def _run_policy_move_impl(drive, mode: str, *, on_progress=None,
                     "turn": turn, "rot60": rot60},
     })
 
+    recovery_entry = None
+    if recover_from_present:
+        if tilt_trip_deg or extra_hold_s:
+            return {"ok": False, "error": "recovery uses its evaluated tilt and duration contract"}
+        try:
+            recovery_entry = measured_recovery_entry(wpath, mode)
+        except (KeyError, TypeError, ValueError, OSError) as error:
+            return {"ok": False, "error": str(error)}
+    preflight_kw = ({"recovery_entry": recovery_entry}
+                    if recovery_entry is not None else {})
     ok, reason, details = preflight(
         bus, mode,
-        allow_step_stand=bool(allow_step_stand_start and mode == "walk"))
+        allow_step_stand=bool(allow_step_stand_start and mode == "walk"),
+        **preflight_kw)
     debug.event("preflight", ok=ok, reason=reason, details=details)
     if not ok:
         return _finish_debug(
@@ -3674,6 +3746,16 @@ def _run_policy_move_impl(drive, mode: str, *, on_progress=None,
                     "error": "feedback unavailable during start warmup",
                     "preflight": details,
                     "start_warmup": details.get("start_warmup")})
+    if recovery_entry is not None:
+        delta, joint = _max_pose_delta_deg(
+            state_robot.joint_position,
+            np.asarray(recovery_entry["q_anchor_deg"]) * DEG2RAD)
+        if delta > recovery_entry["q_radius_deg"]:
+            return _finish_debug(debug, {
+                "ok": False, "error": "recovery pose drifted outside the evaluated domain during arming",
+                "held_pose": True, "limped": False,
+                "worst_delta_deg": delta, "worst_joint": joint,
+                "preflight": details})
     debug.event("start_warmup_done", state=_state_debug(state_robot),
                 warmup=details.get("start_warmup"))
     async_sampler: _AsyncSnapshotSampler | None = None
@@ -3716,6 +3798,13 @@ def _run_policy_move_impl(drive, mode: str, *, on_progress=None,
     tilt_ref0 = (state.imu_roll, state.imu_pitch)
     safety.set_nominal(q_nom)
     safety.set_tilt_reference(*tilt_ref0)
+    if recovery_entry is not None:
+        safety.allow_envelope_reentry(
+            max_knee_excess_deg=recovery_entry["max_knee_excess_deg"],
+            timeout_s=recovery_entry["entry_s"])
+        safety.set_tilt_reference(*(
+            np.asarray(recovery_entry["upright_imu_deg"]) * DEG2RAD))
+        debug.event("measured_recovery_entry", contract=recovery_entry)
 
     prev_action = np.zeros(N_JOINTS, dtype=float)
     vx_r = vy_r = 0.0
@@ -3843,6 +3932,11 @@ def _run_policy_move_impl(drive, mode: str, *, on_progress=None,
                           held_pose=True, ticks=i)
             break
         t = i * timing.policy_dt
+        if recovery_entry is not None:
+            tilt_limit = (recovery_entry["entry_tilt_deg"]
+                          if t < recovery_entry["entry_s"]
+                          else recovery_entry["settled_tilt_deg"])
+            safety.max_roll = safety.max_pitch = tilt_limit * DEG2RAD
         tick_t0 = time.monotonic()
         timing_stats.cadence.observe(tick_t0)
         stage_t = tick_t0
@@ -3909,7 +4003,9 @@ def _run_policy_move_impl(drive, mode: str, *, on_progress=None,
         q_robot_cmd = q_safe.copy()
         safety_s = time.monotonic() - stage_t
         if status.terminate:
-            limp()
+            entry_timeout = status.reason == "envelope_reentry_timeout"
+            if not entry_timeout:
+                limp()
             debug.event("safety_trip", tick=i, t_s=t,
                         reason=status.reason, detail=status.detail,
                         held=status.held, state=_state_debug(state),
@@ -3919,7 +4015,8 @@ def _run_policy_move_impl(drive, mode: str, *, on_progress=None,
                                     for x in q_safe])
             result.update(ok=False, error=f"safety trip: {status.reason}"
                           + (f" ({status.detail})" if status.detail else ""),
-                          limped=True, ticks=i)
+                          limped=not entry_timeout,
+                          held_pose=entry_timeout, ticks=i)
             break
         prev_stale_ticks = stale_stream_ticks
         pending_seen = False
@@ -4381,7 +4478,8 @@ def run_policy_move(drive, mode: str, *, on_progress=None,
                     tilt_trip_deg: float | None = None,
                     extra_hold_s: float = 0.0,
                     allow_step_stand_start: bool = False,
-                    stand_handoff: bool = True) -> dict:
+                    stand_handoff: bool = True,
+                    recover_from_present: bool = False) -> dict:
     """Exception-safe public wrapper for a bounded policy move."""
     require_bus_available(getattr(drive, "bus", None))
     try:
@@ -4393,7 +4491,8 @@ def run_policy_move(drive, mode: str, *, on_progress=None,
                 weights_path=weights_path, tilt_trip_deg=tilt_trip_deg,
                 extra_hold_s=extra_hold_s,
                 allow_step_stand_start=allow_step_stand_start,
-                stand_handoff=stand_handoff)
+                stand_handoff=stand_handoff,
+                recover_from_present=recover_from_present)
         if isinstance(result, dict):
             result.setdefault("realtime", control_loop_rt_status())
         return result

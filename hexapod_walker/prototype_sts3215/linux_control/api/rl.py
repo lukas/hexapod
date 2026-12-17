@@ -1247,7 +1247,8 @@ class RlApi:
                        rot60: bool = True, turn: str | None = None,
                        tilt_trip_deg: float | None = None,
                        extra_hold_s: float = 0.0,
-                       learned: bool = False) -> dict:
+                       learned: bool = False,
+                       recover_from_present: bool = False) -> dict:
         """Run RL walk; stand/lower use baked STEP outside Experiments.
 
         Async (demo-thread slot, poll ``rl_state``, abort via ``rl_stop``).
@@ -1271,6 +1272,8 @@ class RlApi:
         mode = (mode or "stand").strip().lower()
         if mode not in ("stand", "lower", "walk"):
             return {"ok": False, "error": f"bad mode {mode!r}"}
+        if recover_from_present and (mode != "lower" or not learned):
+            return {"ok": False, "error": "measured recovery requires an explicit learned lower"}
         if self.drive.bus is not None:
             blocked = self._bus_admission_error()
             if blocked is not None:
@@ -1321,7 +1324,16 @@ class RlApi:
 
         # Preflight before claiming the worker slot so refusals are
         # instant and motion-free.
-        ok, reason, details = preflight(self.drive.bus, mode)
+        recovery_kw = {}
+        if recover_from_present:
+            if tilt_trip_deg or extra_hold_s:
+                return {"ok": False, "error": "recovery uses its evaluated tilt and duration contract"}
+            try:
+                from rl_policy import measured_recovery_entry
+                recovery_kw["recovery_entry"] = measured_recovery_entry(weights_path, mode)
+            except (KeyError, TypeError, ValueError, OSError) as error:
+                return {"ok": False, "error": str(error)}
+        ok, reason, details = preflight(self.drive.bus, mode, **recovery_kw)
         acquire_first: str | None = None
         if not ok:
             return {"ok": False,
@@ -1342,6 +1354,8 @@ class RlApi:
             self._demo_params = {"mode": mode}
             if learned:
                 self._demo_params["learned"] = True
+            if recover_from_present:
+                self._demo_params["recover_from_present"] = True
             if mode == "walk":
                 self._demo_params.update(
                     vx=float(vx), vy=float(vy),
@@ -1404,7 +1418,9 @@ class RlApi:
                     weights_path=weights_path,
                     tilt_trip_deg=(float(tilt_trip_deg)
                                    if tilt_trip_deg else None),
-                    extra_hold_s=float(extra_hold_s or 0.0))
+                    extra_hold_s=float(extra_hold_s or 0.0),
+                    **({"recover_from_present": True}
+                       if recover_from_present else {}))
                 if gen != self._demo_gen:
                     return
                 if result.get("ok") and mode == "stand":
@@ -1454,16 +1470,15 @@ class RlApi:
             except Exception as e:
                 if gen != self._demo_gen:
                     return
+                # The worker has stopped producing targets. A software error
+                # is not evidence of a physical fault: preserve support while
+                # the watchdog and observer assess the stopped robot.
                 torque_state = "unverified"
-                try:
-                    d._torque_all(False)
-                    torque_state = "off"
-                except Exception:
-                    pass
                 with self._lock:
                     self._cal_result = {
                         "ok": False, "error": str(e), "mode": mode,
-                        "limped": torque_state == "off",
+                        "limped": False,
+                        "last_goal_preserved": True,
                         "torque_state": torque_state,
                     }
                     self._demo_status = f"error: {e}"

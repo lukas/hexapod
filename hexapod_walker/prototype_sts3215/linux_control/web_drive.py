@@ -1217,6 +1217,8 @@ class Handler(BaseHTTPRequestHandler):
                     # Opt-in learned stance-policy episode (rise/lower
                     # role weights) instead of the default STEP keyframes.
                     kw["learned"] = True
+                if data.get("recover_from_present") is True:
+                    kw["recover_from_present"] = True
                 self._json(200, BENCH.rl_policy_move(
                     mode=path.rsplit("/", 1)[-1], **kw))
         elif path == "/api/rl/walk":

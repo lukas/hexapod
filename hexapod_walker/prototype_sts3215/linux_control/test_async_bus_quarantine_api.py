@@ -464,7 +464,7 @@ def test_generic_learned_worker_error_records_the_torque_off_limp(
     assert bus.calls == [("enable_all_torque", False)]
 
 
-def test_failed_generic_torque_off_never_claims_limp_for_learned_workers(
+def test_generic_learned_errors_report_uncertainty_without_false_limp(
         monkeypatch) -> None:
     monkeypatch.setattr(rl_policy, "preflight", lambda *_a, **_k: (True, "", {}))
 
@@ -492,7 +492,10 @@ def test_failed_generic_torque_off_never_claims_limp_for_learned_workers(
         assert drive.armed is False
         assert "torque unverified" in drive.status
         assert api._activity == "error"
-        assert bus.calls == [("enable_all_torque", False)]
+        assert bus.calls == ([("enable_all_torque", False)]
+                             if kind == "drive" else [])
+        if kind == "walk":
+            assert api._cal_result["last_goal_preserved"] is True
 
 
 @pytest.mark.parametrize("kind", ["dynamics", "sysid"])

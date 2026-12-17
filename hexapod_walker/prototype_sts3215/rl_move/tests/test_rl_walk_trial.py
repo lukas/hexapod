@@ -84,7 +84,7 @@ def test_job_guard_validates_all_joint_fields(bad):
 
 
 @pytest.mark.parametrize("hard", [False, True])
-def test_job_monitor_software_failure_holds_telemetry_loss_limps(monkeypatch, hard):
+def test_job_monitor_software_failure_holds_physical_fault_limps(monkeypatch, hard):
     trial = walk_trial.Trial.__new__(walk_trial.Trial)
     trial.base = "http://example.invalid"
     requests = []
@@ -93,9 +93,25 @@ def test_job_monitor_software_failure_holds_telemetry_loss_limps(monkeypatch, ha
     trial.event = lambda *a: None
     monkeypatch.setattr(walk_trial, "_request", lambda base, path, **kwargs:
                         requests.append((path, kwargs.get("text_body"))))
-    issue = walk_trial.TelemetryLost("lost") if hard else RuntimeError("camera failed")
+    issue = walk_trial.ConfirmedHealthTrip("hot") if hard else RuntimeError("camera failed")
     trial.stop_monitored_job(issue)
     assert requests == ([("/cmd", "X")] if hard else ["/api/demo/stop"])
+
+
+def test_job_monitor_external_telemetry_loss_preserves_verified_stopped_pose(monkeypatch):
+    trial = walk_trial.Trial.__new__(walk_trial.Trial)
+    trial.base = "http://example.invalid"
+    requests = []
+    def request(path, body=None):
+        requests.append(path)
+        robot = {"armed": True, "demo": {"running": False}, "servo": {"tripped": []}}
+        return {"robot": robot} if path == "/api/demo/stop" else robot
+    trial.request = request
+    trial.event = lambda *a: None
+    monkeypatch.setattr(walk_trial, "_request", lambda *a, **kw:
+                        pytest.fail("verified stopped robot must retain support"))
+    trial.stop_monitored_job(walk_trial.TelemetryLost("external API malformed"))
+    assert requests == ["/api/demo/stop", "/api/robot"]
 
 
 def test_job_monitor_unverified_abort_escalates_without_posture_motion(monkeypatch):

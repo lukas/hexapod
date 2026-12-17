@@ -386,7 +386,10 @@ class Trial:
         self.telemetry_file.close()
 
     def stop_monitored_job(self, issue: BaseException) -> None:
-        hard = isinstance(issue, (ConfirmedHealthTrip, TelemetryLost))
+        # External telemetry loss/format failure is not a physical motor
+        # fault. First stop the worker and preserve support; only an
+        # unverified stop or a confirmed physical fault warrants torque off.
+        hard = isinstance(issue, ConfirmedHealthTrip)
         event = "EMERGENCY_STOP"
         if not hard:
             try:
@@ -394,6 +397,15 @@ class Trial:
                 robot = stopped.get("robot") or self.request("/api/robot")
                 if (robot.get("demo") or {}).get("running") is not False:
                     raise RuntimeError("worker stop could not be verified")
+                if isinstance(issue, TelemetryLost):
+                    # A separate successful read verifies the controller is
+                    # still stopped, even when the external feedback schema
+                    # is broken. Hold for evidence repair; never blind-lower.
+                    robot = self.request("/api/robot")
+                    if (robot.get("demo") or {}).get("running") is not False:
+                        raise RuntimeError("fresh stopped controller state unavailable")
+                    if (robot.get("servo") or {}).get("tripped"):
+                        raise ConfirmedHealthTrip("controller thermal latch")
                 event = "failure_pause_holding_stationary_pose"
             except Exception:
                 hard = True

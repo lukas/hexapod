@@ -7,8 +7,8 @@ run from full telemetry. It contains identities, phase, last source timestamp,
 health, elapsed time, usage, budgets and logging errors. It is historical
 evidence, never authority to resume motion after a pause or restart.
 
-The robot goal remains paused during this offline refactor. No examples below
-launch the live runner, contact a robot, open a camera, or deploy code.
+Campaign authorization comes from the current operator instructions. A saved
+checkpoint or this implementation guide does not grant motion admission.
 
 ## Assessment and support
 
@@ -31,8 +31,8 @@ Labbook ingester owns delivery and receipts. Outbox/checkpoint write failures ar
 reported and counted; they do not remove physical support. No additional live
 preflight reads or camera owners are added, and no clip is implicitly requested.
 The local Labbook observer consumes `/Users/lukas/.hexapod/labbook-outbox`; that
-directory can be supplied as the outbox when live runner work is authorized
-again. Lifecycle records link to existing local checkpoint/review/audit files.
+directory can be supplied as the outbox for an authorized runner. Lifecycle
+records link to existing local checkpoint/review/audit files.
 These are local evidence paths, not cloud-hosted or playable media assets.
 
 For a bounded close/overhead recording around a supervised recovery, use
@@ -103,7 +103,7 @@ Review the evidence IDs first; implement a reusable function for repeated
 operations or one canonical best-practice entry for a repeated procedural rule.
 Future edits stay in an isolated offline branch with fixture replay and ordinary
 review. The reviewer does not create recursive model tasks, auto-edit the live
-controller, deploy, or reopen the paused robot goal. The elapsed assessment,
+controller, deploy, or change campaign authorization. The elapsed assessment,
 compact checkpoint, local lifecycle outbox and local policy-summary extraction
 are the concrete simplifications implemented in this change.
 

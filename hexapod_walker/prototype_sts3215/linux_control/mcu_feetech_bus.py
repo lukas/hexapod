@@ -1231,6 +1231,9 @@ class McuFeetechBus:
                 self._pos_cache[fb["joint"]] = float(fb["deg"])
         self._fb_cache_mono = time.monotonic()
         self._pos_cache_mono = self._fb_cache_mono
+        # Publish whole acquisitions atomically; observers never take the bus
+        # lock or refresh the MCU while a motion worker owns it.
+        self._observed_feedback = (out, time.time(), self._fb_cache_mono)
         if getattr(self, "_telemetry_sink", None) is not None:
             self._emit_telemetry("feedback", {
                 "joint_frame": FRAME_ROBOT_ABS,
@@ -1260,6 +1263,42 @@ class McuFeetechBus:
                     for j in range(N_JOINTS)],
             })
         return out
+
+    def cached_telemetry(self) -> dict | None:
+        """Latest controller acquisitions, without I/O or a bus lock.
+
+        Positions/IMU come from the control snapshot; electrical health keeps
+        its own acquisition time. The oldest source timestamps the combined
+        observation, so polling cannot turn one stale sample into fresh votes.
+        """
+        health = getattr(self, "_observed_feedback", None)
+        observed = getattr(self, "_observed_snapshot", None)
+        if health is None or observed is None:
+            return None
+        feedback, health_unix, health_mono = health
+        snapshot, snapshot_unix, snapshot_mono = observed
+        elapsed = max(0.0, time.monotonic() - snapshot_mono)
+        health_age = max(0.0, time.monotonic() - health_mono)
+        pos_age = float(snapshot["pos_age_ms"]) / 1000.0
+        imu_age = float(snapshot["imu_age_ms"]) / 1000.0
+        positions = snapshot["pos_deg"]
+        return {
+            "feedback": {
+                joint: {**values, "deg": positions[joint]}
+                for joint, values in feedback.items() if joint in positions
+            },
+            "imu": dict(snapshot["imu"]) if snapshot["imu"] else None,
+            "t_unix": min(health_unix, snapshot_unix - pos_age,
+                          snapshot_unix - imu_age),
+            "health_t_unix": health_unix,
+            "position_t_unix": snapshot_unix - pos_age,
+            "imu_t_unix": snapshot_unix - imu_age,
+            "age_s": max(health_age, elapsed + pos_age, elapsed + imu_age),
+            "health_age_s": health_age,
+            "pos_age_ms": (elapsed + pos_age) * 1000.0,
+            "imu_age_ms": (elapsed + imu_age) * 1000.0,
+            "snapshot_seq": snapshot["seq"],
+        }
 
     def _read_pos_counts(self, sid: int) -> int | None:
         """Direct single-servo present position in raw counts (``RP``)."""
@@ -1457,7 +1496,7 @@ class McuFeetechBus:
             ax, ay, az, gx, gy, gz, temp_raw = snap["imu_raw"]
             imu = self._imu_sample(ax, ay, az, gx, gy, gz, temp_raw,
                                    apply_calib=apply_calib)
-        return {
+        result = {
             "seq": snap["seq"],
             "pos_age_ms": snap["pos_age_ms"],
             "imu_age_ms": snap["imu_age_ms"],
@@ -1471,6 +1510,14 @@ class McuFeetechBus:
             # when the position dictionary filters an MCU ok=false entry.
             "servo_reports": snap["servos"],
         }
+        observed = result
+        if imu is not None and not apply_calib:
+            # Watchdog liveness requests raw IMU, but the public feedback
+            # contract is calibrated. Reuse the same acquired raw sample.
+            observed = {**result, "imu": self._imu_sample(
+                *snap["imu_raw"], apply_calib=True)}
+        self._observed_snapshot = (observed, time.time(), time.monotonic())
+        return result
 
     def _flush_sync(self) -> None:
         items = list(self._pending)

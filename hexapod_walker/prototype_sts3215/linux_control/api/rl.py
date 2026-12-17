@@ -476,18 +476,18 @@ class RlApi:
         blocked = self._bus_admission_error()
         if blocked is not None:
             return blocked
-        cached_at = None
+        observed = None
         bus = d.bus
-        if self._demo_thread and self._demo_thread.is_alive():
-            # A running job (RL drive, stand-up, demo) owns the bus.  This bulk read (+ the IMU read below) is two host
-            # round trips; on 2026-09-20 one got no MCU reply for 1.5 s and the 50 Hz drive loop starved behind the bus
-            # lock ("feedback stale during stream").  Serve the servo watchdog's last bulk read instead (<= 5 s old).
-            watch = getattr(self, "_servo_watch", None)
-            last = watch.last_feedback() if watch is not None and hasattr(watch, "last_feedback") else None
-            if not last:
-                return {"ok": False, "error": "robot busy: a job owns the servo bus and no cached feedback yet",
+        if (getattr(d, "mode", None) == "walk"
+                or (self._demo_thread and self._demo_thread.is_alive())):
+            # Reuse the motion worker's acquisitions. ServoWatch can remain
+            # frozen throughout a stand and does not include attitude.
+            peek = getattr(bus, "cached_telemetry", None)
+            observed = peek() if callable(peek) else None
+            if observed is None:
+                return {"ok": False, "error": "robot busy: controller telemetry is not available yet; deploy the matching MCU bus module if this persists",
                         "busy": True}
-            fb, cached_at = last
+            fb = observed["feedback"]
         else:
             try:
                 fb = bus.read_all_feedback()
@@ -503,18 +503,21 @@ class RlApi:
                 "load_pct": round(float(f.get("load_pct", 0.0)), 1),
                 "volt": round(float(f.get("volt", 0.0)), 2),
             })
-        out: dict = {"ok": True, "t_unix": round(time.time(), 3),
+        out: dict = {"ok": True, "t_unix": round(
+                         observed["t_unix"] if observed else time.time(), 3),
                      "live": len(fb), "joints": joints}
-        if cached_at is not None:
-            # no IMU round trip either; roll/pitch are absent while a job runs (the drive loop has its own tilt trip)
-            out["cached"] = True
-            out["busy"] = True
-            out["age_s"] = round(time.time() - cached_at, 1)
-            return out
-        try:
-            imu = bus.read_imu(apply_calib=True)
-        except Exception:
-            imu = None
+        if observed is not None:
+            out.update(cached=True, busy=True, source="controller_snapshot")
+            out.update({key: value for key, value in observed.items()
+                        if key not in ("feedback", "imu", "t_unix")})
+            imu = observed["imu"]
+            if imu is None:
+                out.update(ok=False, error="controller snapshot has no valid IMU sample")
+        else:
+            try:
+                imu = bus.read_imu(apply_calib=True)
+            except Exception:
+                imu = None
         if isinstance(imu, dict) and "ax_g" in imu:
             roll = _math.degrees(_math.atan2(imu["ay_g"], imu["az_g"]))
             pitch = _math.degrees(_math.atan2(

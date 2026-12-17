@@ -748,9 +748,12 @@ def _speed_for_delta(delta_deg: float, dt: float, *,
 
 def _glide_speed_acc(start: list[float], goal: list[float], live: set[int],
                      seconds: float) -> tuple[int, int]:
-    """One-shot speed/acc so the largest live joint Δ finishes in ``seconds``."""
+    """Size the profile from live servo travel, including relative hinges."""
     max_delta = 0.0
-    for joint, (a, b) in enumerate(zip(start, goal)):
+    # Absolute tibia motion can hide the hip-relative knee's longer travel.
+    # Fixed trims cancel in this difference; use the canonical frame once.
+    for joint, (a, b) in enumerate(zip(robot_abs_to_servo_relative(start),
+                                     robot_abs_to_servo_relative(goal))):
         if joint_to_servo_id(joint) not in live:
             continue
         max_delta = max(max_delta, abs(b - a))
@@ -952,7 +955,8 @@ def ease_to_pose(bus: FeetechBus, goal: list[float], *,
                  current_tracker: CurrentPeakTracker | None = None,
                  contact_current_a: float | None = None,
                  log: MotionLog | None = None,
-                 _admitted_start: list[float] | None = None) -> bool:
+                 _admitted_start: list[float] | None = None,
+                 _arrival_read=None) -> bool:
     """Slow glide to ``goal`` with ONE SyncWrite (servo-side trapezoid).
 
     Host-streamed intermediate poses restart each servo's profile every
@@ -965,7 +969,12 @@ def ease_to_pose(bus: FeetechBus, goal: list[float], *,
     ``_admitted_start`` is internal to CoreApi.command_pose immediately after
     its fresh all-joint arming admission. It supplies physical positions for
     profile sizing only; it must never replace the acknowledged held goal.
+    ``_arrival_read`` opts that API path into verified arrival: it returns
+    fresh complete robot_abs positions or None. Three distinct samples must
+    reach the servo-relative tolerance; timeout raises without another write.
     """
+    if _arrival_read is not None and (_admitted_start is None or contact_current_a is not None):
+        raise ValueError("verified arrival requires an admitted start and no contact-stop shortcut")
     check = abort_check or (lambda: False)
     if _admitted_start is None:
         live = _live_robot_ids(bus)
@@ -1034,9 +1043,16 @@ def ease_to_pose(bus: FeetechBus, goal: list[float], *,
                           f"at {amps:.2f} A; holding here.")
                     return True
 
-        present = _read_pose(bus, live)
+        present = _read_pose(bus, live) if _arrival_read is None else _arrival_read()
+        if present is None:
+            settled = 0
+            continue
+        arrival_goal = goal
+        if _arrival_read is not None:
+            arrival_goal = robot_abs_to_servo_relative(goal)
+            present = robot_abs_to_servo_relative(present)
         worst = 0.0
-        for joint, (g, p) in enumerate(zip(goal, present)):
+        for joint, (g, p) in enumerate(zip(arrival_goal, present)):
             if joint_to_servo_id(joint) not in live:
                 continue
             worst = max(worst, abs(g - p))
@@ -1049,7 +1065,10 @@ def ease_to_pose(bus: FeetechBus, goal: list[float], *,
         else:
             settled = 0
 
-    # Time-box: re-issue a gentle final hold at wherever we are / goal.
+    if _arrival_read is not None:
+        raise TimeoutError(f"{label} arrival unverified after {timeout:.1f}s; "
+                           "last goal retained, motion unverified")
+    # Legacy demo behavior; the API never reissues or claims arrival here.
     _write_pose(bus, goal, live, speed=ZERO_SPEED, acc=ZERO_ACC)
     if current_tracker is not None:
         current_tracker.sample(bus, live)

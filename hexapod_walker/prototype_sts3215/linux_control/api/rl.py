@@ -1272,8 +1272,8 @@ class RlApi:
         mode = (mode or "stand").strip().lower()
         if mode not in ("stand", "lower", "walk"):
             return {"ok": False, "error": f"bad mode {mode!r}"}
-        if recover_from_present and (mode != "lower" or not learned):
-            return {"ok": False, "error": "measured recovery requires an explicit learned lower"}
+        if recover_from_present and (mode not in ("stand", "lower") or not learned):
+            return {"ok": False, "error": "measured recovery requires an explicit learned stance role"}
         if self.drive.bus is not None:
             blocked = self._bus_admission_error()
             if blocked is not None:

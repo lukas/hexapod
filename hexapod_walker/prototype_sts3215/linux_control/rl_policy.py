@@ -3158,14 +3158,14 @@ def _step_stand_final_deg() -> np.ndarray | None:
 
 
 def measured_recovery_entry(weights_path: Path, mode: str) -> dict:
-    """Read the explicitly evaluated, narrow start domain of a lower artifact.
+    """Read the explicitly evaluated, narrow start domain of a stance artifact.
 
     Ordinary role files have no such domain and keep their existing start
     gate. This is experimental admission from an observed pose, not a force
     switch or a generic promise that the policy recovers arbitrary positions.
     """
-    if mode != "lower":
-        raise ValueError("measured-pose recovery is lower-only")
+    if mode not in ("stand", "lower"):
+        raise ValueError("measured-pose recovery is stance-only")
     meta = json.loads(Path(weights_path).read_text())["meta"]
     require_robot_abs_joint_frame(meta, source=str(weights_path))
     if (meta.get("source_run") != "cw-stand50hz-gru-dr07-contract2000-s0"
@@ -3178,11 +3178,11 @@ def measured_recovery_entry(weights_path: Path, mode: str) -> dict:
     entry = dict(meta.get("measured_recovery_entry") or {})
     anchor = np.asarray(entry.get("q_anchor_deg"), dtype=float)
     upright = np.asarray(entry.get("upright_imu_deg"), dtype=float)
-    if (entry.get("version") != 1 or entry.get("mode") != "lower"
+    if (entry.get("version") != 1 or entry.get("mode") != mode
             or anchor.shape != (N_JOINTS,) or not np.all(np.isfinite(anchor))
             or upright.shape != (2,) or not np.all(np.isfinite(upright))
             or np.max(np.abs(upright)) > 5.0):
-        raise ValueError("policy has no valid evaluated measured-pose lower entry; prepare an evaluated recovery artifact")
+        raise ValueError("policy has no valid evaluated entry for this stance role; prepare an evaluated recovery artifact")
     # These bounds are the domain tested for this recovery, not configurable
     # ways to enlarge normal hardware protection.
     bounds = {"q_radius_deg": (0.0, 0.5), "entry_tilt_deg": (10.0, 12.0),
@@ -3193,11 +3193,13 @@ def measured_recovery_entry(weights_path: Path, mode: str) -> dict:
         if not math.isfinite(value) or not lo < value <= hi:
             raise ValueError(f"recovery {key} must be in ({lo}, {hi}]")
         entry[key] = value
-    expected_lower = {"hold_s": 1.0, "ramp_s": 5.0,
-                      "target_m": -0.04, "total_s": 12.0}
-    if (meta.get("profile", {}).get("lower") != expected_lower
+    expected_profiles = {
+        "lower": {"hold_s": 1.0, "ramp_s": 5.0, "target_m": -0.04, "total_s": 12.0},
+        "stand": {"hold_s": 3.0, "ramp_s": 6.0, "target_m": 0.083, "total_s": 15.0},
+    }
+    if (meta.get("profile", {}).get(mode) != expected_profiles[mode]
             or meta.get("safety", {}).get("max_delta_q_deg") != 3.52):
-        raise ValueError("recovery policy profile differs from the evaluated lower contract")
+        raise ValueError("recovery policy profile differs from the evaluated stance contract")
     return entry
 
 
@@ -3237,9 +3239,9 @@ def _expected_start_options_deg(
         recovery_entry: dict | None = None
         ) -> tuple[list[tuple[str, np.ndarray, float]] | None, str]:
     if recovery_entry is not None:
-        if mode != "lower":
-            return None, "measured-pose recovery is lower-only"
-        return [("evaluated_measured_lower", np.asarray(
+        if mode not in ("stand", "lower") or recovery_entry["mode"] != mode:
+            return None, "recovery entry does not match this stance role"
+        return [(f"evaluated_measured_{mode}", np.asarray(
             recovery_entry["q_anchor_deg"], dtype=float),
             recovery_entry["q_radius_deg"])], ""
     if mode == "stand":
@@ -3335,7 +3337,9 @@ def preflight(bus, mode: str, *, allow_step_stand: bool = False,
             details["replant_tol_deg"] = float(replant_tol_deg)
             return True, "", details
         worst = best_joint
-        want = ("belly-down, legs straight out (logical zero)"
+        want = (f"the evaluated measured-{mode} start"
+                if recovery_entry is not None else
+                "belly-down, legs straight out (logical zero)"
                 if mode == "stand" else
                 "an upright sim walk start (or STEP stand)"
                 if allow_step_stand and mode == "walk"

@@ -70,11 +70,23 @@ def test_explicit_entry_does_not_change_normal_preflight(artifact, monkeypatch):
     assert not policy.preflight(bus, "lower", recovery_entry=entry)[0]
 
 
-@pytest.mark.parametrize("mode,learned", [("stand", True), ("lower", False), ("walk", True)])
+@pytest.mark.parametrize("mode,learned", [("stand", False), ("lower", False), ("walk", True)])
 def test_recovery_never_selects_scripted_or_wrong_role(mode, learned):
     api = RlApi()
     result = api.rl_policy_move(mode=mode, learned=learned, recover_from_present=True)
     assert result["ok"] is False  # no bus or worker access was needed
+
+
+def test_stand_requires_its_own_evaluated_domain(artifact):
+    path, meta = artifact
+    with pytest.raises(ValueError, match="stance role"):
+        policy.measured_recovery_entry(path, "stand")
+    meta["measured_recovery_entry"]["mode"] = "stand"
+    meta["profile"]["stand"] = {"hold_s": 3., "ramp_s": 6., "target_m": .083, "total_s": 15.}
+    path.write_text(json.dumps({"meta": meta}))
+    assert policy.measured_recovery_entry(path, "stand")["mode"] == "stand"
+    with pytest.raises(ValueError, match="stance role"):
+        policy.measured_recovery_entry(path, "lower")
 
 
 def test_public_wrapper_forwards_recovery_without_a_torque_transition(monkeypatch):

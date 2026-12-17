@@ -9,6 +9,8 @@ and re-indentation; the header comments travelled with the code.
 """
 from __future__ import annotations
 
+import math
+
 from rl_move.config import cfg_get
 from .walk_task import (
     WALKCURR_BUCKETS, WALKCURR_BUCKETS_V10, WALKCURR_BUCKETS_V2,
@@ -19,6 +21,13 @@ from .walk_task import (
 
 
 def init_reward_bookkeeping(env):
+    # Optional physical lift qualification for the existing gap charge.
+    # Zero defaults preserve its historical two-tick/XY-stride contract.
+    for name in ("walk_leg_swing_gap_min_air_s",
+                 "walk_leg_swing_gap_min_rise_mm"):
+        value = float(cfg_get(env.cfg, "reward", name, default=0.0))
+        if not math.isfinite(value) or value < 0.0:
+            raise ValueError(f"reward.{name} must be finite and nonnegative")
     # Swing-bonus bookkeeping (see step()): per-foot contact state
     # and world XY at the moment of liftoff.
     env._pad_bids = [env.model.body(f"L{i}_pad").id
@@ -27,6 +36,9 @@ def init_reward_bookkeeping(env):
     env._liftoff_xy = [None] * 6
     env._liftoff_step = [0] * 6
     env._foot_prev_xy = [None] * 6
+    env._foot_prev_z = [None] * 6
+    env._liftoff_z = [None] * 6
+    env._swing_peak_rise_m = [0.0] * 6
     env._foot_prev_force = [0.0] * 6
     env._foot_tan_slip_m = [0.0] * 6
     env._duty_hist: list = []
@@ -563,6 +575,9 @@ def reset_reward_bookkeeping(env):
     env._foot_on = [True] * 6
     env._liftoff_xy = [None] * 6
     env._foot_prev_xy = [None] * 6
+    env._foot_prev_z = [None] * 6
+    env._liftoff_z = [None] * 6
+    env._swing_peak_rise_m = [0.0] * 6
     env._foot_prev_force = [0.0] * 6
     env._foot_tan_slip_m = [0.0] * 6
     env._duty_hist = []

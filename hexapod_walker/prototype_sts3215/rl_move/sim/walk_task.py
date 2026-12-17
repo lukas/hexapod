@@ -771,6 +771,7 @@ class SimHexapodJointWalkEnv(SimHexapodJointGoalEnv):
     # its pooled reset-state snapshots (see mjx_vec_env.py).
     MJX_SNAPSHOT_EXTRA = ("_foot_on", "_liftoff_xy", "_liftoff_step",
                           "_foot_prev_xy", "_foot_prev_force",
+                          "_foot_prev_z", "_liftoff_z", "_swing_peak_rise_m",
                           "_foot_tan_slip_m", "_duty_hist",
                           "_dgate_hist", "_swing_gate_hist", "_phase",
                           "_anchor_xy", "_anchor_prev_on",
@@ -2831,6 +2832,9 @@ class SimHexapodJointWalkEnv(SimHexapodJointGoalEnv):
         # back to None/False and re-latch on the next loaded tick.
         self._liftoff_step = [0] * 6
         self._foot_prev_xy = [None] * 6
+        self._foot_prev_z = [None] * 6
+        self._liftoff_z = [None] * 6
+        self._swing_peak_rise_m = [0.0] * 6
         self._foot_prev_force = [0.0] * 6
         self._foot_tan_slip_m = [0.0] * 6
         self._duty_hist = []

@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Record and safely exercise every scripted hardware gait.
+"""Record bounded scripted walks from an already verified walk-ready pose.
 
-The camera path is deliberately independent of the AprilTag worker: it opens
-AVFoundation directly and writes clean frames plus a timestamp sidecar.  Robot
+The runner never stands, sits, or redefines zero. Normal completion finishes
+the active swing and holds. Use --vision-frame-url to share the running camera
+service, or explicitly select a directly owned AVFoundation camera. Robot
 motion uses the HTTP API only. Hard guard trips call the bench-level emergency
 stop, which preempts workers before limping the bus. Optional survey recovery
 acts only on lower pre-trip thresholds: stop neutrally, hold until three fresh
@@ -33,12 +34,16 @@ ROOT = Path(__file__).resolve().parents[2]
 LINUX_CONTROL = ROOT / "linux_control"
 
 from avfoundation_capture import AVFoundationYuvCapture
-from hexapod_core.joint_frame import FRAME_ROBOT_ABS, JOINT_CONTRACT
+from hexapod_core.joint_frame import FRAME_ROBOT_ABS, JOINT_CONTRACT, N_JOINTS
+from rl_move.scripts.run_rl_walk_trial import HttpFrameRecorder
 from hexapod_core.scripted_walk_contract import (
     SCRIPTED_WALK_ACC_UNITS,
     SCRIPTED_WALK_CONTROL_HZ,
     SCRIPTED_WALK_SPEED_COUNTS_S,
 )
+
+FAULT_CONFIRM_SAMPLES = 3
+FEEDBACK_MAX_AGE_S = 2.0
 
 
 GAITS = {
@@ -455,7 +460,7 @@ class Suite:
         self,
         args: argparse.Namespace,
         output_dir: Path,
-        recorder: RawRecorder,
+        recorder: RawRecorder | HttpFrameRecorder,
     ) -> None:
         self.args = args
         self.base = args.robot_url.rstrip("/")
@@ -469,6 +474,9 @@ class Suite:
         self.gait: int | None = None
         self.direction = ""
         self.high_current_count = 0
+        self.hard_current_count = 0
+        self.low_voltage_count = 0
+        self.last_feedback_timestamp: float | None = None
         self.high_tilt_count = 0
         self.last_trusted_tilt: tuple[float, float, float] | None = None
         self.high_temp_counts = [0] * 18
@@ -605,14 +613,16 @@ class Suite:
             raise RuntimeError(f"invalid robot state: {state!r}")
         return state
 
-    def assert_robot_health(self, *, require_armed: bool) -> None:
-        state = self.robot_state()
+    def assert_robot_health(self, *, require_armed: bool,
+                            state: dict[str, Any] | None = None,
+                            confirm_missing: bool = True) -> None:
+        state = self.robot_state() if state is None else state
         servo = state.get("servo") or {}
         # ServoWatch publishes individual scan results for the UI. A single
         # missing reply is known bus noise and is not a confirmed stop. Count
         # only distinct, fresh scan timestamps and require three consecutive
         # incomplete scans, matching sample_feedback() and the hardware rule.
-        if int(servo.get("live", 0)) != 18 or servo.get("missing"):
+        if confirm_missing and (int(servo.get("live", 0)) != 18 or servo.get("missing")):
             bad_scans = [servo]
             previous_ts = servo.get("ts")
             while len(bad_scans) < 3:
@@ -661,14 +671,50 @@ class Suite:
             raise RuntimeError(f"robot job unexpectedly active: {state}")
 
     def sample_feedback(self, *, allow_soft_pause: bool = True,
-                        enforce_safety: bool = True) -> dict[str, float]:
-        if self.stop_requested:
+                        enforce_safety: bool = True,
+                        stopping: bool = False) -> dict[str, float]:
+        if self.stop_requested and not stopping:
             raise RuntimeError("operator stop requested")
-        self.recorder.assert_live()
+        # A camera/keyboard stop still needs to finish the current swing.
+        # Keep electrical/thermal/feedback guards active through that stop,
+        # without letting the already-failed camera turn a neutral stop into X.
+        if not stopping:
+            self.recorder.assert_live()
         try:
             feedback = _request(self.base, "/api/feedback", timeout=2.0)
             if not isinstance(feedback, dict) or not feedback.get("ok"):
                 raise RuntimeError(f"bad feedback: {feedback!r}")
+            # The legacy busy-job endpoint regenerates t_unix for watchdog
+            # cache rows and omits attitude. It cannot supply distinct source
+            # observations, even when its rounded age_s looks recent.
+            if feedback.get("cached") or feedback.get("busy"):
+                raise RuntimeError("cached busy-job feedback cannot supervise a scripted trial")
+            if "age_s" in feedback:
+                source_age = float(feedback["age_s"])
+                if not math.isfinite(source_age) or not 0.0 <= source_age <= FEEDBACK_MAX_AGE_S:
+                    raise RuntimeError(f"stale or invalid feedback source age: {source_age}")
+            stamp = float(feedback["t_unix"])
+            age = time.time() - stamp
+            if not math.isfinite(stamp) or not -0.5 <= age <= FEEDBACK_MAX_AGE_S:
+                raise RuntimeError(f"stale or invalid feedback timestamp: {stamp}")
+            if self.last_feedback_timestamp is not None:
+                if stamp < self.last_feedback_timestamp:
+                    raise RuntimeError("feedback timestamp moved backwards")
+                if stamp == self.last_feedback_timestamp:
+                    self.log_event("duplicate_feedback_ignored", {"t_unix": stamp})
+                    return {}
+            rows = feedback.get("joints")
+            if not isinstance(rows, list) or len(rows) != N_JOINTS:
+                raise RuntimeError("feedback must contain 18 joint slots")
+            for row in rows:
+                if isinstance(row, dict):
+                    for field in ("deg", "cur_a", "temp_c", "load_pct", "volt"):
+                        if not math.isfinite(float(row[field])):
+                            raise RuntimeError(f"non-finite joint feedback: {field}")
+            for field in ("roll_deg", "pitch_deg"):
+                if not math.isfinite(float(feedback[field])):
+                    raise RuntimeError(f"non-finite attitude: {field}")
+            self.last_feedback_timestamp = stamp
             self.feedback_failures = 0
         except Exception as error:
             self.feedback_failures += 1
@@ -703,7 +749,7 @@ class Suite:
         ]
         voltages = [
             None if not isinstance(item, dict)
-            else float(item.get("volt", 99.0) or 99.0)
+            else float(item["volt"])
             for item in joints
         ]
         current_values = [value for value in currents if value is not None]
@@ -804,8 +850,9 @@ class Suite:
         if not enforce_safety:
             return metrics
 
-        self.low_live_count = self.low_live_count + 1 if live < 16 else 0
-        if self.low_live_count >= 3:
+        complete = live == N_JOINTS and len(records) == N_JOINTS
+        self.low_live_count = self.low_live_count + 1 if not complete else 0
+        if self.low_live_count >= FAULT_CONFIRM_SAMPLES:
             raise HardSafetyTrip(
                 f"persistent incomplete servo feedback: {live}/18"
             )
@@ -834,11 +881,19 @@ class Suite:
                 f"{confirmed_hot} across {self.args.temp_trip_samples} "
                 "consecutive samples"
             )
-        if min_voltage < self.args.voltage_trip_v:
+        self.low_voltage_count = (
+            self.low_voltage_count + 1
+            if min_voltage < self.args.voltage_trip_v else 0
+        )
+        if self.low_voltage_count >= FAULT_CONFIRM_SAMPLES:
             raise HardSafetyTrip(
                 f"bus voltage {min_voltage:.2f} V below trip"
             )
-        if max_current >= self.args.current_hard_a:
+        self.hard_current_count = (
+            self.hard_current_count + 1
+            if max_current >= self.args.current_hard_a else 0
+        )
+        if self.hard_current_count >= FAULT_CONFIRM_SAMPLES:
             raise HardSafetyTrip(
                 f"joint current {max_current:.2f} A exceeds hard trip"
             )
@@ -846,7 +901,7 @@ class Suite:
             self.high_current_count + 1
             if max_current >= self.args.current_sustained_a else 0
         )
-        if self.high_current_count >= 2:
+        if self.high_current_count >= FAULT_CONFIRM_SAMPLES:
             raise HardSafetyTrip(
                 f"joint current {max_current:.2f} A sustained across samples"
             )
@@ -877,9 +932,9 @@ class Suite:
             if min_voltage <= self.args.voltage_pause_v else 0
         )
         soft_reason = None
-        if self.pause_current_count >= 2:
+        if self.pause_current_count >= FAULT_CONFIRM_SAMPLES:
             soft_reason = f"pre-trip current {max_current:.2f} A"
-        elif self.pause_tilt_count >= 2:
+        elif self.pause_tilt_count >= FAULT_CONFIRM_SAMPLES:
             soft_reason = f"pre-trip body tilt {tilt:.1f} deg"
         elif any(
             count >= self.args.temp_trip_samples
@@ -892,7 +947,7 @@ class Suite:
             soft_reason = (
                 f"warm servo {max_temp:.1f} C on joints {warm_joints}"
             )
-        elif self.pause_voltage_count >= 2:
+        elif self.pause_voltage_count >= FAULT_CONFIRM_SAMPLES:
             soft_reason = f"low bus-voltage warning {min_voltage:.2f} V"
         if soft_reason is not None:
             self.pause_current_count = 0
@@ -953,30 +1008,13 @@ class Suite:
         return False
 
     def wait_guarded(self, seconds: float, *,
-                     allow_soft_pause: bool = True) -> None:
+                     allow_soft_pause: bool = True,
+                     stopping: bool = False) -> None:
         deadline = time.monotonic() + seconds
         while time.monotonic() < deadline:
-            self.sample_feedback(allow_soft_pause=allow_soft_pause)
+            self.sample_feedback(allow_soft_pause=allow_soft_pause,
+                                 stopping=stopping)
             time.sleep(min(0.18, max(0.0, deadline - time.monotonic())))
-
-    def wait_for_job(self, label: str, timeout_s: float = 35.0) -> None:
-        deadline = time.monotonic() + timeout_s
-        saw_running = False
-        while time.monotonic() < deadline:
-            if self.stop_requested:
-                raise RuntimeError("operator stop requested")
-            state = self.robot_state()
-            demo = state.get("demo") or {}
-            running = bool(demo.get("running"))
-            saw_running = saw_running or running
-            if not running and saw_running:
-                detail = str(state.get("detail") or demo.get("status") or "")
-                if "error" in detail.lower() or "abort" in detail.lower():
-                    raise RuntimeError(f"{label} failed: {detail}")
-                self.log_event(f"{label}_done", state)
-                return
-            time.sleep(0.25)
-        raise RuntimeError(f"{label} timed out")
 
     def stop_walk(self, label: str) -> None:
         response = self.command("GAITSTOP")
@@ -989,7 +1027,7 @@ class Suite:
                 f"{label} returned invalid settle duration: {response}"
             ) from error
         self.log_event("neutral_settle_start", {"seconds": settle_s})
-        self.wait_guarded(settle_s, allow_soft_pause=False)
+        self.wait_guarded(settle_s, allow_soft_pause=False, stopping=True)
         response = self.command("J 0 0 0")
         if response != "J":
             raise HardSafetyTrip(f"{label} stop refused: {response}")
@@ -1410,33 +1448,37 @@ class Suite:
             previous_error = error_px
         return False
 
-    def run(self) -> None:
+    def run(self, *, initial_state: dict[str, Any] | None = None,
+            preflight_deadline: float | None = None) -> None:
+        if 8 in self.args.gaits or self.args.center_gait == 8:
+            raise RuntimeError("gait 8 needs a separate posture transition; excluded from hold-only trials")
+        deadline = time.monotonic() + 10.0 if preflight_deadline is None else preflight_deadline
         self.recorder.assert_live()
-        self.assert_robot_health(require_armed=False)
-        pose = _request(self.base, "/api/pose", timeout=5.0)
-        degrees = pose.get("degrees") if isinstance(pose, dict) else None
-        if not isinstance(degrees, list) or len(degrees) != 18:
-            raise RuntimeError(f"preflight pose unavailable: {pose}")
-        if max(abs(float(value)) for value in degrees if value is not None) > 6.0:
-            raise RuntimeError(f"robot is not at visually verified zero: {degrees}")
-        self.log_event("preflight_ok", {"pose_deg": degrees})
+        # Reuse the one cached health response that also carries the runtime
+        # contract. Missing IDs are confirmed by the active feedback loop,
+        # not by starting additional full-status scans in preflight.
+        self.assert_robot_health(require_armed=True, state=initial_state,
+                                 confirm_missing=False)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.0:
+            raise RuntimeError("preflight exceeded its 10-second budget")
+        ready = _request(self.base, "/api/rl/preflight?mode=walk",
+                         timeout=min(5.0, remaining))
+        if time.monotonic() >= deadline:
+            raise RuntimeError("preflight exceeded its 10-second budget")
+        if not isinstance(ready, dict) or not ready.get("ok"):
+            raise RuntimeError(
+                "current pose is not walk-ready; establish a verified stance "
+                f"separately before this hold-only trial: {ready}"
+            )
+        self.log_event("preflight_ok", ready)
         if self.args.return_to_camera_center or self.args.adaptive_centering:
             self.capture_camera_center_anchor()
 
-        self.phase = "stand"
         self.motion_started = True
-        reply = _request(
-            self.base, "/api/zero", json_body={"pose": "stand"}, timeout=8.0
-        )
-        self.log_event("stand_start", reply)
-        self.wait_for_job("stand")
-        self.assert_robot_health(require_armed=True)
         self.sample_feedback()
 
         if self.args.center_only:
-            # In the low zero pose the chassis marker can be occluded by the
-            # top deck. An explicit floor target does not depend on the start
-            # pose, so acquire its visual lock only after the validated stand.
             self.capture_camera_center_anchor()
             self.gait = self.args.center_gait
             self.phase = "camera_center_only"
@@ -1481,22 +1523,8 @@ class Suite:
                     ("forward", self.args.speed_mm_s, 0.0),
                     ("backward", -self.args.speed_mm_s, 0.0),
                 )
-            for direction_index, (direction, vx_mm_s, vy_mm_s) in enumerate(directions):
+            for direction, vx_mm_s, vy_mm_s in directions:
                 self.run_direction(gait, direction, vx_mm_s, vy_mm_s)
-                if gait == 8 and direction_index == 0:
-                    # Middle-tuck quad intentionally stops with its middle
-                    # legs folded, which is not the common walk-ready plant
-                    # pose. Re-seat all six feet before asking it to reverse.
-                    self.phase = "gait_8_reverse_restand"
-                    reply = _request(
-                        self.base,
-                        "/api/zero",
-                        json_body={"pose": "stand"},
-                        timeout=8.0,
-                    )
-                    self.log_event("gait_8_restand_start", reply)
-                    self.wait_for_job("gait_8_restand")
-                    self.assert_robot_health(require_armed=True)
             self.direction = ""
 
         if self.args.return_to_camera_center and not self.args.center_only:
@@ -1507,44 +1535,42 @@ class Suite:
             if not self.return_to_camera_center():
                 self.log_event(
                     "final_camera_center_incomplete",
-                    "continuing to collision-aware sit instead of resuming walk",
+                    "holding the stopped pose; no automatic recovery motion",
                 )
             self.direction = ""
 
-        self.phase = "sit"
+        self.phase = "hold"
         self.gait = None
-        reply = _request(
-            self.base, "/api/zero", json_body={"pose": "sit"}, timeout=8.0
-        )
-        self.log_event("sit_start", reply)
-        self.wait_for_job("sit")
-        self.command("X")
         self.motion_started = False
         self.completed = True
-        self.log_event("suite_complete")
+        self.log_event("suite_complete", "neutral gait stopped; torque held")
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser()
+    parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--robot-url", default="http://192.168.4.39:8080")
     parser.add_argument("--camera-index", type=int, default=1)
+    parser.add_argument(
+        "--vision-frame-url",
+        help="share a JPEG camera endpoint with a fresh X-Frame-Captured-Unix or X-Capture-Unix-S header",
+    )
     parser.add_argument("--camera-warmup-s", type=float, default=3.0)
     parser.add_argument("--output-dir", type=Path, required=True)
-    parser.add_argument("--gaits", type=int, nargs="+", default=list(GAITS))
+    parser.add_argument("--gaits", type=int, nargs="+", default=[1])
     parser.add_argument("--gait1-alpha", type=float, default=0.75)
     parser.add_argument("--cpg", default="cpg_controller_robust120_yawtrim.json")
-    parser.add_argument("--speed-mm-s", type=float, default=30.0)
+    parser.add_argument("--speed-mm-s", type=float, default=20.0)
     parser.add_argument(
         "--headings-deg", type=float, nargs="+",
         help=("replace the forward/back pair with body-frame translation "
               "headings; 0 is +vx and 90 is +vy"),
     )
-    parser.add_argument("--direction-s", type=float, default=10.0)
+    parser.add_argument("--direction-s", type=float, default=6.0)
     parser.add_argument("--settle-s", type=float, default=1.5)
     parser.add_argument(
         "--return-to-camera-center",
         action="store_true",
-        help="use fixed floor tags to return to image center before sitting",
+        help="use fixed floor tags to return to image center before holding",
     )
     parser.add_argument(
         "--adaptive-centering",
@@ -1570,7 +1596,7 @@ def main() -> int:
     parser.add_argument(
         "--center-only",
         action="store_true",
-        help="stand, return to --center-target-floor-m, sit, and limp",
+        help="from an existing walk-ready pose, return to --center-target-floor-m and hold",
     )
     parser.add_argument("--max-recenters", type=int, default=4)
     parser.add_argument("--center-wrong-way-ratio", type=float, default=1.12)
@@ -1599,8 +1625,8 @@ def main() -> int:
               "stable readings, and retry the full failed direction"),
     )
     parser.add_argument("--max-recoveries", type=int, default=0)
-    parser.add_argument("--recovery-pause-s", type=float, default=3.0)
-    parser.add_argument("--recovery-clear-timeout-s", type=float, default=30.0)
+    parser.add_argument("--recovery-pause-s", type=float, default=30.0)
+    parser.add_argument("--recovery-clear-timeout-s", type=float, default=45.0)
     parser.add_argument("--current-pause-a", type=float, default=1.8)
     parser.add_argument("--tilt-pause-deg", type=float, default=14.0)
     parser.add_argument("--temp-pause-c", type=float, default=50.0)
@@ -1609,6 +1635,14 @@ def main() -> int:
     bad = [gait for gait in [*args.gaits, args.center_gait] if gait not in GAITS]
     if bad:
         parser.error(f"unknown gait IDs: {bad}")
+    if 8 in args.gaits or args.center_gait == 8:
+        parser.error("gait 8 requires a separate posture transition; use a hold-compatible gait")
+    if not 1.0 <= args.direction_s <= 20.0:
+        parser.error("--direction-s must be between 1 and 20 seconds")
+    if not 5.0 <= args.speed_mm_s <= 40.0:
+        parser.error("--speed-mm-s must be between 5 and 40")
+    if args.vision_frame_url and not args.vision_frame_url.startswith(("http://", "https://")):
+        parser.error("--vision-frame-url must be an HTTP(S) JPEG camera endpoint")
     if args.adaptive_centering and not args.return_to_camera_center:
         parser.error("--adaptive-centering requires --return-to-camera-center")
     if args.center_only and args.center_target_floor_m is None:
@@ -1619,12 +1653,12 @@ def main() -> int:
         parser.error("--center-trigger-px must exceed --center-deadband-px")
     if not 0 <= args.max_recenters <= 12:
         parser.error("--max-recenters must be between 0 and 12")
-    if not 0 <= args.max_recoveries <= 3:
-        parser.error("--max-recoveries must be between 0 and 3")
+    if not 0 <= args.max_recoveries <= 2:
+        parser.error("--max-recoveries must be between 0 and 2 (three attempts total)")
     if args.soft_recovery and args.max_recoveries == 0:
         parser.error("--soft-recovery requires --max-recoveries >= 1")
-    if args.recovery_pause_s < 0.0:
-        parser.error("--recovery-pause-s must be non-negative")
+    if args.recovery_pause_s < 30.0:
+        parser.error("--recovery-pause-s must allow the 30-second assessment")
     if args.recovery_clear_timeout_s <= args.recovery_pause_s:
         parser.error(
             "--recovery-clear-timeout-s must exceed --recovery-pause-s"
@@ -1637,6 +1671,8 @@ def main() -> int:
         parser.error("--temp-pause-c must be below --temp-trip-c")
     if args.temp_trip_samples < 3:
         parser.error("--temp-trip-samples must be at least 3")
+    if args.tilt_trip_samples < 3:
+        parser.error("--tilt-trip-samples must be at least 3")
     if args.temp_clear_samples < 3:
         parser.error("--temp-clear-samples must be at least 3")
     if args.thermal_cooldown_timeout_s <= 0.0:
@@ -1665,10 +1701,13 @@ def main() -> int:
         json.dumps(config_payload, default=str, indent=2) + "\n"
     )
 
-    recorder = RawRecorder(
-        output_dir / "iphone_raw.mp4",
-        output_dir / "iphone_raw_timestamps.csv",
-        args.camera_index,
+    recorder = (
+        HttpFrameRecorder(output_dir / "iphone_raw.mp4",
+                          output_dir / "iphone_raw_timestamps.csv",
+                          args.vision_frame_url)
+        if args.vision_frame_url else
+        RawRecorder(output_dir / "iphone_raw.mp4",
+                    output_dir / "iphone_raw_timestamps.csv", args.camera_index)
     )
     suite = Suite(args, output_dir, recorder)
 
@@ -1681,6 +1720,15 @@ def main() -> int:
     try:
         recorder.start()
         suite.log_event("recorder_ready")
+        warmup_deadline = time.monotonic() + max(0.0, args.camera_warmup_s)
+        while time.monotonic() < warmup_deadline:
+            recorder.assert_live()
+            time.sleep(min(0.25, warmup_deadline - time.monotonic()))
+        suite.log_event(
+            "camera_warmup_done",
+            {"seconds": args.camera_warmup_s, "frames": recorder.frames},
+        )
+        preflight_deadline = time.monotonic() + 10.0
         robot_state = suite.robot_state()
         actual_contract = robot_state.get("scripted_walk")
         if not isinstance(actual_contract, dict):
@@ -1708,15 +1756,8 @@ def main() -> int:
             json.dumps(config_payload, default=str, indent=2) + "\n"
         )
         suite.log_event("scripted_contract_verified", actual_contract)
-        warmup_deadline = time.monotonic() + max(0.0, args.camera_warmup_s)
-        while time.monotonic() < warmup_deadline:
-            recorder.assert_live()
-            time.sleep(min(0.25, warmup_deadline - time.monotonic()))
-        suite.log_event(
-            "camera_warmup_done",
-            {"seconds": args.camera_warmup_s, "frames": recorder.frames},
-        )
-        suite.run()
+        suite.run(initial_state=robot_state,
+                  preflight_deadline=preflight_deadline)
         if recorder.error:
             raise RuntimeError(f"recorder failed: {recorder.error}")
         return 0

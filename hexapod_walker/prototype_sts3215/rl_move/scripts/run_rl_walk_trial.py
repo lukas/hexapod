@@ -156,13 +156,18 @@ class HttpFrameRecorder:
     def _read_frame(self) -> tuple[Any, float]:
         with urllib.request.urlopen(self.frame_url, timeout=3.0) as response:
             payload = response.read()
-            raw_capture_time = response.headers.get("X-Capture-Unix-S")
+            raw_capture_times = [response.headers[name] for name in (
+                "X-Frame-Captured-Unix", "X-Capture-Unix-S"
+            ) if response.headers.get(name) is not None]
         try:
-            capture_unix_s = float(raw_capture_time)
-        except (TypeError, ValueError) as exc:
+            capture_times = [float(value) for value in raw_capture_times]
+            capture_unix_s = capture_times[0]
+        except (IndexError, TypeError, ValueError) as exc:
             raise RuntimeError(
-                "HTTP camera lacks X-Capture-Unix-S; receipt time cannot "
+                "HTTP camera lacks X-Frame-Captured-Unix or X-Capture-Unix-S; receipt time cannot "
                 "prove the camera is live") from exc
+        if any(value != capture_unix_s for value in capture_times[1:]):
+            raise RuntimeError("HTTP camera capture timestamp headers disagree")
         age_s = time.time() - capture_unix_s
         if (not math.isfinite(capture_unix_s)
                 or not -0.25 <= age_s <= self.MAX_CAPTURE_AGE_S):

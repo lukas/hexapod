@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 from types import SimpleNamespace
+import sys
+import time
 
 import cv2
 import numpy as np
@@ -46,9 +48,11 @@ def _args() -> SimpleNamespace:
 
 def _feedback(*, current: float = 0.2, temp: float = 30.0,
               voltage: float = 12.0, roll: float = 0.0,
-              pitch: float = 0.0, gyro: tuple[float, float, float] = (0, 0, 0)) -> dict:
+              pitch: float = 0.0, gyro: tuple[float, float, float] = (0, 0, 0),
+              stamp: float | None = None) -> dict:
     return {
         "ok": True,
+        "t_unix": time.time() if stamp is None else stamp,
         "live": 18,
         "roll_deg": roll,
         "pitch_deg": pitch,
@@ -96,6 +100,7 @@ def test_pretrip_current_pauses_only_after_confirmation(tmp_path, monkeypatch):
     suite = survey.Suite(_args(), tmp_path, _Recorder())
     try:
         suite.sample_feedback()
+        suite.sample_feedback()
         with pytest.raises(survey.SoftSafetyPause, match="pre-trip current"):
             suite.sample_feedback()
     finally:
@@ -108,6 +113,8 @@ def test_hard_current_never_enters_recovery(tmp_path, monkeypatch):
     ))
     suite = survey.Suite(_args(), tmp_path, _Recorder())
     try:
+        suite.sample_feedback()
+        suite.sample_feedback()
         with pytest.raises(survey.HardSafetyTrip, match="hard trip"):
             suite.sample_feedback()
     finally:
@@ -127,6 +134,97 @@ def test_temperature_trip_requires_three_same_joint_samples(
             survey.ThermalSafetyTrip, match="3 consecutive samples"
         ):
             suite.sample_feedback()
+    finally:
+        suite.close()
+
+
+@pytest.mark.parametrize("fault,match", [
+    ({"voltage": 9.0}, "voltage"),
+    ({"voltage": 0.0}, "voltage"),
+    ({"current": 2.5}, "current"),
+    ({"temp": 80.0}, "temperature"),
+])
+def test_fault_confirmation_ignores_cached_samples_and_resets_on_clear(
+        tmp_path, monkeypatch, fault, match):
+    now = time.time()
+    stamps = [now - .6, now - .6, now - .5, now - .4,
+              now - .3, now - .2, now - .1]
+    samples = [_feedback(stamp=stamp, **({} if i == 3 else fault))
+               for i, stamp in enumerate(stamps)]
+    replies = iter(samples)
+    monkeypatch.setattr(survey, "_request", lambda *_a, **_k: next(replies))
+    suite = survey.Suite(_args(), tmp_path, _Recorder())
+    try:
+        for _ in range(6):
+            suite.sample_feedback(allow_soft_pause=False)
+        with pytest.raises(survey.HardSafetyTrip, match=match):
+            suite.sample_feedback(allow_soft_pause=False)
+    finally:
+        suite.close()
+
+
+def test_one_persistently_missing_servo_requires_three_fresh_samples(
+        tmp_path, monkeypatch):
+    def feedback(*_a, **_k):
+        row = _feedback()
+        row["live"] = 17
+        row["joints"][4] = None
+        return row
+    monkeypatch.setattr(survey, "_request", feedback)
+    suite = survey.Suite(_args(), tmp_path, _Recorder())
+    try:
+        suite.sample_feedback()
+        suite.sample_feedback()
+        with pytest.raises(survey.HardSafetyTrip, match="17/18"):
+            suite.sample_feedback()
+    finally:
+        suite.close()
+
+
+@pytest.mark.parametrize("timestamp", [None, float("nan"), -100.0])
+def test_invalid_feedback_timestamp_becomes_observability_fault(
+        tmp_path, monkeypatch, timestamp):
+    sample = _feedback()
+    sample["t_unix"] = timestamp
+    monkeypatch.setattr(survey, "_request", lambda *_a, **_k: sample)
+    suite = survey.Suite(_args(), tmp_path, _Recorder())
+    try:
+        assert suite.sample_feedback() == {}
+        assert suite.sample_feedback() == {}
+        with pytest.raises(survey.HardSafetyTrip, match="telemetry failures"):
+            suite.sample_feedback()
+    finally:
+        suite.close()
+
+
+@pytest.mark.parametrize("fault", ["busy_cache", "age", "missing_attitude"])
+def test_regenerated_response_time_cannot_reset_observability_failures(
+        tmp_path, monkeypatch, fault):
+    now = time.time()
+    replies = []
+    for index in range(3):
+        sample = _feedback(stamp=now - 0.3 + index * 0.1)
+        if fault == "busy_cache":
+            sample.update(cached=True, busy=True, age_s=2 + 5 * index)
+            sample.pop("roll_deg")
+            sample.pop("pitch_deg")
+        elif fault == "age":
+            sample["age_s"] = 2.1 + index
+        else:
+            sample.pop("pitch_deg")
+        replies.append(sample)
+    reply_iter = iter(replies)
+    monkeypatch.setattr(survey, "_request", lambda *_a, **_k: next(reply_iter))
+    suite = survey.Suite(_args(), tmp_path, _Recorder())
+    try:
+        assert suite.sample_feedback() == {}
+        assert suite.feedback_failures == 1
+        assert suite.sample_feedback() == {}
+        assert suite.feedback_failures == 2
+        with pytest.raises(survey.HardSafetyTrip, match="telemetry failures"):
+            suite.sample_feedback()
+        assert suite.feedback_failures == 3
+        assert suite.last_feedback_timestamp is None
     finally:
         suite.close()
 
@@ -210,6 +308,117 @@ def test_nonhard_walking_failure_uses_phase_aware_stop(
         assert stopped == ["failure pause"]
     finally:
         suite.close()
+
+
+@pytest.mark.parametrize("current", [0.2, 3.1])
+def test_neutral_stop_survives_camera_failure_and_interrupt_but_keeps_guards(
+        tmp_path, monkeypatch, current):
+    clock = [1000.0]
+    monkeypatch.setattr(survey.time, "time", lambda: clock[0])
+    monkeypatch.setattr(survey.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(survey.time, "sleep", lambda seconds: clock.__setitem__(0, clock[0] + seconds))
+    commands = []
+    def request(_base, path, **kw):
+        if path == "/cmd":
+            commands.append(kw["text_body"])
+            return "gaitstop_s=0.5" if commands[-1] == "GAITSTOP" else "J"
+        assert path == "/api/feedback"
+        return _feedback(current=current)
+    monkeypatch.setattr(survey, "_request", request)
+    recorder = SimpleNamespace(assert_live=lambda: pytest.fail("failed camera must not prevent the controlled stop"))
+    suite = survey.Suite(_args(), tmp_path, recorder)
+    suite.stop_requested = True
+    try:
+        if current > 3.0:
+            with pytest.raises(survey.HardSafetyTrip, match="hard trip"):
+                suite.stop_walk("test")
+            assert commands == ["GAITSTOP"]
+        else:
+            suite.stop_walk("test")
+            assert commands == ["GAITSTOP", "J 0 0 0"]
+    finally:
+        suite.close()
+
+
+@pytest.mark.parametrize("ready", [False, True])
+def test_suite_requires_current_walk_ready_and_finishes_holding(
+        tmp_path, monkeypatch, ready):
+    args = _args()
+    args.gaits = [9]
+    args.center_gait = 11
+    args.center_only = args.return_to_camera_center = args.adaptive_centering = False
+    args.headings_deg = [0.0]
+    args.speed_mm_s = 20.0
+    commands, requests, directions = [], [], []
+    def request(_base, path, **kw):
+        requests.append((path, kw))
+        assert path == "/api/rl/preflight?mode=walk"
+        assert "json_body" not in kw
+        return {"ok": ready}
+    monkeypatch.setattr(survey, "_request", request)
+    suite = survey.Suite(args, tmp_path, _Recorder())
+    monkeypatch.setattr(suite, "assert_robot_health", lambda **kw: None)
+    monkeypatch.setattr(suite, "sample_feedback", lambda: {})
+    monkeypatch.setattr(suite, "wait_guarded", lambda *_a: None)
+    monkeypatch.setattr(suite, "command", lambda line: commands.append(line) or "selected")
+    monkeypatch.setattr(suite, "run_direction", lambda *args: directions.append(args))
+    try:
+        if ready:
+            suite.run()
+            assert suite.completed and suite.phase == "hold"
+            assert commands == ["GAIT 9"]
+            assert directions == [(9, "heading_000", 20.0, 0.0)]
+        else:
+            with pytest.raises(RuntimeError, match="establish a verified stance separately"):
+                suite.run()
+            assert not suite.motion_started
+            assert commands == directions == []
+        assert len(requests) == 1
+    finally:
+        suite.close()
+
+
+def test_walk_readiness_cannot_exceed_shared_preflight_budget(tmp_path, monkeypatch):
+    args = _args()
+    args.gaits = [1]
+    args.center_gait = 11
+    clock = [1000.0]
+    monkeypatch.setattr(survey.time, "monotonic", lambda: clock[0])
+    suite = survey.Suite(args, tmp_path, _Recorder())
+    initial = {"armed": True, "servo": {"live": 18}, "demo": {"running": False}}
+
+    def request(_base, path, **kwargs):
+        assert path == "/api/rl/preflight?mode=walk"
+        assert kwargs["timeout"] == 0.5
+        clock[0] += 0.6
+        return {"ok": True}
+
+    monkeypatch.setattr(survey, "_request", request)
+    try:
+        with pytest.raises(RuntimeError, match="10-second budget"):
+            suite.run(initial_state=initial, preflight_deadline=1000.5)
+        assert not suite.motion_started
+    finally:
+        suite.close()
+
+
+def test_http_recorder_failure_never_opens_camera_or_moves_robot(tmp_path, monkeypatch):
+    class FailedRemoteRecorder:
+        frames = 0
+        error = "missing capture timestamp"
+        def __init__(self, _output, _timestamps, url):
+            assert url == "http://camera/frame.jpg"
+        def start(self):
+            raise RuntimeError(self.error)
+        def stop(self):
+            pass
+    monkeypatch.setattr(survey, "HttpFrameRecorder", FailedRemoteRecorder)
+    monkeypatch.setattr(survey, "RawRecorder", lambda *_a: pytest.fail("must not fall back to a device"))
+    monkeypatch.setattr(survey, "_request", lambda *_a, **_k: pytest.fail("camera failed before robot admission"))
+    monkeypatch.setattr(survey.signal, "signal", lambda *_a: None)
+    monkeypatch.setattr(sys, "argv", ["suite", "--output-dir", str(tmp_path),
+        "--vision-frame-url", "http://camera/frame.jpg"])
+    assert survey.main() == 1
 
 
 def test_soft_warning_retries_twice_without_posture_transition(

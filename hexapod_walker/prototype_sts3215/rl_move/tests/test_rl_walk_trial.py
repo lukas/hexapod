@@ -839,3 +839,66 @@ def test_summary_exposes_actual_engaged_duration(tmp_path):
 
     summary = json.loads((tmp_path / "summary.json").read_text())
     assert summary["actual_engaged_duration_s"] == pytest.approx(3.05)
+
+
+@pytest.mark.parametrize("header", ["X-Frame-Captured-Unix", "X-Capture-Unix-S"])
+@pytest.mark.parametrize("capture", [None, "nan", "97.0", "101.0"])
+def test_http_camera_requires_fresh_source_capture_time(tmp_path, monkeypatch, capture, header):
+    trial = walk_trial
+
+    class _Response:
+        headers = {} if capture is None else {header: capture}
+        def __enter__(self):
+            return self
+        def __exit__(self, *_):
+            return None
+        def read(self):
+            return b"unused because timestamp is rejected first"
+
+    monkeypatch.setattr(trial.time, "time", lambda: 100.0)
+    monkeypatch.setattr(trial.urllib.request, "urlopen", lambda *a, **k: _Response())
+    recorder = trial.HttpFrameRecorder(tmp_path / "out.mp4", tmp_path / "ts.csv", "http://fake/frame.jpg")
+    with pytest.raises(RuntimeError, match="capture timestamp|lacks X-Frame"):
+        recorder._read_frame()
+
+
+@pytest.mark.parametrize("header", ["X-Frame-Captured-Unix", "X-Capture-Unix-S"])
+def test_http_camera_preserves_capture_time_instead_of_receipt(tmp_path, monkeypatch, header):
+    trial = walk_trial
+
+    class _Response:
+        headers = {header: "99.5", "X-Frame-Sequence": "32", "X-Frame-Age-Seconds": "0.5"}
+        def __enter__(self):
+            return self
+        def __exit__(self, *_):
+            return None
+        def read(self):
+            return b"jpeg"
+
+    monkeypatch.setattr(trial.time, "time", lambda: 100.0)
+    monkeypatch.setattr(trial.urllib.request, "urlopen", lambda *a, **k: _Response())
+    frame = walk_trial.np.zeros((2, 2, 3), dtype=walk_trial.np.uint8)
+    monkeypatch.setattr(trial.cv2, "imdecode", lambda *a: frame)
+    recorder = trial.HttpFrameRecorder(tmp_path / "out.mp4", tmp_path / "ts.csv", "http://fake/frame.jpg")
+    _, captured = recorder._read_frame()
+    assert captured == 99.5
+
+
+def test_http_camera_rejects_conflicting_source_timestamps(tmp_path, monkeypatch):
+    class Response:
+        headers = {"X-Frame-Captured-Unix": "99.5", "X-Capture-Unix-S": "99.8"}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            return None
+
+        def read(self):
+            return b"unused"
+
+    monkeypatch.setattr(walk_trial.urllib.request, "urlopen", lambda *a, **k: Response())
+    recorder = walk_trial.HttpFrameRecorder(
+        tmp_path / "out.mp4", tmp_path / "ts.csv", "http://fake/frame.jpg")
+    with pytest.raises(RuntimeError, match="capture timestamp headers disagree"):
+        recorder._read_frame()

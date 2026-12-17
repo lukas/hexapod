@@ -39,6 +39,7 @@ import struct
 import subprocess
 import threading
 import time
+from contextlib import contextmanager
 from pathlib import Path
 from async_bus_guard import require_bus_available
 
@@ -465,6 +466,7 @@ class McuFeetechBus:
         self.trims = load_trims()
         self._pending: list[tuple[int, int, int, int]] = []
         self._lock = threading.Lock()
+        self._invalidate_hold()
         self._live_cache: list[int] | None = None
         self._live_cache_t = 0.0
         self._fb_cache: dict[int, dict] = {}
@@ -647,6 +649,10 @@ class McuFeetechBus:
         return written
 
     def _serial_reset_input(self) -> None:
+        if getattr(self._ser, "in_waiting", 0):
+            # Discarded chatter could include an MCU reboot HELLO. A new
+            # healthy snapshot cannot certify the old command session.
+            self._invalidate_hold()
         # Retain bytes the existing transaction would discard. Reading only
         # the bytes already buffered does not send a request or wait for a
         # new reply. The cap bounds a pathological unsolicited-data burst.
@@ -787,12 +793,99 @@ class McuFeetechBus:
         line = self._readline_bytes(timeout)
         if line is None:
             return None
-        return line.decode("ascii", errors="replace").strip()
+        text = line.decode("ascii", errors="replace").strip()
+        if text.startswith("HELLO"):
+            self._invalidate_hold()
+        return text
+
+    def _invalidate_hold(self) -> None:
+        """Forget command provenance; this never changes physical torque."""
+        self._held_counts = {}
+        self._held_torque = set()
+        self._held_trims = None
+        self._held_revision = getattr(self, "_held_revision", 0) + 1
+
+    @contextmanager
+    def _acknowledgement(self, command):
+        """Called under the serial lock, including every exceptional exit."""
+        acknowledged = [False]
+        try:
+            yield acknowledged
+        finally:
+            if acknowledged[0]:
+                self._remember_acknowledged_command(command)
+            else:
+                self._invalidate_hold()
+
+    def _remember_acknowledged_command(self, command) -> None:
+        goals = {}
+        if isinstance(command, bytes):
+            kind, count = chr(command[2]), command[3]
+            if kind in ("W", "S"):
+                goals = {sid: pos for sid, pos, _speed, _acc in
+                         struct.iter_unpack("<BhHB", command[4:-1])}
+            elif kind == "T":
+                goals = dict(zip(SERVO_IDS, struct.unpack("<18h", command[4:-1])))
+            elif kind not in ("F", "V"):
+                self._invalidate_hold()
+                return
+        else:
+            fields = command.split()
+            kind = fields[0] if fields else ""
+            if kind in ("T", "TA"):
+                on = int(fields[-1])
+                ids = set(SERVO_IDS) if kind == "TA" else {int(fields[1])}
+                if on != 1:
+                    self._invalidate_hold()
+                else:
+                    self._held_torque = getattr(self, "_held_torque", set()) | ids
+                    self._held_revision = getattr(self, "_held_revision", 0) + 1
+                return
+            if kind == "WP":
+                goals = {int(fields[1]): int(fields[2])}
+            elif kind == "W2" and int(fields[2]) == 48:
+                # SRAM torque limit does not replace GoalPosition or enable.
+                return
+            elif kind in ("PING", "SCAN", "RP", "R1", "R2", "IMU", "PWR",
+                          "DBG", "DI", "DT", "DX", "DJ"):
+                return
+            else:
+                # Includes arbitrary register writes, zero/ID changes and a
+                # new STREAM/HELLO session. Never infer their servo effects.
+                self._invalidate_hold()
+                return
+        if goals:
+            trims = tuple(self.trims)
+            if getattr(self, "_held_trims", None) != trims:
+                self._held_counts = {}
+            self._held_counts = {**getattr(self, "_held_counts", {}), **goals}
+            self._held_trims = trims
+            self._held_revision = getattr(self, "_held_revision", 0) + 1
+
+    def acknowledged_hold(self) -> dict | None:
+        """No I/O: exact last MCU-acknowledged goals with all torque enabled.
+
+        This is command provenance, not a claim of physical register readback.
+        The control owner must still acquire fresh complete health/position.
+        """
+        require_bus_available(self)
+        with self._lock:
+            if (set(getattr(self, "_held_counts", {})) != set(SERVO_IDS)
+                    or getattr(self, "_held_torque", set()) != set(SERVO_IDS)
+                    or getattr(self, "_held_trims", None) != tuple(self.trims)):
+                return None
+            raw = {joint_of_servo(sid): count_to_deg(joint_of_servo(sid), count)
+                   for sid, count in self._held_counts.items()}
+            pose = raw_positions_to_robot_degrees(raw, self.trims)
+            return {"source": "mcu_acknowledged_commands",
+                    "revision": self._held_revision,
+                    "goal_deg": [pose[j] for j in range(N_JOINTS)],
+                    "goal_counts": [self._held_counts[sid] for sid in SERVO_IDS]}
 
     def _transact(self, cmd: str, *, timeout: float = 0.8) -> str | None:
         require_bus_available(self)
         t0 = time.monotonic()
-        with self._lock:
+        with self._lock, self._acknowledgement(cmd) as acknowledged:
             require_bus_available(self)
             self._serial_reset_input()
             self._serial_write((cmd.strip() + "\n").encode("ascii"))
@@ -806,6 +899,7 @@ class McuFeetechBus:
                     continue
                 reply = line
                 break
+            acknowledged[0] = bool(reply and reply.startswith("OK"))
         try:
             from event_log import emit_mcu
             emit_mcu(cmd.strip(), reply, ms=(time.monotonic() - t0) * 1000.0)
@@ -820,19 +914,21 @@ class McuFeetechBus:
             return None
         t0 = time.monotonic()
         try:
-            require_bus_available(self)
-            self._serial_reset_input()
-            self._serial_write((cmd.strip() + "\n").encode("ascii"))
-            self._ser.flush()
-            reply = None
-            for _ in range(8):
-                line = self._readline(timeout)
-                if line is None:
+            with self._acknowledgement(cmd) as acknowledged:
+                require_bus_available(self)
+                self._serial_reset_input()
+                self._serial_write((cmd.strip() + "\n").encode("ascii"))
+                self._ser.flush()
+                reply = None
+                for _ in range(8):
+                    line = self._readline(timeout)
+                    if line is None:
+                        break
+                    if line.startswith("HELLO") and not cmd.startswith("HELLO"):
+                        continue
+                    reply = line
                     break
-                if line.startswith("HELLO") and not cmd.startswith("HELLO"):
-                    continue
-                reply = line
-                break
+                acknowledged[0] = bool(reply and reply.startswith("OK"))
         finally:
             self._lock.release()
         try:
@@ -994,6 +1090,7 @@ class McuFeetechBus:
         t_lock_req = t_start
 
         def finish(result, *, ok: bool, reason: str | None = None):
+            acknowledged[0] = ok
             trace["elapsed_ms"] = round((time.monotonic() - t_start) * 1000.0, 3)
             self._record_bin_trace(trace, ok=ok, reason=reason)
             self._emit_telemetry("serial_result", {
@@ -1001,7 +1098,7 @@ class McuFeetechBus:
             })
             return result
 
-        with self._lock:
+        with self._lock, self._acknowledgement(frame) as acknowledged:
             require_bus_available(self)
             t_locked = time.monotonic()
             trace["lock_wait_ms"] = round((t_locked - t_lock_req) * 1000.0, 3)
@@ -1040,6 +1137,8 @@ class McuFeetechBus:
                     rest = self._readline_bytes(0.05)
                     if rest is not None:
                         raw_line = bytes([b[0]]) + rest
+                        if raw_line.startswith(b"HELLO"):
+                            self._invalidate_hold()
                         pre_a5_lines.append(
                             raw_line[:128].decode(
                                 "ascii", errors="backslashreplace"))
@@ -1538,7 +1637,7 @@ class McuFeetechBus:
             line = None
             reason = None
             try:
-                with self._lock:
+                with self._lock, self._acknowledgement(frame) as acknowledged:
                     require_bus_available(self)
                     trace["lock_wait_ms"] = round(
                         (time.monotonic() - t_start) * 1000.0, 3)
@@ -1558,6 +1657,7 @@ class McuFeetechBus:
                         (time.monotonic() - t0) * 1000.0, 3)
                     t_ack = time.monotonic()
                     line = self._readline(0.8)
+                    acknowledged[0] = bool(line and line.startswith("OK"))
                     trace["ack_wait_ms"] = round(
                         (time.monotonic() - t_ack) * 1000.0, 3)
                     trace["reply"] = line[:128] if line is not None else None
@@ -1804,6 +1904,7 @@ class McuFeetechBus:
         return bool(line and line.startswith("OK"))
 
     def close(self) -> None:
+        self._invalidate_hold()
         try:
             self._transact("STREAM 0", timeout=0.5)
         except Exception:

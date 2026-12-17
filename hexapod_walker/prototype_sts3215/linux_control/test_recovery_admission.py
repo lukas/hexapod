@@ -17,6 +17,8 @@ def artifact(tmp_path):
              "q_radius_deg": .5, "upright_imu_deg": [-1.03, -.88],
              "entry_tilt_deg": 12, "settled_tilt_deg": 10,
              "entry_s": .25, "max_knee_excess_deg": 12.5}
+    entry["initial_hold"] = {"source": "measured_preload",
+                             "q_anchor_deg": list(entry["q_anchor_deg"]), "q_radius_deg": .5}
     meta = {"source_run": "cw-stand50hz-gru-dr07-contract2000-s0",
             "architecture": "gru", "obs_dim": 68, "act_dim": 18,
             "training_hz": 50, "control_hz": 50,
@@ -69,6 +71,46 @@ def test_explicit_entry_does_not_change_normal_preflight(artifact, monkeypatch):
     q[4] -= .51
     bus.read_imu = lambda **_kw: {"ax_g": 0., "ay_g": math.sin(.3), "az_g": math.cos(.3)}
     assert not policy.preflight(bus, "lower", recovery_entry=entry)[0]
+
+
+@pytest.mark.parametrize("hold", [None, {},
+    {"source": "drive.armed", "q_anchor_deg": [0.] * 18, "q_radius_deg": .5},
+    {"source": "measured_preload", "q_anchor_deg": [0.] * 17, "q_radius_deg": .5},
+    {"source": "measured_preload", "q_anchor_deg": [0.] * 18, "q_radius_deg": .51},
+    {"source": "measured_preload", "q_anchor_deg": [float("nan")] * 18, "q_radius_deg": .5},
+])
+def test_recovery_artifact_requires_separately_evaluated_initial_hold(artifact, hold):
+    path, meta = artifact
+    meta["measured_recovery_entry"]["initial_hold"] = hold
+    path.write_text(json.dumps({"meta": meta}))
+    with pytest.raises(ValueError, match="initial_hold"):
+        policy.measured_recovery_entry(path, "lower")
+
+
+def test_readonly_preflight_exposes_loaded_goal_and_binds_it_separately(artifact, monkeypatch):
+    _, meta = artifact
+    entry = meta["measured_recovery_entry"]
+    q = np.array(entry["q_anchor_deg"], dtype=float)
+    target = q + 2.
+    proof = {"source": "mcu_acknowledged_commands", "revision": 7,
+             "goal_deg": target.tolist(), "goal_counts": [2100] * 18}
+    bus = SimpleNamespace(read_imu=lambda **kw: {"ax_g": 0., "ay_g": 0., "az_g": 1.},
+                          acknowledged_hold=lambda: dict(proof))
+    monkeypatch.setattr(policy, "_read_q_deg", lambda bus: (q, ""))
+    api = RlApi()
+    api.drive = SimpleNamespace(bus=bus, dry_run=False)
+    monkeypatch.setattr(api, "_bus_admission_error", lambda: None, raising=False)
+    response = api.rl_preflight(mode="lower")
+    assert response["initial_hold"] == proof  # even normal-pose refusal carries provenance
+    assert response["q_deg"] == q.tolist()
+    ok, error, _ = policy.preflight(bus, "lower", recovery_entry=entry)
+    assert not ok and "initial hold source differs" in error
+    entry["initial_hold"] = {"source": proof["source"],
+                             "q_anchor_deg": target.tolist(), "q_radius_deg": .5}
+    assert policy.preflight(bus, "lower", recovery_entry=entry)[0]
+    proof["goal_deg"][2] += .51  # measured posture stayed inside its own domain
+    ok, error, _ = policy.preflight(bus, "lower", recovery_entry=entry)
+    assert not ok and "held goal differs" in error
 
 
 @pytest.mark.parametrize("mode,learned", [("stand", False), ("lower", False)])

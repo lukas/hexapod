@@ -23,6 +23,8 @@ def artifact(tmp_path, monkeypatch):
                                  "write_speed": 400, "write_acc": 20,
                                  "max_delta_q_deg": .75},
              "source_policy_sha256": "a" * 64, "evaluation_sha256": "b" * 64}
+    entry["initial_hold"] = {"source": "measured_preload",
+                             "q_anchor_deg": list(entry["q_anchor_deg"]), "q_radius_deg": .5}
     meta = {"name": "mechanics fixture", "architecture": "mlp", "obs_dim": 75,
             "act_dim": 18, "training_hz": 50., "control_hz": 50.,
             "bus_write_speed": 400, "bus_write_acc": 20, "phase_hz": 1.,
@@ -95,6 +97,14 @@ def test_entry_is_bound_to_the_evaluated_action_decoder(artifact):
         p.measured_walk_entry(path)
 
 
+def test_walk_artifact_cannot_omit_initial_hold_evaluation(artifact):
+    path, meta, entry = artifact
+    del entry["initial_hold"]
+    path.write_text(json.dumps({"meta": meta}))
+    with pytest.raises(ValueError, match="initial_hold"):
+        p.measured_walk_entry(path)
+
+
 @pytest.mark.parametrize("change", ["duplicate", "cached", "old", "missing_imu", "nan_tilt",
                                     "missing_joint", "hot", "drift", "envelope"])
 def test_warmup_refuses_stale_unhealthy_or_moved_pose(artifact, change):
@@ -141,10 +151,20 @@ def test_api_rejects_wrong_command_before_preempting_existing_drive(artifact, mo
 
 
 @pytest.mark.parametrize("drift", [False, True])
-def test_runner_holds_actual_pose_and_preserves_canonical_observations(artifact, monkeypatch, drift):
+@pytest.mark.parametrize("loaded", [False, True])
+def test_runner_holds_actual_pose_and_preserves_canonical_observations(artifact, monkeypatch, drift, loaded):
     path, meta, entry = artifact
     writes, streams, nominals = [], [], []
     initial = state(entry, 1)
+    initial_target = initial.joint_position.copy()
+    if loaded:
+        initial_target += np.radians(2.)
+        proof = {"source": "mcu_acknowledged_commands", "revision": 4,
+                 "goal_deg": np.degrees(initial_target).tolist(), "goal_counts": [2100] * 18}
+        initial.timing["arm_hold"] = proof
+        entry["initial_hold"] = {"source": proof["source"],
+                                 "q_anchor_deg": proof["goal_deg"], "q_radius_deg": .5}
+        path.write_text(json.dumps({"meta": meta}))
     class Estimator:
         seq = 1
         def set_commanded(self, q): pass
@@ -158,6 +178,8 @@ def test_runner_holds_actual_pose_and_preserves_canonical_observations(artifact,
     policy = SimpleNamespace(meta=meta, act=lambda obs: np.zeros(18),
                              action_decoder=JointActionDecoder.from_meta(meta))
     bus = SimpleNamespace(write_all=lambda q, **kw: writes.append(np.array(q)))
+    if loaded:
+        bus.acknowledged_hold = lambda: dict(proof)
     drive = SimpleNamespace(bus=bus, dry_run=False)
     debug = SimpleNamespace(name="fixture.jsonl", event=lambda *a, **kw: None,
                             attach=lambda r: None, close=lambda r: None)
@@ -185,11 +207,14 @@ def test_runner_holds_actual_pose_and_preserves_canonical_observations(artifact,
     result = p._run_policy_move_impl(drive, "walk", weights_path=path,
         recover_from_present=True, vx=.08, vy=0., duration_s=3., rot60=False)
     assert result["held_pose"]
-    assert np.allclose(writes, [entry["q_anchor_deg"]])
+    if loaded:
+        assert writes == []
+    else:
+        assert np.allclose(writes, [entry["q_anchor_deg"]])
     if drift:
         assert not streams and not nominals
         assert "drifted" in result["error"]
     else:
         assert np.allclose(nominals[0], np.radians(walk_start_pose_degrees()))
-        assert np.allclose(streams[0][0], initial.joint_position)
+        assert np.allclose(streams[0][0], initial_target)
         assert np.max(np.abs(streams[0][1] - streams[0][0])) <= np.radians(.75) + 1e-12

@@ -1968,7 +1968,8 @@ class _MetadataSnapshotEstimator:
 
 
 def _run_direct_pending_policy_harness(monkeypatch, snapshots, *,
-                                       abort_after_steps, mode="walk"):
+                                       abort_after_steps, mode="walk",
+                                       loaded_hold_deg=None):
     """Run the real outer policy loop against a sequenced in-memory bus."""
     cfg = {
         "control": {"hz": 25, "inner_hz": 100},
@@ -2098,6 +2099,11 @@ def _run_direct_pending_policy_harness(monkeypatch, snapshots, *,
         status="idle",
     )
     initial = est._state()
+    if loaded_hold_deg is not None:
+        proof = {"source": "mcu_acknowledged_commands", "revision": 9,
+                 "goal_deg": list(loaded_hold_deg), "goal_counts": [2100] * 18}
+        initial.timing["arm_hold"] = proof
+        bus.acknowledged_hold = lambda: dict(proof)
     monkeypatch.setattr(rl_policy, "load_config", lambda _path: cfg)
     monkeypatch.setattr(rl_policy, "NumpyPolicy", lambda _path: policy)
     monkeypatch.setattr(rl_policy, "RobotStateEstimator",
@@ -2107,7 +2113,7 @@ def _run_direct_pending_policy_harness(monkeypatch, snapshots, *,
     monkeypatch.setattr(rl_policy, "_set_weight_bearing_torque",
                         lambda _bus: None)
     monkeypatch.setattr(rl_policy, "_arm_present_pose",
-                        lambda *_args, **_kwargs: None)
+                        lambda *_args, **_kwargs: initial)
     monkeypatch.setattr(
         rl_policy, "preflight",
         lambda *_args, **_kwargs: (
@@ -2154,6 +2160,21 @@ def test_successful_learned_lower_holds_until_landing_is_observed(monkeypatch):
     assert run.result["held_pose"] is True
     assert run.result["limped"] is False
     assert run.result["landing_unverified"] is True
+    assert False not in run.bus.torque
+
+
+def test_lower_handoff_keeps_loaded_goal_through_settle_and_first_policy_tick(monkeypatch):
+    held = np.full(18, 5.)
+    run = _run_direct_pending_policy_harness(
+        monkeypatch, [_snapshot(i) for i in range(4)],
+        abort_after_steps=10_000, mode="lower", loaded_hold_deg=held)
+    assert run.result["ok"] is True
+    assert run.bus.writes == 0  # settle/warmup never replace support targets
+    # Observation q_nom is still measured zero, independent of held 5 degrees.
+    np.testing.assert_array_equal(run.policy.observations[0][:18], np.zeros(18))
+    first = run.bus.commands[0]
+    assert np.max(np.abs(first - held)) <= 4. + 1e-9
+    assert first[2] > held[2]  # first policy action slews from held goal, not zero
     assert False not in run.bus.torque
 
 

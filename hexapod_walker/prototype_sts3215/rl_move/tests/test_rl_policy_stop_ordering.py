@@ -178,6 +178,62 @@ def test_torque_limit_setup_does_not_enable_old_goals():
     assert calls == []
 
 
+@pytest.mark.parametrize("armed", [False, True])
+def test_loaded_handoff_keeps_acknowledged_goal_and_measured_observation(monkeypatch, armed):
+    order = []
+    bus = _Bus(order)
+    drive = _Drive(order)
+    drive.armed = armed  # This flag alone neither proves nor disproves torque.
+    state = _state(timestamp=10.0)
+    measured = state.joint_position.copy()
+    held = measured + np.deg2rad(2.)  # existing support-load tracking error
+    proof = {"source": "mcu_acknowledged_commands", "revision": 8,
+             "goal_deg": np.rad2deg(held).tolist(), "goal_counts": [2100] * 18}
+    bus.acknowledged_hold = lambda: dict(proof)
+    est = _Estimator(order, [state])
+    monkeypatch.setattr(rl_policy.time, "monotonic", lambda: 10.01)
+    result = rl_policy._arm_present_pose(
+        bus, drive, est, write_speed=2000, write_acc=80,
+        abort_check=lambda: False, status="supported")
+    assert order == ["gait_stop", "sample", "set_commanded"]
+    assert bus.commands == []  # no target replacement and no torque cycle
+    np.testing.assert_array_equal(result.joint_position, measured)
+    np.testing.assert_allclose(result.commanded_position, held)
+    np.testing.assert_allclose(rl_policy._preserved_arm_hold(bus, result), held)
+    bus.acknowledged_hold = lambda: None
+    with pytest.raises(RuntimeError, match="provenance changed"):
+        rl_policy._preserved_arm_hold(bus, result)
+
+
+def test_loaded_goal_does_not_bypass_fresh_complete_arming_sample(monkeypatch):
+    order = []
+    bus = _Bus(order)
+    bus.acknowledged_hold = lambda: pytest.fail("stale acquisition reached hold admission")
+    est = _Estimator(order, [_state(timestamp=10., complete=False)])
+    monkeypatch.setattr(rl_policy.time, "monotonic", lambda: 10.01)
+    with pytest.raises(RuntimeError, match="fresh complete"):
+        rl_policy._arm_present_pose(
+            bus, _Drive(order), est, write_speed=2000, write_acc=80,
+            abort_check=lambda: False, status="supported")
+
+
+def test_measured_entry_lost_provenance_refuses_before_target_or_torque_write(monkeypatch):
+    order = []
+    bus = _Bus(order)
+    bus.acknowledged_hold = lambda: None
+    est = _Estimator(order, [_state(timestamp=10.)])
+    monkeypatch.setattr(rl_policy.time, "monotonic", lambda: 10.01)
+    entry = {"q_radius_deg": .5, "initial_hold": {
+        "source": "mcu_acknowledged_commands", "q_anchor_deg": [0.] * 18,
+        "q_radius_deg": .5}}
+    with pytest.raises(RuntimeError, match="initial hold source differs"):
+        rl_policy._arm_present_pose(
+            bus, _Drive(order), est, write_speed=2000, write_acc=80,
+            abort_check=lambda: False, status="supported", initial_hold_entry=entry)
+    assert bus.commands == []
+    assert not any(item.startswith("torque:") for item in order)
+
+
 def _run(monkeypatch, states, *, fail_write=False,
          tilt_reference_deg=(0.0, 0.0), baseline_state=None):
     order = []

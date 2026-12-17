@@ -2133,8 +2133,9 @@ def _set_weight_bearing_torque(bus) -> None:
 
 
 def _arm_present_pose(bus, drive, est, *, write_speed: int,
-                      write_acc: int, abort_check, status: str):
-    """Replace stale goals before enabling, without dropping existing support."""
+                      write_acc: int, abort_check, status: str,
+                      initial_hold_entry: dict | None = None):
+    """Keep proven loaded goals, otherwise preload measured goals before TA1."""
     from motor_setup.feetech_bus import robot_pose_to_raw_degrees
 
     with drive._lock:
@@ -2168,6 +2169,25 @@ def _arm_present_pose(bus, drive, est, *, write_speed: int,
             raise RuntimeError("arm position sample is stale")
         if abort_check():
             raise RuntimeError("aborted before arm")
+        hold_reader = getattr(bus, "acknowledged_hold", None)
+        hold = hold_reader() if hold_reader is not None else None
+        if initial_hold_entry is not None:
+            error = _measured_initial_hold_error(
+                initial_hold_entry,
+                hold["source"] if hold is not None else "measured_preload",
+                hold["goal_deg"] if hold is not None else degrees)
+            if error:
+                raise RuntimeError(error)
+        if hold is not None:
+            held_q = np.asarray(hold["goal_deg"], dtype=float) * DEG2RAD
+            robot_pose_to_raw_degrees(hold["goal_deg"], getattr(bus, "trims", None))
+            est.set_commanded(held_q)
+            state.commanded_position = held_q.copy()
+            state.timing = {**(state.timing or {}), "arm_hold": hold}
+            drive.armed = True
+            drive.mode = "demo"
+            drive.status = status
+            return state
         bus.write_all(degrees, speed=write_speed, acc=write_acc)
         est.set_commanded(q)
         if abort_check():
@@ -2184,6 +2204,17 @@ def _arm_present_pose(bus, drive, est, *, write_speed: int,
         drive.mode = "demo"
         drive.status = status
         return state
+
+
+def _preserved_arm_hold(bus, armed_state) -> np.ndarray | None:
+    """Recheck the same acknowledgement revision after warmup, without I/O."""
+    hold = (getattr(armed_state, "timing", None) or {}).get("arm_hold")
+    if hold is None:
+        return None
+    current = bus.acknowledged_hold()
+    if current != hold:
+        raise RuntimeError("loaded support command provenance changed during handoff; holding")
+    return np.asarray(current["goal_deg"], dtype=float) * DEG2RAD
 
 
 PREFLIGHT_MAX_TILT_DEG = 12.0
@@ -3152,6 +3183,33 @@ def _step_stand_final_deg() -> np.ndarray | None:
         return None
 
 
+def measured_initial_hold_contract(entry: dict) -> dict:
+    """Bind the evaluated motor/slew seed separately from measured posture."""
+    hold = dict(entry.get("initial_hold") or {})
+    anchor = np.asarray(hold.get("q_anchor_deg"), dtype=float)
+    radius = float(hold.get("q_radius_deg", float("nan")))
+    if (hold.get("source") not in ("mcu_acknowledged_commands", "measured_preload")
+            or anchor.shape != (N_JOINTS,) or not np.all(np.isfinite(anchor))
+            or not math.isfinite(radius)
+            or not 0 < radius <= min(.5, float(entry.get("q_radius_deg", 0)))):
+        raise ValueError("measured entry requires an evaluated initial_hold source, 18-joint anchor and bounded radius")
+    return hold
+
+
+def _measured_initial_hold_error(entry: dict, source: str, goal_deg) -> str:
+    try:
+        hold = measured_initial_hold_contract(entry)
+        q = np.asarray(goal_deg, dtype=float)
+        if source != hold["source"]:
+            return "initial hold source differs from the evaluated measured entry"
+        if (q.shape != (N_JOINTS,) or not np.all(np.isfinite(q))
+                or np.max(np.abs(q - np.asarray(hold["q_anchor_deg"]))) > hold["q_radius_deg"]):
+            return "initial held goal differs from the evaluated measured entry"
+    except (TypeError, ValueError) as exc:
+        return str(exc)
+    return ""
+
+
 def measured_recovery_entry(weights_path: Path, mode: str) -> dict:
     """Read the explicitly evaluated, narrow start domain of a stance artifact.
 
@@ -3199,6 +3257,7 @@ def measured_recovery_entry(weights_path: Path, mode: str) -> dict:
     if (meta.get("profile", {}).get(mode) != expected_profiles[mode]
             or meta.get("safety", {}).get("max_delta_q_deg") != 3.52):
         raise ValueError("recovery policy profile differs from the evaluated stance contract")
+    measured_initial_hold_contract(entry)
     return entry
 
 
@@ -3255,6 +3314,7 @@ def measured_walk_entry(weights_path: Path) -> dict:
     safety = SafetyLayer(load_config(str(_HERE.parent / "rl_move/config.yaml")))
     _apply_policy_envelope(safety, p, host="hexapod2")
     _measured_walk_geometry(anchor, safety)
+    measured_initial_hold_contract(entry)
     return entry
 
 
@@ -3432,6 +3492,18 @@ def preflight(bus, mode: str, *, allow_step_stand: bool = False,
         "pose_tol_deg": best_tol,
         "start_pose": best_name,
     }
+    hold_reader = getattr(bus, "acknowledged_hold", None)
+    hold = hold_reader() if hold_reader is not None else None
+    details["q_deg"] = q_deg.tolist()
+    details["initial_hold"] = (hold if hold is not None else {
+        "source": "measured_preload", "goal_deg": q_deg.tolist()})
+    measured_entry = recovery_entry if recovery_entry is not None else walk_entry
+    if measured_entry is not None:
+        hold_error = _measured_initial_hold_error(
+            measured_entry, details["initial_hold"]["source"],
+            details["initial_hold"]["goal_deg"])
+        if hold_error:
+            return False, hold_error, details
     if recovery_entry is not None:
         upright = recovery_entry["upright_imu_deg"]
         tilt = max(abs(roll - upright[0]), abs(pitch - upright[1]))
@@ -3888,7 +3960,8 @@ def _run_policy_move_impl(drive, mode: str, *, on_progress=None,
     try:
         armed_state = _arm_present_pose(
             bus, drive, est, write_speed=write_speed, write_acc=write_acc,
-            abort_check=abort_check, status="rl policy armed")
+            abort_check=abort_check, status="rl policy armed",
+            initial_hold_entry=(recovery_entry if recovery_entry is not None else walk_entry))
     except Exception as e:
         return _finish_debug(debug, {
             "ok": False, "error": f"arm refused: {e}",
@@ -3942,13 +4015,34 @@ def _run_policy_move_impl(drive, mode: str, *, on_progress=None,
                     "error": "feedback unavailable during settle"}
         q_nom_robot = state_robot.joint_position.copy()
     q_nom = q_nom_robot.copy()
-    # Observation reference stays canonical; every hold and slew seed must
-    # instead use the actual pose for an explicitly evaluated measured entry.
+    # Observation reference remains measured/canonical as trained. A verified
+    # loaded target can differ from the encoder by its support-load error;
+    # replacing it here would remove that torque before the first policy tick.
+    preserve_support = mode != "walk" or walk_entry is not None
+    try:
+        held_q = _preserved_arm_hold(bus, armed_state) if preserve_support else None
+    except RuntimeError as exc:
+        return _finish_debug(debug, {"ok": False, "error": str(exc),
+                                    "held_pose": True, "limped": False,
+                                    "preflight": details})
     q_initial = (state_robot.joint_position.copy() if walk_entry is not None
                  else q_nom_robot.copy())
+    if held_q is not None:
+        q_initial = held_q
+        details["arm_hold"] = dict(armed_state.timing["arm_hold"])
+    measured_entry = recovery_entry if recovery_entry is not None else walk_entry
+    if measured_entry is not None:
+        hold_error = _measured_initial_hold_error(
+            measured_entry, "mcu_acknowledged_commands" if held_q is not None else "measured_preload",
+            q_initial * RAD2DEG)
+        if hold_error:
+            return _finish_debug(debug, {"ok": False, "error": hold_error,
+                                        "held_pose": True, "limped": False,
+                                        "preflight": details})
     est.set_commanded(q_initial)
-    bus.write_all((q_initial * RAD2DEG).tolist(), speed=write_speed,
-                  acc=write_acc)
+    if held_q is None:
+        bus.write_all((q_initial * RAD2DEG).tolist(), speed=write_speed,
+                      acc=write_acc)
     last_q_robot_cmd = q_initial.copy()
     est.reset_episode_filters()
     warmup_good = 0
@@ -4029,16 +4123,23 @@ def _run_policy_move_impl(drive, mode: str, *, on_progress=None,
                         "preflight": details,
                         "async_snapshot": async_sampler_last_stats})
         state_robot = state_ready
+    if held_q is not None:
+        try:
+            _preserved_arm_hold(bus, armed_state)
+        except RuntimeError as exc:
+            if async_sampler is not None:
+                async_sampler.stop()
+            return _finish_debug(debug, {"ok": False, "error": str(exc),
+                                        "held_pose": True, "limped": False,
+                                        "preflight": details})
     if walk_entry is not None:
-        last_q_robot_cmd = state_robot.joint_position.copy()
-        est.set_commanded(last_q_robot_cmd)
         debug.event("measured_walk_entry", contract=walk_entry,
                     initial_hold_deg=(q_initial * RAD2DEG).tolist(),
                     slew_seed_deg=(last_q_robot_cmd * RAD2DEG).tolist(),
                     observation_nominal_deg=(q_nom * RAD2DEG).tolist())
     state = _state_for_policy_frame(state_robot, joint_frame)
     tilt_ref0 = (state.imu_roll, state.imu_pitch)
-    safety.set_nominal(last_q_robot_cmd if walk_entry is not None else q_nom)
+    safety.set_nominal(last_q_robot_cmd if walk_entry is not None or held_q is not None else q_nom)
     safety.set_tilt_reference(*tilt_ref0)
     if recovery_entry is not None:
         safety.allow_envelope_reentry(

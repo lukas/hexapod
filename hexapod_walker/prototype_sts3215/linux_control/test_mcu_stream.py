@@ -682,6 +682,146 @@ def _tick_bus(replies: bytes) -> McuFeetechBus:
     return bus
 
 
+def _supported_bus(extra_reply=b""):
+    bus = _mk_bus(b"OK\nOK\n" + extra_reply)
+    bus._pending = []
+    bus.pkt = mcu_feetech_bus._PktProxy(bus)
+    bus.write_all([0., 20., 100.] * 6)
+    assert bus.acknowledged_hold() is None  # goal ACK is not torque proof
+    bus.enable_all_torque(True)
+    assert bus.acknowledged_hold() is not None
+    return bus
+
+
+def test_acknowledged_hold_preserves_exact_wire_targets_and_trims():
+    bus = _supported_bus(b"OK\nOK\n")
+    before = bytes(bus._ser.tx)
+    proof = bus.acknowledged_hold()
+    assert bytes(bus._ser.tx) == before  # query adds no bus transaction
+    expected = [deg_to_count(j, a, 0.) for j, a in enumerate([0., 20., 80.] * 6)]
+    assert proof["goal_counts"] == expected
+    raw = {j: count_to_deg(j, n) for j, n in enumerate(expected)}
+    actual = raw_positions_to_robot_degrees(raw, bus.trims)
+    assert proof["goal_deg"] == [actual[j] for j in range(18)]
+    # An acknowledged raw single-joint move must update the same proof.
+    bus.pkt.WritePosEx(3, expected[1] + 10, 500, 20)
+    assert bus.acknowledged_hold()["goal_counts"][1] == expected[1] + 10
+    bus.pkt.write2ByteTxRx(3, 48, 1000)  # torque-limit setup preserves loaded target
+    assert bus.acknowledged_hold() is not None
+    bus.trims[1] += 1.
+    assert bus.acknowledged_hold() is None
+
+
+@pytest.mark.parametrize("command,reply", [
+    ("TA 0", b"OK\n"), ("T 3 0", b"OK\n"),
+    ("W1 3 40 1", b"OK\n"), ("W2 3 42 2000", b"OK\n"),
+    ("STREAM 1", b"OK STREAM 1\n"), ("TA 1", b"ERR\n"),
+    ("RP 3", b"HELLO feetech_bridge\nOK 2000\n"),
+])
+def test_unknown_or_changed_session_cannot_reuse_loaded_hold(command, reply):
+    bus = _supported_bus(reply)
+    bus._transact(command)
+    assert bus.acknowledged_hold() is None
+
+
+def test_failed_sync_retry_does_not_restore_old_torque_proof():
+    bus = _supported_bus(b"ERR\nOK\n")
+    bus.write_all([0., 21., 101.] * 6)
+    assert bus.acknowledged_hold() is None
+
+
+def test_partial_goals_or_new_connection_do_not_prove_loaded_support():
+    bus = _mk_bus(b"OK\nOK\n")
+    bus._transact("WP 3 2200 500 20")
+    bus.enable_all_torque(True)
+    assert bus.acknowledged_hold() is None
+    assert _mk_bus(b"").acknowledged_hold() is None
+    supported = _supported_bus(b"OK\n")
+    supported.close()
+    assert supported.acknowledged_hold() is None
+
+
+def test_torque_reenable_cannot_resurrect_goals_from_before_release():
+    bus = _supported_bus(b"OK\nOK\n")
+    bus.enable_all_torque(False)
+    bus.enable_all_torque(True)
+    assert bus.acknowledged_hold() is None
+
+
+def test_serial_exception_or_discarded_chatter_invalidates_support_provenance():
+    bus = _supported_bus()
+    def broken_write(_data):
+        raise OSError("link disconnected")
+    bus._ser.write = broken_write
+    with pytest.raises(OSError, match="disconnected"):
+        bus._transact("RP 3")
+    assert bus.acknowledged_hold() is None
+    bus = _supported_bus()
+    bus._ser.in_waiting = 8  # buffered bytes could be a reboot HELLO
+    bus._serial_reset_input()
+    assert bus.acknowledged_hold() is None
+
+
+def test_readonly_snapshot_preserves_goal_proof_but_bad_checksum_does_not():
+    payload = _fw_snapshot_payload(
+        1, 1, 1, (0, 0, 16384, 0, 0, 0, 0),
+        [(sid, 1, 2048, 0) for sid in range(2, 20)])
+    reply = _fw_bin_reply("s", 18, payload)
+    bad = reply[:-1] + bytes([reply[-1] ^ 1])
+    bus = _supported_bus(reply + bad)
+    before = bus.acknowledged_hold()
+    assert bus.read_snapshot() is not None
+    assert bus.acknowledged_hold() == before
+    assert bus.read_snapshot() is None
+    assert bus.acknowledged_hold() is None
+
+
+def test_request_reply_stream_preserves_hold_with_realistic_buffer_accounting():
+    snapshot = _fw_bin_reply("s", 18, _fw_snapshot_payload(
+        1, 1, 1, (0, 0, 16384, 0, 0, 0, 0),
+        [(sid, 1, 2048, 0) for sid in range(2, 20)]))
+    class RequestReplySerial(FakeSerial):
+        @property
+        def in_waiting(self):
+            return len(self._rx)
+        def write(self, data):
+            assert not self._rx
+            super().write(data)
+            self._rx.extend(snapshot if data.startswith(b"\xa5\x5aS") else b"OK\r\n")
+        def reset_input_buffer(self):
+            self._rx.clear()
+    bus = _mk_bus(b"")
+    bus._ser = RequestReplySerial(b"")
+    bus._pending = []
+    bus.pkt = mcu_feetech_bus._PktProxy(bus)
+    bus.write_all([0., 20., 100.] * 6)
+    bus.enable_all_torque(True)
+    proof = bus.acknowledged_hold()
+    for _ in range(5):
+        assert bus.read_snapshot() is not None
+        assert bus.acknowledged_hold() == proof
+
+
+@pytest.mark.parametrize("proto", [1, 2])
+def test_step_goal_ack_tracks_both_protocols_and_forgets_rejected_tick(proto):
+    imu = (0, 0, 16384, 0, 0, 0, 0)
+    if proto == 1:
+        reply = _fw_bin_reply("s", 18, _fw_snapshot_payload(
+            1, 1, 1, imu, [(sid, 1, 2048, 0) for sid in range(2, 20)]))
+    else:
+        reply = _fw_bin_reply("v", 0, b"") + _fw_bin_reply(
+            "t", 18, _fw_tick_payload(1, 1, 1, imu, [True] * 18, [(2048, 0)] * 18))
+    bus = _supported_bus(reply + b"ERR\n")
+    bus.proto = proto
+    before = bus.acknowledged_hold()
+    assert bus.step_all([0., 21., 102.] * 6) is not None
+    after = bus.acknowledged_hold()
+    assert after["revision"] > before["revision"]
+    assert after["goal_counts"] != before["goal_counts"]
+    assert bus.step_all([0., 22., 103.] * 6) is None
+    assert bus.acknowledged_hold() is None
+
+
 def test_step_all_uses_profile_then_tick_on_proto2():
     imu_raw = (0, 0, 16384, 131, -131, 0, 0)
     recs = [(2048 + 10 * j, 40) for j in range(18)]

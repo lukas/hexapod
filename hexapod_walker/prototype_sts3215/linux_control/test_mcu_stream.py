@@ -863,6 +863,119 @@ def test_contact_gap_expires_provenance_before_firmware_autolimp(monkeypatch):
     assert bus.acknowledged_hold() is None
 
 
+def _register_recovery_bus(*, fault=None):
+    counts = [deg_to_count(j, a, 0.) for j, a in enumerate([0., 20., 80.] * 6)]
+    bus = _mk_bus(b"")
+    bus._invalidate_hold("test lost command provenance")
+    class RegisterSerial(FakeSerial):
+        @property
+        def in_waiting(self):
+            return len(self._rx)
+        def reset_input_buffer(self):
+            self._rx.clear()
+        def write(self, data):
+            assert bus._lock.locked()
+            assert not self._rx
+            super().write(data)
+            kind, sid, addr = data.decode().split()
+            assert kind in ('R1', 'R2')  # recovery cannot issue a physical write
+            sid, addr = int(sid), int(addr)
+            value = counts[sid-2] if addr == mcu_feetech_bus.ADDR_GOAL_POSITION else 1
+            reply = f'OK {value}\n'.encode()
+            if fault and sid == 5:
+                reply = fault(bus, kind, addr, reply)
+            self._rx.extend(reply)
+    bus._ser = RegisterSerial(b"")
+    return bus, counts
+
+
+def test_lost_hold_recovers_from_exact_goal_and_enabled_registers_without_writes():
+    bus, counts = _register_recovery_bus()
+    assert bus.torque_command_state() == 'unknown'
+    recovered = bus.recover_acknowledged_hold(counts)
+    assert recovered == bus.acknowledged_hold()
+    assert recovered['source'] == 'servo_register_readback'
+    assert recovered['goal_counts'] == counts
+    assert bus.torque_command_state() == 'on'
+    commands = bytes(bus._ser.tx).decode().splitlines()
+    assert commands == [command for sid in mcu_feetech_bus.SERVO_IDS
+                        for command in (f'R2 {sid} 42', f'R1 {sid} 40')]
+
+
+@pytest.mark.parametrize('fault_name', ['goal', 'off', 'malformed', 'missing', 'hello',
+                                        'session', 'trims', 'invalidate', 'buffered'])
+def test_readback_failure_cannot_resurrect_hold_or_change_torque(monkeypatch, fault_name):
+    def fault(bus, kind, addr, reply):
+        if fault_name == 'goal' and kind == 'R2':
+            return b'OK 2049\n'
+        if fault_name == 'off' and kind == 'R1':
+            return b'OK 0\n'
+        if fault_name == 'malformed':
+            return b'OK nonsense\n'
+        if fault_name == 'missing':
+            return b''
+        if fault_name == 'hello':
+            return b'HELLO feetech_bridge\n' + reply
+        if fault_name == 'buffered':
+            return reply + b'AUTOLIMP host silent\n'
+        if fault_name == 'session':
+            bus._ser = FakeSerial(reply)
+        if fault_name == 'trims':
+            bus.trims[0] += 1.
+        if fault_name == 'invalidate':
+            bus._invalidate_hold('unrelated mutation')
+        return reply
+    bus, counts = _register_recovery_bus(fault=fault)
+    if fault_name == 'missing':
+        real_readline = bus._readline
+        monkeypatch.setattr(bus, '_readline', lambda timeout: real_readline(0.001))
+    original_serial = bus._ser
+    with pytest.raises((RuntimeError, TimeoutError)):
+        bus.recover_acknowledged_hold(counts)
+    assert bus.acknowledged_hold() is None and bus.torque_command_state() == 'unknown'
+    assert all(line.startswith(('R1 ', 'R2 ')) for line in bytes(original_serial.tx).decode().splitlines())
+
+
+@pytest.mark.parametrize('value', [None, [], [2048]*17, [2048.0]*18, [True]*18, [-1]*18, [4096]*18])
+def test_invalid_readback_request_has_no_bus_effect(value):
+    bus, _ = _register_recovery_bus()
+    with pytest.raises(ValueError, match='expected_goal_counts'):
+        bus.recover_acknowledged_hold(value)
+    assert not bus._ser.tx
+
+
+def test_register_readback_has_one_total_budget(monkeypatch):
+    now = [100.]
+    def fault(bus, kind, addr, reply):
+        now[0] += mcu_feetech_bus.HOLD_READBACK_BUDGET_S + .1
+        return reply
+    bus, counts = _register_recovery_bus(fault=fault)
+    monkeypatch.setattr(mcu_feetech_bus.time, 'monotonic', lambda: now[0])
+    with pytest.raises(TimeoutError, match='budget'):
+        bus.recover_acknowledged_hold(counts)
+    assert bus.acknowledged_hold() is None and bus.torque_command_state() == 'unknown'
+
+
+def test_only_acknowledged_full_torque_off_proves_limp():
+    bus = _mk_bus(b'OK\nERR\n')
+    assert bus.torque_command_state() == 'unknown'  # boot is not an off proof
+    bus.enable_all_torque(False)
+    assert bus.torque_command_state() == 'off'
+    assert bus.acknowledged_hold() is None
+    with pytest.raises(RuntimeError):
+        bus.enable_all_torque(False)
+    assert bus.torque_command_state() == 'unknown'
+
+
+def test_per_servo_acknowledged_torque_off_requires_all_ids():
+    bus = _mk_bus(b'OK\n' * N_JOINTS)
+    for sid in mcu_feetech_bus.SERVO_IDS[:-1]:
+        bus._transact(f'W1 {sid} 40 0')
+        assert bus.torque_command_state() == 'unknown'
+    bus._transact(f'W1 {mcu_feetech_bus.SERVO_IDS[-1]} 40 0')
+    assert bus.torque_command_state() == 'off'
+
+
 def test_missing_servo_or_autolimp_notice_invalidates_loaded_support():
     payload = _fw_snapshot_payload(
         1, 1, 1, (0, 0, 16384, 0, 0, 0, 0),

@@ -179,7 +179,8 @@ def test_torque_limit_setup_does_not_enable_old_goals():
 
 
 @pytest.mark.parametrize("armed", [False, True])
-def test_loaded_handoff_keeps_acknowledged_goal_and_measured_observation(monkeypatch, armed):
+@pytest.mark.parametrize("source", ["mcu_acknowledged_commands", "servo_register_readback"])
+def test_loaded_handoff_keeps_acknowledged_goal_and_measured_observation(monkeypatch, armed, source):
     order = []
     bus = _Bus(order)
     drive = _Drive(order)
@@ -187,7 +188,7 @@ def test_loaded_handoff_keeps_acknowledged_goal_and_measured_observation(monkeyp
     state = _state(timestamp=10.0)
     measured = state.joint_position.copy()
     held = measured + np.deg2rad(2.)  # existing support-load tracking error
-    proof = {"source": "mcu_acknowledged_commands", "revision": 8,
+    proof = {"source": source, "revision": 8,
              "goal_deg": np.rad2deg(held).tolist(), "goal_counts": [2100] * 18}
     bus.acknowledged_hold = lambda: dict(proof)
     est = _Estimator(order, [state])

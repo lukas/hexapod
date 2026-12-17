@@ -316,6 +316,7 @@ BUS_REQUIRED_POST = frozenset({
     "/api/wiggle",
     "/api/pose",
     "/api/demo",
+    "/api/pose/recover_hold",
     "/api/demo/speed",
     "/api/zero",
     "/api/set_zero",
@@ -994,6 +995,14 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(200 if result.get("ok") else 400, result)
             except Exception as e:
                 self._json(400, {"ok": False, "error": str(e)})
+        elif path == "/api/pose/recover_hold":
+            try:
+                data = json.loads(body or "{}")
+                if not BENCH or not isinstance(data, dict):
+                    raise ValueError("body must be an object and bench must be available")
+                self._json(200, BENCH.recover_pose_hold(data.get("expected_goal_counts")))
+            except (TypeError, ValueError) as error:
+                self._json(400, {"ok": False, "error": str(error)})
         elif path == "/api/wiggle":
             try:
                 data = json.loads(body or "{}")

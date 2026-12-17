@@ -111,7 +111,7 @@ def initial_model_attitude(body_roll_deg: float, body_pitch_deg: float,
 def initial_motor_goal(initial_hold: dict) -> np.ndarray:
     """Accept an explicit preflight goal record, never infer it from encoders."""
     q = np.asarray(initial_hold.get("goal_deg"), dtype=float)
-    if (initial_hold.get("source") not in ("measured_preload", "mcu_acknowledged_commands")
+    if (initial_hold.get("source") not in ("measured_preload", "mcu_acknowledged_commands", "servo_register_readback")
             or q.shape != (18,) or not np.all(np.isfinite(q))):
         raise ValueError("initial_hold needs an explicit source and 18 finite goal_deg values")
     return np.deg2rad(q)

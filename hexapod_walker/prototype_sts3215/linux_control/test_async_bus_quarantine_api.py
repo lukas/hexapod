@@ -606,6 +606,26 @@ def test_http_maps_quarantine_errors_to_503_without_bus_io(
         _release_quarantine(bus, reader)
 
 
+def test_http_hold_recovery_passes_exact_counts_to_explicit_readback(monkeypatch):
+    bus = _CountingBus()
+    api = BenchAPI(_Drive(bus))
+    counts = [2048 + i for i in range(18)]
+    requests = []
+    def recover(value):
+        requests.append(value)
+        return {'ok': True, 'writes': 0}
+    monkeypatch.setattr(api, 'recover_pose_hold', recover)
+    monkeypatch.setattr(web_drive_module, 'BENCH', api)
+    monkeypatch.setattr(web_drive_module, 'LINK', _RecordingLink())
+    code, _, raw = _http_request('/api/pose/recover_hold', method='POST',
+                                body={'expected_goal_counts': counts})
+    assert code == 200 and json.loads(raw)['writes'] == 0
+    assert requests == [counts] and bus.calls == []
+    code, _, raw = _http_request('/api/pose/recover_hold', method='POST', body=[])
+    assert code == 400 and not json.loads(raw)['ok']
+    assert requests == [counts] and bus.calls == []
+
+
 def test_http_centrally_rejects_all_bus_route_families_before_delegate(
         monkeypatch) -> None:
     bench = _GuardOnlyBench()

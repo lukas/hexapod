@@ -151,7 +151,7 @@ def test_api_rejects_wrong_command_before_preempting_existing_drive(artifact, mo
 
 
 @pytest.mark.parametrize("drift", [False, True])
-@pytest.mark.parametrize("loaded", [False, True])
+@pytest.mark.parametrize("loaded", [None, "mcu_acknowledged_commands", "servo_register_readback"])
 def test_runner_holds_actual_pose_and_preserves_canonical_observations(artifact, monkeypatch, drift, loaded):
     path, meta, entry = artifact
     writes, streams, nominals = [], [], []
@@ -159,7 +159,7 @@ def test_runner_holds_actual_pose_and_preserves_canonical_observations(artifact,
     initial_target = initial.joint_position.copy()
     if loaded:
         initial_target += np.radians(2.)
-        proof = {"source": "mcu_acknowledged_commands", "revision": 4,
+        proof = {"source": loaded, "revision": 4,
                  "goal_deg": np.degrees(initial_target).tolist(), "goal_counts": [2100] * 18}
         initial.timing["arm_hold"] = proof
         entry["initial_hold"] = {"source": proof["source"],

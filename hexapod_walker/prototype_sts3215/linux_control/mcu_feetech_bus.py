@@ -92,6 +92,16 @@ COMM_FAIL = 1
 # Expire command provenance before the bridge's 30-second host-loss limp.
 # This is passive session bookkeeping, not a new acquisition or motion guard.
 HOLD_PROVENANCE_MAX_IDLE_S = 25.0
+HOLD_READBACK_BUDGET_S = 5.0
+ADDR_GOAL_POSITION = 42
+
+
+def validate_hold_goal_counts(value) -> list[int]:
+    """Exact physical wire goals; shared by API admission and transport."""
+    if (not isinstance(value, list) or len(value) != N_JOINTS
+            or any(type(q) is not int or not 0 <= q <= 4095 for q in value)):
+        raise ValueError("expected_goal_counts requires 18 integer encoder counts in 0..4095")
+    return list(value)
 
 
 class McuBridgeError(RuntimeError):
@@ -469,7 +479,7 @@ class McuFeetechBus:
         self.trims = load_trims()
         self._pending: list[tuple[int, int, int, int]] = []
         self._lock = threading.Lock()
-        self._invalidate_hold()
+        self._invalidate_hold("new MCU connection")
         self._live_cache: list[int] | None = None
         self._live_cache_t = 0.0
         self._fb_cache: dict[int, dict] = {}
@@ -655,7 +665,7 @@ class McuFeetechBus:
         if getattr(self._ser, "in_waiting", 0):
             # Discarded chatter could include an MCU reboot HELLO. A new
             # healthy snapshot cannot certify the old command session.
-            self._invalidate_hold()
+            self._invalidate_hold("discarded buffered MCU bytes")
         # Retain bytes the existing transaction would discard. Reading only
         # the bytes already buffered does not send a request or wait for a
         # new reply. The cap bounds a pathological unsolicited-data burst.
@@ -798,20 +808,23 @@ class McuFeetechBus:
             return None
         text = line.decode("ascii", errors="replace").strip()
         if text.startswith("HELLO"):
-            self._invalidate_hold()
+            self._invalidate_hold("MCU HELLO changed the session")
         return text
 
-    def _invalidate_hold(self) -> None:
+    def _invalidate_hold(self, reason: str = "unverified bus/session mutation") -> None:
         """Forget command provenance; this never changes physical torque."""
         self._held_counts = {}
         self._held_torque = set()
+        self._held_torque_off = set()
         self._held_trims = None
+        self._held_source = None
+        self._hold_invalidated_reason = reason
         self._held_revision = getattr(self, "_held_revision", 0) + 1
 
     def _expire_hold_contact(self) -> None:
         last = getattr(self, "_held_contact_mono", None)
         if last is not None and time.monotonic() - last >= HOLD_PROVENANCE_MAX_IDLE_S:
-            self._invalidate_hold()
+            self._invalidate_hold("MCU contact gap exceeded provenance lifetime")
 
     @contextmanager
     def _acknowledgement(self, command):
@@ -825,7 +838,7 @@ class McuFeetechBus:
                 self._remember_acknowledged_command(command)
                 self._held_contact_mono = time.monotonic()
             else:
-                self._invalidate_hold()
+                self._invalidate_hold("unacknowledged MCU transaction")
 
     def _remember_acknowledged_command(self, command) -> None:
         goals = {}
@@ -852,9 +865,13 @@ class McuFeetechBus:
                 # register has the same torque semantics; other registers
                 # remain unknown mutations below.
                 if on != 1 or not ids.issubset(SERVO_IDS):
-                    self._invalidate_hold()
+                    known_off = getattr(self, "_held_torque_off", set())
+                    self._invalidate_hold("torque disabled or invalid torque request")
+                    if on == 0 and ids.issubset(SERVO_IDS):
+                        self._held_torque_off = known_off | ids
                 else:
                     self._held_torque = getattr(self, "_held_torque", set()) | ids
+                    self._held_torque_off = getattr(self, "_held_torque_off", set()) - ids
                     self._held_revision = getattr(self, "_held_revision", 0) + 1
                 return
             if kind == "WP":
@@ -876,7 +893,85 @@ class McuFeetechBus:
                 self._held_counts = {}
             self._held_counts = {**getattr(self, "_held_counts", {}), **goals}
             self._held_trims = trims
+            self._held_source = "mcu_acknowledged_commands"
             self._held_revision = getattr(self, "_held_revision", 0) + 1
+
+    def torque_command_state(self) -> str:
+        """No I/O: on/off require complete provenance; logical disarm is neither."""
+        return self.hold_provenance_status()["torque_command_state"]
+
+    def hold_provenance_status(self) -> dict:
+        """No I/O: diagnostic ownership state, never inferred physical motion."""
+        require_bus_available(self)
+        with self._lock:
+            self._expire_hold_contact()
+            state = "unknown"
+            if getattr(self, "_held_torque", set()) == set(SERVO_IDS):
+                state = "on"
+            elif getattr(self, "_held_torque_off", set()) == set(SERVO_IDS):
+                state = "off"
+            return {"torque_command_state": state,
+                    "revision": getattr(self, "_held_revision", 0),
+                    "goal_count": len(getattr(self, "_held_counts", {})),
+                    "source": getattr(self, "_held_source", None),
+                    "invalidation_reason": getattr(self, "_hold_invalidated_reason", None)}
+
+    def recover_acknowledged_hold(self, expected_goal_counts: list[int]) -> dict:
+        """Re-certify an unchanged loaded hold by register reads only.
+
+        Caller supplies the exact previously observed wire goals. All pairs
+        are read while this transport lock excludes other commands. Any
+        failed read, session/trim change, or mismatch leaves torque unknown;
+        this operation never writes a goal or enables/disables a servo.
+        """
+        expected_goal_counts = validate_hold_goal_counts(expected_goal_counts)
+        require_bus_available(self)
+        with self._lock:
+            self._expire_hold_contact()
+            revision = getattr(self, "_held_revision", 0)
+            trims, connection = tuple(self.trims), self._ser
+            started = time.monotonic()
+            deadline = started + HOLD_READBACK_BUDGET_S
+            read_counts = {}
+            try:
+                for sid, expected in zip(SERVO_IDS, expected_goal_counts):
+                    for addr, size, want in ((ADDR_GOAL_POSITION, 2, expected),
+                                             (ADDR_TORQUE_ENABLE, 1, 1)):
+                        left = deadline - time.monotonic()
+                        if left <= 0:
+                            raise TimeoutError("hold register readback exceeded budget")
+                        reply = self._transact_locked(
+                            f"R{size} {sid} {addr}", timeout=min(.5, left), deadline=deadline)
+                        if time.monotonic() > deadline:
+                            raise TimeoutError("hold register readback exceeded budget")
+                        fields = reply.split() if isinstance(reply, str) else []
+                        if (len(fields) != 2 or fields[0] != "OK"
+                                or not fields[1].isdigit() or int(fields[1]) != want):
+                            raise RuntimeError(f"hold register mismatch or invalid ACK: servo {sid}, register {addr}")
+                        if (self._ser is not connection or tuple(self.trims) != trims
+                                or self._held_revision != revision):
+                            raise RuntimeError("hold readback crossed a session/provenance change")
+                        if time.monotonic() > deadline:
+                            raise TimeoutError("hold register readback exceeded budget")
+                    read_counts[sid] = expected
+                raw = {joint_of_servo(sid): count_to_deg(joint_of_servo(sid), count)
+                       for sid, count in read_counts.items()}
+                pose = raw_positions_to_robot_degrees(raw, self.trims)
+                degrees = [pose[j] for j in range(N_JOINTS)]
+                robot_pose_to_raw_degrees(degrees, self.trims)
+            except Exception:
+                self._invalidate_hold("held register readback was not verified")
+                raise
+            self._held_counts = read_counts
+            self._held_torque = set(SERVO_IDS)
+            self._held_torque_off = set()
+            self._held_trims = trims
+            self._held_source = "servo_register_readback"
+            self._held_revision += 1
+            self._held_contact_mono = time.monotonic()
+            self._hold_invalidated_reason = None
+            return {"source": self._held_source, "revision": self._held_revision,
+                    "goal_counts": list(expected_goal_counts), "goal_deg": degrees}
 
     def acknowledged_hold(self) -> dict | None:
         """No I/O: exact last MCU-acknowledged goals with all torque enabled.
@@ -894,7 +989,7 @@ class McuFeetechBus:
             raw = {joint_of_servo(sid): count_to_deg(joint_of_servo(sid), count)
                    for sid, count in self._held_counts.items()}
             pose = raw_positions_to_robot_degrees(raw, self.trims)
-            return {"source": "mcu_acknowledged_commands",
+            return {"source": self._held_source,
                     "revision": self._held_revision,
                     "goal_deg": [pose[j] for j in range(N_JOINTS)],
                     "goal_counts": [self._held_counts[sid] for sid in SERVO_IDS]}
@@ -902,14 +997,29 @@ class McuFeetechBus:
     def _transact(self, cmd: str, *, timeout: float = 0.8) -> str | None:
         require_bus_available(self)
         t0 = time.monotonic()
-        with self._lock, self._acknowledgement(cmd) as acknowledged:
+        with self._lock:
+            reply = self._transact_locked(cmd, timeout=timeout)
+        try:
+            from event_log import emit_mcu
+            emit_mcu(cmd.strip(), reply, ms=(time.monotonic() - t0) * 1000.0)
+        except Exception:
+            pass
+        return reply
+
+    def _transact_locked(self, cmd: str, *, timeout: float,
+                         deadline: float | None = None) -> str | None:
+        """Existing ASCII transaction with the caller owning the bus lock."""
+        with self._acknowledgement(cmd) as acknowledged:
             require_bus_available(self)
             self._serial_reset_input()
             self._serial_write((cmd.strip() + "\n").encode("ascii"))
             self._ser.flush()
             reply = None
             for _ in range(8):
-                line = self._readline(timeout)
+                left = timeout if deadline is None else min(timeout, deadline - time.monotonic())
+                if left <= 0:
+                    break
+                line = self._readline(left)
                 if line is None:
                     break
                 if line.startswith("HELLO") and not cmd.startswith("HELLO"):
@@ -917,11 +1027,6 @@ class McuFeetechBus:
                 reply = line
                 break
             acknowledged[0] = bool(reply and reply.startswith("OK"))
-        try:
-            from event_log import emit_mcu
-            emit_mcu(cmd.strip(), reply, ms=(time.monotonic() - t0) * 1000.0)
-        except Exception:
-            pass
         return reply
 
     def _transact_try(self, cmd: str, *, timeout: float = 0.8) -> str | None:

@@ -2192,8 +2192,13 @@ def _arm_present_pose(bus, drive, est, *, write_speed: int,
         hold = hold_reader() if hold_reader is not None else None
         if abort_check():
             raise RuntimeError("aborted during hold admission")
-        if require_held_if_armed and drive.armed and hold is None:
-            raise RuntimeError("armed pose requires verified held command provenance")
+        if require_held_if_armed and hold is None:
+            torque_state = getattr(bus, "torque_command_state", None)
+            if drive.armed or not callable(torque_state) or torque_state() != "off":
+                raise RuntimeError(
+                    "pose requires verified held goals or acknowledged torque off; "
+                    "logical armed=false does not prove limp. Recover held registers "
+                    "through /api/pose/recover_hold, or explicitly disarm only when supported")
         if initial_hold_entry is not None:
             error = _measured_initial_hold_error(
                 initial_hold_entry,
@@ -3211,7 +3216,7 @@ def measured_initial_hold_contract(entry: dict) -> dict:
     hold = dict(entry.get("initial_hold") or {})
     anchor = np.asarray(hold.get("q_anchor_deg"), dtype=float)
     radius = float(hold.get("q_radius_deg", float("nan")))
-    if (hold.get("source") not in ("mcu_acknowledged_commands", "measured_preload")
+    if (hold.get("source") not in ("mcu_acknowledged_commands", "servo_register_readback", "measured_preload")
             or anchor.shape != (N_JOINTS,) or not np.all(np.isfinite(anchor))
             or not math.isfinite(radius)
             or not 0 < radius <= min(.5, float(entry.get("q_radius_deg", 0)))):
@@ -4137,7 +4142,7 @@ def _run_policy_move_impl(drive, mode: str, *, on_progress=None,
     measured_entry = recovery_entry if recovery_entry is not None else walk_entry
     if measured_entry is not None:
         hold_error = _measured_initial_hold_error(
-            measured_entry, "mcu_acknowledged_commands" if held_q is not None else "measured_preload",
+            measured_entry, armed_state.timing["arm_hold"]["source"] if held_q is not None else "measured_preload",
             q_initial * RAD2DEG)
         if hold_error:
             return _finish_debug(debug, {"ok": False, "error": hold_error,

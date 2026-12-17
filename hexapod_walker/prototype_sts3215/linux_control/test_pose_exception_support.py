@@ -24,6 +24,7 @@ class _Bus:
         self.hold_reads = 0
         self.preloaded = None
         self.fail_preload = False
+        self.torque_known = "on"
         self.pkt = SimpleNamespace(write2ByteTxRx=lambda *a: (0, 0, 0))
         self.scs = SimpleNamespace(COMM_SUCCESS=0)
 
@@ -31,12 +32,16 @@ class _Bus:
         self.hold_reads += 1
         return self.hold
 
+    def torque_command_state(self):
+        return self.torque_known
+
     def target(self, goal):
         self.calls.append(("target", tuple(goal)))
         self.hold = {"source": "mcu_acknowledged_commands", "revision": 2,
                      "goal_deg": list(goal)}
 
     def enable_all_torque(self, on):
+        self.torque_known = "on" if on else "off"
         self.calls.append(("torque", on))
         if not on:
             self.hold = None
@@ -92,6 +97,84 @@ def _fail(*_a, **_kw):
     raise ValueError("software failure")
 
 
+def test_logical_disarm_with_unknown_torque_cannot_preload(rig):
+    api, drive, bus, goal = rig
+    drive.armed = False
+    bus.hold = None
+    bus.torque_known = 'unknown'
+    result = api.command_pose(goal, force=True, limp_after=True)
+    assert not result['ok'] and not result['limped']
+    assert 'logical armed=false does not prove limp' in result['error']
+    assert bus.calls == [] and bus.preloaded is None
+
+
+def test_explicit_register_recovery_retains_loaded_goal_then_uses_normal_pose_admission(rig, monkeypatch):
+    api, drive, bus, goal = rig
+    drive.armed = False
+    bus.hold = None
+    bus.torque_known = 'unknown'
+    counts = [2048] * 18
+    reads = []
+    def recover(expected):
+        reads.append(expected)
+        bus.hold = {'source': 'servo_register_readback', 'revision': 3,
+                    'goal_counts': counts, 'goal_deg': [0., 9., 79.] * 6}
+        bus.torque_known = 'on'
+        return bus.hold
+    bus.recover_acknowledged_hold = recover
+    result = api.recover_pose_hold(counts)
+    assert result['ok'] and result['armed'] and result['writes'] == 0
+    assert result['health_admission_required'] and result['motion_state'] == 'unverified'
+    assert reads == [counts] and bus.calls == [] and bus.arm_samples == 0
+    recovered = bus.hold
+    def glide(b, q, **kw):
+        assert b.hold == recovered and kw['_admitted_start'] != recovered['goal_deg']
+        b.target(q)
+        return True
+    monkeypatch.setattr(inplace_demos, 'ease_to_pose', glide)
+    assert api.command_pose(goal)['ok']
+    assert bus.calls == [('target', tuple(goal))] and bus.arm_samples == 1
+
+
+def test_register_recovery_failure_revokes_permission_without_limp_or_preload(rig):
+    api, drive, bus, goal = rig
+    def fail(expected):
+        bus.hold = None
+        bus.torque_known = 'unknown'
+        raise RuntimeError('register mismatch')
+    bus.recover_acknowledged_hold = fail
+    result = api.recover_pose_hold([2048] * 18)
+    assert not result['ok'] and not result['armed'] and not result['limped']
+    assert result['writes'] == 0 and bus.calls == []
+    assert not api.command_pose(goal)['ok'] and bus.calls == []
+
+
+@pytest.mark.parametrize('blocked', ['invalid', 'active_worker', 'active_mode'])
+def test_register_recovery_rejects_before_ownership_or_io(rig, blocked):
+    api, drive, bus, _ = rig
+    bus.recover_acknowledged_hold = lambda *a: pytest.fail('no readback while blocked')
+    if blocked == 'active_worker':
+        api._demo_thread = SimpleNamespace(is_alive=lambda: True)
+    elif blocked == 'active_mode':
+        drive.mode = 'walk'
+    generation = api._demo_gen
+    result = api.recover_pose_hold([] if blocked == 'invalid' else [2048] * 18)
+    assert not result['ok'] and api._demo_gen == generation and drive.armed
+    assert bus.calls == []
+
+
+def test_superseded_register_recovery_cannot_rearm_new_owner(rig):
+    api, drive, bus, _ = rig
+    def recover(expected):
+        api._demo_gen += 1
+        drive.armed = False
+        return {'source': 'servo_register_readback'}
+    bus.recover_acknowledged_hold = recover
+    result = api.recover_pose_hold([2048] * 18)
+    assert not result['ok'] and result['aborted'] and not drive.armed
+    assert bus.calls == []
+
+
 @pytest.mark.parametrize("armed", [False, True])
 @pytest.mark.parametrize("torque", [150, 300, 450])
 @pytest.mark.parametrize("ack", [(0, 0), (0, 0, 0)])
@@ -100,6 +183,7 @@ def test_pose_preloads_before_torque_or_preserves_loaded_ack(rig, monkeypatch, a
     drive.armed = armed
     if not armed:
         bus.hold = None
+        bus.torque_known = "off"
     previous = bus.hold
     measured = np.rad2deg(bus.arm_state.joint_position).tolist()
     limits = []
@@ -131,6 +215,7 @@ def test_limp_pose_refuses_before_torque_on_bad_admission(rig, monkeypatch, faul
     api, drive, bus, goal = rig
     drive.armed = False
     bus.hold = None
+    bus.torque_known = "off"
     if fault == 'incomplete':
         bus.arm_state.timing['full_feedback_complete'] = False
     elif fault == 'stale':
@@ -162,6 +247,7 @@ def test_explicit_torque_limit_failure_cannot_arm_or_glide(rig, monkeypatch, arm
     drive.armed = armed
     if not armed:
         bus.hold = None
+        bus.torque_known = "off"
     before = bus.hold
     writes = []
     def write(sid, reg, value):
@@ -237,6 +323,7 @@ def test_physical_target_stops_do_not_clip_measured_limp_preload(rig, monkeypatc
     api, drive, bus, goal = rig
     drive.armed = False
     bus.hold = None
+    bus.torque_known = "off"
     measured = [0., -53., 70.] * 6
     bus.arm_state.joint_position = np.deg2rad(measured)
     goal = [0., -52., 73.] * 6

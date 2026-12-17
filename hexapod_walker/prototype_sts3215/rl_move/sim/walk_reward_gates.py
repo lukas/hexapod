@@ -106,9 +106,27 @@ def leg_swinggap_charge(env, info, s_ref):
         gap_cap_s = float(cfg_get(
             env.cfg, "reward", "walk_leg_swing_gap_cap_s",
             default=4.0))
-        priced_gap = (min(excess, gap_cap_s)
-                      if gap_cap_s > 0.0 else excess)
-        r_gap = -g_swinggap * priced_gap
+        aggregation = cfg_get(env.cfg, "reward",
+                              "walk_leg_swing_gap_aggregation", default="max")
+        if aggregation == "max":
+            priced_gap = (min(excess, gap_cap_s)
+                          if gap_cap_s > 0.0 else excess)
+            r_gap = -g_swinggap * priced_gap
+        elif aggregation == "mean":
+            # A stuck leg must not hide another leg's completed lift.
+            # Cap each leg before averaging; the all-stuck maximum cost
+            # stays identical to max aggregation at the same coefficient.
+            leg_excess = [max(0.0, gap - gap_grace_s)
+                          for gap in env._swing_gap_s]
+            leg_prices = [min(value, gap_cap_s) if gap_cap_s > 0.0 else value
+                          for value in leg_excess]
+            charges = [-g_swinggap * value / len(leg_prices)
+                       for value in leg_prices]
+            r_gap = sum(charges)
+            for leg, charge in enumerate(charges):
+                info[f"reward_walk_leg_swing_gap_leg{leg}"] = charge
+        else:
+            raise ValueError("reward.walk_leg_swing_gap_aggregation must be max or mean")
         info["walk_leg_swing_gap_worst_s"] = worst_gap
         info["reward_walk_leg_swing_gap"] = r_gap
     return g_swinggap, r_gap

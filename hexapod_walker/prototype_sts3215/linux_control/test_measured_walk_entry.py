@@ -10,6 +10,7 @@ import rl_policy as p
 from api.rl import RlApi
 from hexapod_core.joint_frame import walk_start_pose_degrees
 from rl_move.robot_state import RobotState
+from rl_move.action_decoder import JointActionDecoder, joint_action_decoder_from_cfg
 
 
 @pytest.fixture
@@ -28,6 +29,8 @@ def artifact(tmp_path, monkeypatch):
             "walk_speed_min_m_s": .08, "walk_speed_max_m_s": .12,
             "joint_frame": p.FRAME_ROBOT_ABS, "joint_contract": p.JOINT_CONTRACT,
             "safety": {"max_delta_q_deg": .75}, "measured_walk_entry": entry}
+    meta["action_decoder"] = joint_action_decoder_from_cfg({})
+    entry["policy_contract"]["action_decoder"] = meta["action_decoder"]
     path = tmp_path / "evaluated.json"
     path.write_text(json.dumps({"meta": meta}))
     return path, meta, entry
@@ -80,6 +83,15 @@ def test_unmatched_or_clamped_motor_contract_refused(artifact, field, value):
     meta[field] = value
     path.write_text(json.dumps({"meta": meta}))
     with pytest.raises(ValueError):
+        p.measured_walk_entry(path)
+
+
+def test_entry_is_bound_to_the_evaluated_action_decoder(artifact):
+    path, meta, _ = artifact
+    meta["action_decoder"] = joint_action_decoder_from_cfg({"goal": {
+        "joint_action_bias_hip_deg": 40., "joint_action_bias_knee_deg": 35.}})
+    path.write_text(json.dumps({"meta": meta}))
+    with pytest.raises(ValueError, match="evaluated policy/motor contract"):
         p.measured_walk_entry(path)
 
 
@@ -143,7 +155,8 @@ def test_runner_holds_actual_pose_and_preserves_canonical_observations(artifact,
             if drift and self.seq == 4: s.joint_position[2] += np.radians(1.)
             return s
     est = Estimator()
-    policy = SimpleNamespace(meta=meta, act=lambda obs: np.zeros(18))
+    policy = SimpleNamespace(meta=meta, act=lambda obs: np.zeros(18),
+                             action_decoder=JointActionDecoder.from_meta(meta))
     bus = SimpleNamespace(write_all=lambda q, **kw: writes.append(np.array(q)))
     drive = SimpleNamespace(bus=bus, dry_run=False)
     debug = SimpleNamespace(name="fixture.jsonl", event=lambda *a, **kw: None,

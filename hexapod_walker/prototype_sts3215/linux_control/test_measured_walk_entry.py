@@ -67,29 +67,80 @@ def test_contract_and_normal_preflight(artifact, monkeypatch):
     assert not p.preflight(bus, "walk", walk_entry=entry, allow_step_stand=True)[0]
 
 
+@pytest.mark.parametrize("vx", [-.08, -.02, .02, .08])
+def test_v2_admits_exact_bounded_signed_command(artifact, vx):
+    path, meta, entry = artifact
+    entry["version"] = 2
+    entry["command"]["vx"] = vx
+    path.write_text(json.dumps({"meta": meta}))
+    assert p.measured_walk_entry(path) == entry
+    assert meta["walk_speed_min_m_s"] == .08  # source training band is unchanged
+
+
+@pytest.mark.parametrize("change", [
+    {"vx": 0.}, {"vx": -.080001}, {"vx": .080001},
+    {"vx": float("nan")}, {"vx": float("inf")}, {"vx": -float("inf")},
+    {"vy": .001}, {"duration_s": 2.99}, {"duration_s": 3.01},
+    {"rot60": True}, {"rot60": 0},
+])
+def test_v2_refuses_unevaluated_command_domain(artifact, change):
+    path, meta, entry = artifact
+    entry["version"] = 2
+    entry["command"].update({"vx": -.02, **change})
+    path.write_text(json.dumps({"meta": meta}))
+    with pytest.raises(ValueError, match="evaluated signed"):
+        p.measured_walk_entry(path)
+
+
+def test_v1_forward_and_rotation_metadata_contract_is_unchanged(artifact):
+    path, meta, entry = artifact
+    entry["command"]["rot60"] = True
+    path.write_text(json.dumps({"meta": meta}))
+    assert p.measured_walk_entry(path) == entry
+    entry["command"]["vx"] = -.02
+    path.write_text(json.dumps({"meta": meta}))
+    with pytest.raises(ValueError, match="evaluated forward"):
+        p.measured_walk_entry(path)
+
+
+@pytest.mark.parametrize("version", [0, 3, "2", None])
+def test_unknown_entry_version_is_not_an_opt_in(artifact, version):
+    path, meta, entry = artifact
+    entry["version"] = version
+    path.write_text(json.dumps({"meta": meta}))
+    with pytest.raises(ValueError, match="evaluated measured_walk_entry"):
+        p.measured_walk_entry(path)
+
+
+@pytest.mark.parametrize("version", [1, 2])
 @pytest.mark.parametrize("field,value", [("q_radius_deg", .51), ("max_tilt_deg", 9.),
     ("q_anchor_deg", [0, -6, 100] * 6), ("evaluation_sha256", "missing")])
-def test_metadata_cannot_expand_entry(artifact, field, value):
+def test_metadata_cannot_expand_entry(artifact, field, value, version):
     path, meta, entry = artifact
+    entry["version"] = version
     entry[field] = value
     path.write_text(json.dumps({"meta": meta}))
     with pytest.raises(ValueError):
         p.measured_walk_entry(path)
 
 
+@pytest.mark.parametrize("version", [1, 2])
 @pytest.mark.parametrize("field,value", [("bus_write_speed", 4096), ("bus_write_acc", 1000),
     ("control_hz", 100), ("architecture", "gru"), ("obs_dim", 93),
     ("training_hz", 0), ("safety_max_delta_q_deg", -1)])
-def test_unmatched_or_clamped_motor_contract_refused(artifact, field, value):
-    path, meta, _ = artifact
+def test_unmatched_or_clamped_motor_contract_refused(artifact, field, value, version):
+    path, meta, entry = artifact
+    entry["version"] = version
     meta[field] = value
     path.write_text(json.dumps({"meta": meta}))
     with pytest.raises(ValueError):
         p.measured_walk_entry(path)
 
 
-def test_entry_is_bound_to_the_evaluated_action_decoder(artifact):
-    path, meta, _ = artifact
+@pytest.mark.parametrize("version", [1, 2])
+def test_entry_is_bound_to_the_evaluated_action_decoder(artifact, version):
+    path, meta, entry = artifact
+    entry["version"] = version
     meta["action_decoder"] = joint_action_decoder_from_cfg({"goal": {
         "joint_action_bias_hip_deg": 40., "joint_action_bias_knee_deg": 35.}})
     path.write_text(json.dumps({"meta": meta}))
@@ -97,18 +148,22 @@ def test_entry_is_bound_to_the_evaluated_action_decoder(artifact):
         p.measured_walk_entry(path)
 
 
-def test_walk_artifact_cannot_omit_initial_hold_evaluation(artifact):
+@pytest.mark.parametrize("version", [1, 2])
+def test_walk_artifact_cannot_omit_initial_hold_evaluation(artifact, version):
     path, meta, entry = artifact
+    entry["version"] = version
     del entry["initial_hold"]
     path.write_text(json.dumps({"meta": meta}))
     with pytest.raises(ValueError, match="initial_hold"):
         p.measured_walk_entry(path)
 
 
+@pytest.mark.parametrize("version", [1, 2])
 @pytest.mark.parametrize("change", ["duplicate", "cached", "old", "missing_imu", "nan_tilt",
-                                    "missing_joint", "hot", "drift", "envelope"])
-def test_warmup_refuses_stale_unhealthy_or_moved_pose(artifact, change):
+                                    "tilt", "gyro", "missing_joint", "hot", "drift", "envelope"])
+def test_warmup_refuses_stale_unhealthy_or_moved_pose(artifact, change, version):
     _, meta, entry = artifact
+    entry["version"] = version
     safety = p.SafetyLayer(p.load_config())
     p._apply_policy_envelope(safety, SimpleNamespace(meta=meta), host="hexapod2")
     previous, sampled = state(entry, 1), state(entry, 2)
@@ -118,6 +173,8 @@ def test_warmup_refuses_stale_unhealthy_or_moved_pose(artifact, change):
     elif change == "old": sampled.timing["pos_age_ms"] = 2000.
     elif change == "missing_imu": sampled.imu_ok = False
     elif change == "nan_tilt": sampled.imu_pitch = float("nan")
+    elif change == "tilt": sampled.imu_pitch = np.radians(8.01)
+    elif change == "gyro": sampled.imu_gyro[1] = np.radians(30.01)
     elif change == "missing_joint": sampled.timing.update(feedback_complete=False,
         full_feedback_complete=False, feedback_valid_count=17, full_feedback_count=17)
     elif change == "hot": sampled.servo_temperature[2] = 100.
@@ -150,11 +207,53 @@ def test_api_rejects_wrong_command_before_preempting_existing_drive(artifact, mo
     assert not result["ok"] and "exact evaluated command" in result["error"]
 
 
+@pytest.mark.parametrize("version,recover,request_vx,clamp_expected,preflight_expected", [
+    (1, True, .02, True, False),  # v1's trained-band resolution still refuses .02
+    (2, False, .02, True, True),  # metadata alone cannot opt in
+    (2, True, .03, False, False),  # v2 must match before bypassing the clamp
+])
+def test_only_exact_opted_in_v2_can_skip_trained_speed_clamp(
+        artifact, monkeypatch, version, recover, request_vx,
+        clamp_expected, preflight_expected):
+    path, meta, entry = artifact
+    entry["version"] = version
+    entry["command"]["vx"] = .02
+    path.write_text(json.dumps({"meta": meta}))
+    monkeypatch.setattr(p, "NumpyPolicy", lambda path: SimpleNamespace(meta=meta))
+    debug = SimpleNamespace(event=lambda *a, **kw: None,
+                            attach=lambda r: None, close=lambda r: None)
+    monkeypatch.setattr(p, "_RunDebug", lambda *a: debug)
+    clamped, preflights = [], []
+    original_clamp = p._drive_clamp_translation
+    def clamp(*args):
+        result = original_clamp(*args)
+        clamped.append(result)
+        return result
+    monkeypatch.setattr(p, "_drive_clamp_translation", clamp)
+    def preflight(*a, **kw):
+        preflights.append(True)
+        return False, "no-I/O sentinel", {}
+    monkeypatch.setattr(p, "preflight", preflight)
+    result = p._run_policy_move_impl(SimpleNamespace(bus=object(), dry_run=False),
+        "walk", weights_path=path, recover_from_present=recover,
+        vx=request_vx, vy=0., duration_s=3., rot60=False)
+    assert not result["ok"]
+    assert bool(clamped) is clamp_expected
+    assert bool(preflights) is preflight_expected
+    if clamp_expected:
+        assert clamped == [(.08, 0.)]
+    else:
+        assert "exact evaluated command" in result["error"]
+
+
+@pytest.mark.parametrize("version,vx", [(1, .08), (2, .02), (2, -.02)])
 @pytest.mark.parametrize("drift", [False, True])
 @pytest.mark.parametrize("loaded", [None, "mcu_acknowledged_commands", "servo_register_readback"])
-def test_runner_holds_actual_pose_and_preserves_canonical_observations(artifact, monkeypatch, drift, loaded):
+def test_runner_holds_actual_pose_and_preserves_canonical_observations(artifact, monkeypatch, drift, loaded, version, vx):
     path, meta, entry = artifact
-    writes, streams, nominals = [], [], []
+    entry["version"] = version
+    entry["command"]["vx"] = vx
+    writes, streams, nominals, resolved_commands = [], [], [], []
     initial = state(entry, 1)
     initial_target = initial.joint_position.copy()
     if loaded:
@@ -164,7 +263,7 @@ def test_runner_holds_actual_pose_and_preserves_canonical_observations(artifact,
         initial.timing["arm_hold"] = proof
         entry["initial_hold"] = {"source": proof["source"],
                                  "q_anchor_deg": proof["goal_deg"], "q_radius_deg": .5}
-        path.write_text(json.dumps({"meta": meta}))
+    path.write_text(json.dumps({"meta": meta}))
     class Estimator:
         seq = 1
         def set_commanded(self, q): pass
@@ -186,7 +285,8 @@ def test_runner_holds_actual_pose_and_preserves_canonical_observations(artifact,
     log = SimpleNamespace(tick=lambda *a, **kw: None, close=lambda r: "fixture.csv")
     monkeypatch.setattr(p, "NumpyPolicy", lambda path: policy)
     monkeypatch.setattr(p, "RobotStateEstimator", lambda *a: est)
-    monkeypatch.setattr(p, "_RunDebug", lambda *a: debug)
+    monkeypatch.setattr(p, "_RunDebug", lambda mode, detail:
+                        resolved_commands.append(detail["command"]) or debug)
     monkeypatch.setattr(p, "_EpisodeLog", lambda *a, **kw: log)
     monkeypatch.setattr(p, "preflight", lambda *a, **kw: (True, "", {"start_pose": "evaluated_measured_walk"}))
     monkeypatch.setattr(p, "_probe_async_transport", lambda bus: {"async_capable": True})
@@ -205,7 +305,9 @@ def test_runner_holds_actual_pose_and_preserves_canonical_observations(artifact,
     monkeypatch.setattr(p, "_stream_target", stream)
     monkeypatch.setattr(p.time, "sleep", lambda seconds: None)
     result = p._run_policy_move_impl(drive, "walk", weights_path=path,
-        recover_from_present=True, vx=.08, vy=0., duration_s=3., rot60=False)
+        recover_from_present=True, vx=vx, vy=0., duration_s=3., rot60=False)
+    assert resolved_commands[0]["vx"] == vx
+    assert meta["walk_speed_min_m_s"] == .08
     assert result["held_pose"]
     if loaded:
         assert writes == []

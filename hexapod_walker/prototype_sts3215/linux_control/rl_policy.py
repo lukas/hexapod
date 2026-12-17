@@ -3383,7 +3383,8 @@ def measured_walk_entry(weights_path: Path) -> dict:
     require_robot_abs_joint_frame(meta, source=str(weights_path))
     entry = dict(meta.get("measured_walk_entry") or {})
     anchor = np.asarray(entry.get("q_anchor_deg"), dtype=float)
-    if (entry.get("version") != 1 or entry.get("mode") != "walk"
+    version = entry.get("version")
+    if (version not in (1, 2) or entry.get("mode") != "walk"
             or meta.get("architecture") != "mlp" or meta.get("obs_dim") not in (72, 75)
             or meta.get("act_dim") != N_JOINTS
             or anchor.shape != (N_JOINTS,) or not np.all(np.isfinite(anchor))):
@@ -3410,10 +3411,13 @@ def measured_walk_entry(weights_path: Path) -> dict:
         entry[key] = value
     command = entry.get("command") or {}
     vx = float(command.get("vx", float("nan")))
+    speed_ok = 0 < (abs(vx) if version == 2 else vx) <= .08
     if (command.get("duration_s") != 3.0 or command.get("vy") != 0.0
-            or not math.isfinite(vx) or not 0 < vx <= .08
-            or type(command.get("rot60")) is not bool):
-        raise ValueError("measured walk requires its evaluated forward three-second command")
+            or not math.isfinite(vx) or not speed_ok
+            or type(command.get("rot60")) is not bool
+            or (version == 2 and command["rot60"])):
+        direction = "signed, rot60=false" if version == 2 else "forward"
+        raise ValueError(f"measured walk requires its evaluated {direction} three-second command")
     for key in ("source_policy_sha256", "evaluation_sha256"):
         value = str(entry.get(key, ""))
         if len(value) != 64 or any(c not in "0123456789abcdef" for c in value):
@@ -3882,6 +3886,7 @@ def _run_policy_move_impl(drive, mode: str, *, on_progress=None,
     canon = None
     mirror = None
     selector = None
+    walk_entry = None
     if mode == "walk":
         wpath = weights_path or WALK_WEIGHTS_PATH
         policy = NumpyPolicy(wpath)
@@ -3912,8 +3917,22 @@ def _run_policy_move_impl(drive, mode: str, *, on_progress=None,
                                   f"clock obs-{walk_obs} walk policies "
                                   "without a yaw command")}
         walk_speed_min, walk_speed_max = _policy_walk_speed_band(policy)
-        vx, vy = _drive_clamp_translation(
-            vx, vy, walk_speed_min, walk_speed_max)
+        raw_entry = policy.meta.get("measured_walk_entry")
+        if (recover_from_present and isinstance(raw_entry, dict)
+                and raw_entry.get("version") == 2):
+            try:
+                walk_entry = measured_walk_entry(wpath)
+                error = _measured_walk_command_error(walk_entry, **requested_walk_command)
+                if error:
+                    raise ValueError(error)
+            except (KeyError, TypeError, ValueError, OSError) as error:
+                return {"ok": False, "error": str(error)}
+        # Only v2's exact evaluated command may run outside the trained speed
+        # band. Keep training metadata and the normal/v1 clamp unchanged; the
+        # resolved-command check below still applies before physical preflight.
+        if walk_entry is None or walk_entry["version"] != 2:
+            vx, vy = _drive_clamp_translation(
+                vx, vy, walk_speed_min, walk_speed_max)
         total_s = min(max(float(duration_s), 3.0), WALK_MAX_TOTAL_S)
         if rot60 and walk_obs == 72:
             canon = make_walk_canonicalizer(policy, cfg)
@@ -3995,13 +4014,12 @@ def _run_policy_move_impl(drive, mode: str, *, on_progress=None,
     })
 
     recovery_entry = None
-    walk_entry = None
     if recover_from_present:
         if tilt_trip_deg or extra_hold_s:
             return {"ok": False, "error": "recovery uses its evaluated tilt and duration contract"}
         try:
             if mode == "walk":
-                walk_entry = measured_walk_entry(wpath)
+                walk_entry = walk_entry or measured_walk_entry(wpath)
                 error = _measured_walk_command_error(walk_entry, **requested_walk_command)
                 if error:
                     raise ValueError(error)

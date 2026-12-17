@@ -743,7 +743,8 @@ def _policy_safety_max_delta_q_deg(policy: "NumpyPolicy", cfg: dict,
                                    policy_hz: float) -> tuple[float, bool]:
     """Policy-tick joint slew, preserving old policies under new config.
 
-    A metadata value is a trained per-policy-tick cap and wins. Without
+    A metadata value is a trained or separately evaluated per-policy-tick
+    cap and wins. Without
     metadata the artifact predates the stamp and trained under the 37.5 deg/s
     contract: that envelope, at the selected policy cadence (1.5 deg/tick at
     25 Hz, 0.75 at 50 Hz, 0.375 at 100 Hz).  ``cfg`` is accepted for the call
@@ -3238,11 +3239,14 @@ def _measured_initial_hold_error(entry: dict, source: str, goal_deg) -> str:
     return ""
 
 
-def s5_measured_stand_contract() -> dict:
-    """The one separately evaluated MLP rise contract; not a stance registry."""
+def s5_measured_stand_contract(*, max_delta_q_deg: float = .75) -> dict:
+    """The S5 rise with its original or separately evaluated half-slew profile."""
     from hexapod_core.hardware_envelope import stops_for
     from rl_move.action_decoder import joint_action_decoder_from_cfg
 
+    if (type(max_delta_q_deg) not in (int, float)
+            or max_delta_q_deg not in (.75, .375)):
+        raise ValueError("s5 measured stand requires the evaluated .75 or .375-degree slew")
     hip_min, hinge_max = stops_for("hexapod2")
     return {
         "source": "rl_move/sim/policies/ppo_goal_cw_stance50hz_rlonly_currentcap29_s5_klrollback05_acq15m.zip",
@@ -3251,7 +3255,7 @@ def s5_measured_stand_contract() -> dict:
         "joint_frame": FRAME_ROBOT_ABS, "joint_contract": JOINT_CONTRACT,
         "training_hz": 50., "control_hz": 50.,
         "bus_write_speed": 400, "bus_write_acc": 20,
-        "safety": {"max_delta_q_deg": .75, "hip_min_deg": hip_min,
+        "safety": {"max_delta_q_deg": max_delta_q_deg, "hip_min_deg": hip_min,
                    "knee_hinge_max_deg": hinge_max},
         "profile": {"stand": {"hold_s": 3., "ramp_s": 6.,
                               "target_m": .083, "total_s": 15.}},
@@ -3286,16 +3290,20 @@ def _measured_stance_box(anchor, radius: float) -> None:
 
 
 def _measured_s5_stand_entry(meta: dict, entry: dict, mode: str) -> dict:
-    expected = s5_measured_stand_contract()
+    declared = entry.get("policy_contract")
+    if not isinstance(declared, dict) or not isinstance(declared.get("safety"), dict):
+        raise ValueError("s5 measured stand requires its evaluated policy/motor contract")
+    max_dq = declared["safety"].get("max_delta_q_deg")
+    expected = s5_measured_stand_contract(max_delta_q_deg=max_dq)
     if (mode != "stand" or entry.get("mode") != "stand"
             or {key: meta.get(key) for key in expected} != expected
             or entry.get("policy_contract") != expected):
         raise ValueError("s5 measured stand differs from its evaluated source/decoder/profile/motor contract")
     # Reject an alias that would shadow the explicit safety stamp, including
     # an invalid alias that runtime would otherwise replace with a fallback.
-    raw_dq = meta.get("safety_max_delta_q_deg", meta.get("max_delta_q_deg", .75))
-    if raw_dq != .75:
-        raise ValueError("s5 measured stand requires explicit .75-degree slew")
+    raw_dq = meta.get("safety_max_delta_q_deg", meta.get("max_delta_q_deg", max_dq))
+    if type(raw_dq) not in (int, float) or raw_dq != max_dq:
+        raise ValueError("s5 measured stand slew alias differs from the evaluated contract")
     for key in ("source_policy_sha256", "evaluation_sha256"):
         value = entry.get(key)
         if (not isinstance(value, str) or len(value) != 64

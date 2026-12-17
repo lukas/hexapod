@@ -1,4 +1,4 @@
-"""The s5 measured rise admits one contract without widening GRU recovery."""
+"""S5 measured rise binds its evaluated slew without widening recovery guards."""
 import copy
 import json
 from types import SimpleNamespace
@@ -12,10 +12,10 @@ from rl_move.action_decoder import JointActionDecoder
 from rl_move.robot_state import RobotState
 
 
-@pytest.fixture
-def artifact(tmp_path, monkeypatch):
+@pytest.fixture(params=[.75, .375])
+def artifact(tmp_path, monkeypatch, request):
     monkeypatch.setenv("HEXAPOD_MODEL_FAMILY", "sts3215")
-    meta = p.s5_measured_stand_contract()
+    meta = p.s5_measured_stand_contract(max_delta_q_deg=request.param)
     entry = {"version": 2, "mode": "stand", "q_anchor_deg": [0., -50., 60.] * 6,
              "q_radius_deg": .5, "upright_imu_deg": [-1.03, -.88],
              "entry_tilt_deg": 10., "settled_tilt_deg": 10., "entry_s": .25,
@@ -36,6 +36,24 @@ def test_exact_stand_only_contract(artifact):
     assert p.measured_recovery_entry(path, "stand") == entry
     with pytest.raises(ValueError):
         p.measured_recovery_entry(path, "lower")
+
+
+@pytest.mark.parametrize("slew", [.25, .5, 1., 0., -1., True, None, float("nan")])
+def test_unevaluated_slew_is_rejected_even_with_coedited_evidence(artifact, slew):
+    path, meta, entry = artifact
+    meta["safety"]["max_delta_q_deg"] = slew
+    entry["policy_contract"]["safety"]["max_delta_q_deg"] = slew
+    path.write_text(json.dumps({"meta": meta}))
+    with pytest.raises(ValueError):
+        p.measured_recovery_entry(path, "stand")
+
+
+def test_slew_change_requires_matching_evaluation_contract(artifact):
+    path, meta, entry = artifact
+    meta["safety"]["max_delta_q_deg"] = .375 if meta["safety"]["max_delta_q_deg"] == .75 else .75
+    path.write_text(json.dumps({"meta": meta}))
+    with pytest.raises(ValueError):
+        p.measured_recovery_entry(path, "stand")
 
 
 @pytest.mark.parametrize("field,value", [
@@ -174,6 +192,7 @@ def test_runner_has_no_reentry_or_early_handoff_and_retains_final_target(artifac
     assert len(streams) == len(nominals) == 750
     assert all(np.allclose(q, q0) for q in nominals)
     assert np.allclose(writes, [entry["q_anchor_deg"]])
-    assert np.max([np.max(np.abs(b - a)) for a, b in streams]) <= np.radians(.75) + 1e-12
+    cap = meta["safety"]["max_delta_q_deg"]
+    assert np.max([np.max(np.abs(b - a)) for a, b in streams]) <= np.radians(cap) + 1e-12
     assert np.allclose(est.commanded, streams[-1][1])
     assert result["transport"] == "direct" and result["bus_write_hz"] == 50.

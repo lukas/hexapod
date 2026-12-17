@@ -802,6 +802,35 @@ def test_request_reply_stream_preserves_hold_with_realistic_buffer_accounting():
         assert bus.acknowledged_hold() == proof
 
 
+def test_contact_gap_expires_provenance_before_firmware_autolimp(monkeypatch):
+    from pathlib import Path
+    import re
+    firmware = Path(__file__).resolve().parents[1] / "firmware/feetech_bridge/feetech_bridge.ino"
+    limp_ms = int(re.search(r"HOST_LIMP_MS\s*=\s*(\d+)", firmware.read_text()).group(1))
+    assert mcu_feetech_bus.HOLD_PROVENANCE_MAX_IDLE_S * 1000 < limp_ms
+    now = [100.]
+    monkeypatch.setattr(mcu_feetech_bus.time, "monotonic", lambda: now[0])
+    bus = _supported_bus(b"OK 2048\n")
+    now[0] += limp_ms / 1000 + 1
+    bus._transact("RP 3")  # fresh health/contact cannot restore old torque proof
+    assert bus.acknowledged_hold() is None
+
+
+def test_missing_servo_or_autolimp_notice_invalidates_loaded_support():
+    payload = _fw_snapshot_payload(
+        1, 1, 1, (0, 0, 16384, 0, 0, 0, 0),
+        [(sid, int(sid != 3), 2048, 0) for sid in range(2, 20)])
+    bus = _supported_bus(_fw_bin_reply("s", 18, payload))
+    assert bus.read_snapshot() is not None
+    assert bus.acknowledged_hold() is None
+    healthy = _fw_snapshot_payload(
+        1, 1, 1, (0, 0, 16384, 0, 0, 0, 0),
+        [(sid, 1, 2048, 0) for sid in range(2, 20)])
+    bus = _supported_bus(b"AUTOLIMP host silent\n" + _fw_bin_reply("s", 18, healthy))
+    assert bus.read_snapshot() is not None
+    assert bus.acknowledged_hold() is None
+
+
 @pytest.mark.parametrize("proto", [1, 2])
 def test_step_goal_ack_tracks_both_protocols_and_forgets_rejected_tick(proto):
     imu = (0, 0, 16384, 0, 0, 0, 0)

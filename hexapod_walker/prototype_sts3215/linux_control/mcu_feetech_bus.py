@@ -89,6 +89,9 @@ MCU_SERIAL_READ_TIMEOUT = float(os.environ.get(
 HELLO_TOKEN = "HELLO feetech_bridge"
 COMM_SUCCESS = 0
 COMM_FAIL = 1
+# Expire command provenance before the bridge's 30-second host-loss limp.
+# This is passive session bookkeeping, not a new acquisition or motion guard.
+HOLD_PROVENANCE_MAX_IDLE_S = 25.0
 
 
 class McuBridgeError(RuntimeError):
@@ -805,15 +808,22 @@ class McuFeetechBus:
         self._held_trims = None
         self._held_revision = getattr(self, "_held_revision", 0) + 1
 
+    def _expire_hold_contact(self) -> None:
+        last = getattr(self, "_held_contact_mono", None)
+        if last is not None and time.monotonic() - last >= HOLD_PROVENANCE_MAX_IDLE_S:
+            self._invalidate_hold()
+
     @contextmanager
     def _acknowledgement(self, command):
         """Called under the serial lock, including every exceptional exit."""
+        self._expire_hold_contact()
         acknowledged = [False]
         try:
             yield acknowledged
         finally:
             if acknowledged[0]:
                 self._remember_acknowledged_command(command)
+                self._held_contact_mono = time.monotonic()
             else:
                 self._invalidate_hold()
 
@@ -870,6 +880,7 @@ class McuFeetechBus:
         """
         require_bus_available(self)
         with self._lock:
+            self._expire_hold_contact()
             if (set(getattr(self, "_held_counts", {})) != set(SERVO_IDS)
                     or getattr(self, "_held_torque", set()) != set(SERVO_IDS)
                     or getattr(self, "_held_trims", None) != tuple(self.trims)):
@@ -1129,6 +1140,9 @@ class McuFeetechBus:
                     continue
                 if b[0] == 0xA5:
                     break
+                # Includes AUTOLIMP, boot HELLO and serial framing garbage.
+                # A later valid snapshot does not re-certify torque/goals.
+                self._invalidate_hold()
                 if len(pre_a5) < 96:
                     pre_a5.extend(b[:96 - len(pre_a5)])
                 # drain a possible ASCII line
@@ -1324,6 +1338,10 @@ class McuFeetechBus:
             out[fb["joint"]] = fb
         # Servo boundary: raw hinge-frame knees -> robot_abs (None without hip)
         out = raw_feedback_to_robot_feedback(out, self.trims)
+        expected = set(SERVO_IDS if ids is None else ids) & set(SERVO_IDS)
+        if not expected.issubset({fb["id"] for fb in out.values()}):
+            with self._lock:
+                self._invalidate_hold()  # a missing servo may have lost power
         for fb in out.values():
             self._fb_cache[fb["id"]] = fb
             if fb.get("deg") is not None:
@@ -1587,6 +1605,9 @@ class McuFeetechBus:
         # Servo boundary: raw hinge-frame knees -> robot_abs; a knee whose hip
         # is missing from this same reply stays unknown (not in pos_deg).
         pos_deg = raw_positions_to_robot_degrees(raw_pos, self.trims)
+        if len(pos_deg) != N_JOINTS:
+            with self._lock:
+                self._invalidate_hold()
         speed_deg_s = raw_speeds_to_robot_speeds(raw_speed)
         self._pos_cache = dict(pos_deg)
         self._pos_cache_mono = time.monotonic()

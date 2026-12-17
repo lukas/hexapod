@@ -76,7 +76,9 @@ class MeasureApi:
         hdr = ["t_unix", "live"]
         for j in range(N_JOINTS):
             hdr += [f"q{j}_deg", f"cur{j}_a", f"temp{j}_c"]
-        t_end = time.monotonic() + seconds
+        t_start = time.monotonic()
+        t_end = t_start + seconds
+        stop_reason = "duration"
         with servo_csv.open("w", newline="") as fs, \
                 imu_csv.open("w", newline="") as fi:
             ws = _csv.writer(fs)
@@ -90,8 +92,10 @@ class MeasureApi:
                          "body_roll_deg", "body_pitch_deg"])
             while time.monotonic() < t_end:
                 if self._demo_abort.is_set():
+                    stop_reason = "aborted"
                     break
                 if stop_early is not None and stop_early():
+                    stop_reason = "stop_early"
                     break
                 t0 = time.monotonic()
                 fb = sample_feedback() if sample_feedback is not None else self.rl_feedback()
@@ -129,11 +133,13 @@ class MeasureApi:
                             agg["max_abs_roll_deg"], abs(float(roll)))
                         agg["max_abs_pitch_deg"] = max(
                             agg["max_abs_pitch_deg"], abs(float(pitch)))
-                        # per-axis is meaningless under a rotated IMU mount;
-                        # gate on total-tilt magnitude (rotation-invariant).
+                        # Sensor-frame tilt magnitude is approximately
+                        # azimuth-independent near level; it is not a
+                        # verified chassis orientation or landing detector.
                         tilt_mag = (float(roll) ** 2 + float(pitch) ** 2) ** 0.5
                         if tilt_mag > self.MEAS_TILT_STOP_DEG:
                             agg["tilt_alert"] = True
+                            stop_reason = "tilt_alert"
                             break
                 time.sleep(max(0.0, self.MEAS_POLL_S
                                - (time.monotonic() - t0)))
@@ -145,6 +151,10 @@ class MeasureApi:
             for j in range(N_JOINTS)]
         agg["max_abs_roll_deg"] = round(agg["max_abs_roll_deg"], 1)
         agg["max_abs_pitch_deg"] = round(agg["max_abs_pitch_deg"], 1)
+        if stop_reason == "duration" and not agg["samples"]:
+            stop_reason = "no_valid_samples"
+        agg.update(elapsed_s=round(time.monotonic() - t_start, 3),
+                   stop_reason=stop_reason, completed=stop_reason == "duration")
         return agg
 
     def measure_walk(self, *, vx_mm: float = 30.0, vy_mm: float = 0.0,
@@ -379,12 +389,15 @@ class MeasureApi:
                 if gen != self._demo_gen:
                     return
                 out = self._meas_finalize(rec)
+                if not agg["completed"]:
+                    out.update(ok=False, error=f"hold measurement ended: {agg['stop_reason']}")
                 with self._lock:
                     self._cal_result = out
                     self._demo_status = (
                         f"{label} hold: bus mean "
                         f"{agg['bus_a_mean'] or '?'} A over "
-                        f"{agg['samples']} samples — saved")
+                        f"{agg['samples']} samples in {agg['elapsed_s']:.1f}s "
+                        f"({agg['stop_reason']}) — saved")
                     self._cal_progress = {"msg": self._demo_status}
             except Exception as e:
                 if gen != self._demo_gen:

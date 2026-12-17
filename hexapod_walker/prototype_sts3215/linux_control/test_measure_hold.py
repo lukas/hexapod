@@ -12,7 +12,7 @@ import rl_policy
 
 
 def _run(monkeypatch, *, loaded=False, stale=False, fail_write=False,
-         sample_fault="", armed=False):
+         sample_fault="", armed=False, completed=True):
     events, writes, enables = [], [], []
     measured = np.radians([0., 10., 80.] * 6)
     loaded_goal = np.radians([0., 12., 82.] * 6)
@@ -89,7 +89,9 @@ def _run(monkeypatch, *, loaded=False, stale=False, fail_write=False,
         assert seconds == 5.
         sample_feedback()
         sample_feedback()
-        return {"bus_a_mean": .1, "samples": 2}
+        return {"bus_a_mean": .1, "samples": 2, "completed": completed,
+                "elapsed_s": 5. if completed else .1,
+                "stop_reason": "duration" if completed else "tilt_alert"}
     api._meas_telemetry = telemetry
     api._meas_finalize = lambda rec: {"ok": True, "record": rec}
     monkeypatch.setattr(rl_policy, "RobotStateEstimator", Estimator)
@@ -139,3 +141,62 @@ def test_measurement_acquisition_failure_keeps_loaded_support(monkeypatch, fault
     assert writes == [] and enables == []
     assert "feedback" not in events  # an old cache is never recorded as a fresh sample
     assert api.drive.armed and api.drive.mode == "idle"
+
+
+def test_early_measurement_stop_is_saved_but_not_reported_as_completed(monkeypatch):
+    api, _, _, writes, enables, _ = _run(monkeypatch, loaded=True, completed=False)
+    assert not api._cal_result["ok"]
+    assert api._cal_result["record"]["completed"] is False
+    assert api._cal_result["record"]["elapsed_s"] == .1
+    assert "tilt_alert" in api._cal_result["error"]
+    assert writes == [] and enables == [] and api.drive.armed
+
+
+@pytest.mark.parametrize("ending", ["duration", "aborted", "tilt_alert", "no_valid_samples"])
+def test_telemetry_duration_and_stop_reason_use_sensor_tilt_not_old_body_calibration(tmp_path, monkeypatch, ending):
+    class Clock:
+        t = 0.
+        def monotonic(self): return self.t
+        def sleep(self, seconds): self.t += seconds
+    clock = Clock()
+    monkeypatch.setattr(measure, "time", clock)
+    api = MeasureApi()
+    api._demo_abort = threading.Event()
+    if ending == "aborted": api._demo_abort.set()
+    api._meas_dir = lambda: tmp_path
+    api.MEAS_POLL_S = .3
+    api.MEAS_TILT_STOP_DEG = 30.
+    api.rl_feedback = lambda: {
+        "ok": ending != "no_valid_samples", "t_unix": 1000. + clock.t, "live": 18,
+        "joints": [{"deg": 10., "cur_a": .1, "temp_c": 29.} for _ in range(18)],
+        "roll_deg": 31. if ending == "tilt_alert" else 2., "pitch_deg": -2.,
+        "body_roll_deg": 80., "body_pitch_deg": 80., "body_frame_calibrated": True}
+    result = api._meas_telemetry("test", 1.)
+    assert result["stop_reason"] == ending
+    assert result["completed"] is (ending == "duration")
+    assert (result["elapsed_s"] >= 1.) is (ending in ("duration", "no_valid_samples"))
+    assert result["tilt_alert"] is (ending == "tilt_alert")
+
+
+def test_armed_idle_after_measurement_only_reads_without_rebasing_targets(monkeypatch):
+    import drive_controller as controller
+    reads = []
+    class OneTick:
+        checks = 0
+        def is_set(self):
+            self.checks += 1
+            return self.checks > 1
+        def wait(self, seconds): pass
+    def forbidden(*args, **kwargs):
+        raise AssertionError("idle changed a held target")
+    drive = SimpleNamespace(
+        mode="idle", armed=True, _lock=threading.Lock(), _stop=OneTick(),
+        _loop_ticks=0, _loop_overruns=0, _settle_until=None, _hold_snapshots=0,
+        _last_pose=[30.] * 18, _write_pose=forbidden, _hold_here=forbidden,
+        bus=SimpleNamespace(_telemetry_sink=object(), read_snapshot=lambda: reads.append(True)))
+    drive._sample_hold_snapshot = lambda: controller.DriveController._sample_hold_snapshot(drive)
+    monkeypatch.setattr(controller, "SCRIPTED_SNAPSHOT_WRITES", True)
+    monkeypatch.setattr(controller, "HOLD_SNAPSHOT_EVERY", 1)
+    controller.DriveController._loop(drive)
+    assert reads == [True]
+    assert drive._last_pose == [30.] * 18

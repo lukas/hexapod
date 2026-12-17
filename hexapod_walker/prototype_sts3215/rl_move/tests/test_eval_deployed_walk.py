@@ -17,7 +17,40 @@ def test_initial_model_attitude_requires_explicit_finite_provenance():
 from rl_move.action_decoder import joint_action_decoder_from_cfg
 from rl_move.config import load_config
 from rl_move.sim.eval_deployed_walk import (
-    deployed_walk_config, motion_metrics, require_deployed_observations)
+    deployed_walk_config, initial_motor_goal, motion_metrics,
+    require_deployed_observations, seed_initial_motor_target)
+
+
+@pytest.mark.parametrize("record", [{}, {"source": "drive.armed", "goal_deg": [0.] * 18},
+    {"source": "measured_preload", "goal_deg": [0.] * 17},
+    {"source": "mcu_acknowledged_commands", "goal_deg": [np.nan] * 18}])
+def test_motor_seed_cannot_be_inferred_from_unverified_state(record):
+    with pytest.raises(ValueError, match="initial_hold"):
+        initial_motor_goal(record)
+
+
+def test_motor_seed_preserves_measured_pose_and_observation_reference(monkeypatch):
+    from hexapod_core.joint_frame import robot_abs_rad_to_mujoco_rel_rad
+    from rl_move.sim.servo_model import SimServoParams
+    from rl_move.sim.walk_task import SimHexapodJointWalkEnv
+    monkeypatch.setenv("HEXAPOD_MODEL_SOURCE", "mesh_mjx")
+    cfg = _config()
+    env = SimHexapodJointWalkEnv(cfg=cfg, params=SimServoParams.from_cfg(cfg),
+                               randomize=False, episode_seconds=5., seed=0)
+    try:
+        env.reset(seed=0)
+        physical = env.data.qpos.copy()
+        reference = env._observation_q_nom().copy()
+        goal = initial_motor_goal({"source": "mcu_acknowledged_commands",
+                                   "goal_deg": [0., 22., 102.] * 6})
+        seed_initial_motor_target(env, goal)
+        np.testing.assert_array_equal(env.data.qpos, physical)
+        np.testing.assert_array_equal(env._observation_q_nom(), reference)
+        np.testing.assert_array_equal(env._cmd, goal)
+        np.testing.assert_array_equal(env.safety._last_safe, goal)
+        np.testing.assert_allclose(env.data.ctrl[env._pos_act], robot_abs_rad_to_mujoco_rel_rad(goal))
+    finally:
+        env.close()
 
 
 def _config():

@@ -108,11 +108,30 @@ def initial_model_attitude(body_roll_deg: float, body_pitch_deg: float,
                            "provenance": str(provenance).strip()}
 
 
+def initial_motor_goal(initial_hold: dict) -> np.ndarray:
+    """Accept an explicit preflight goal record, never infer it from encoders."""
+    q = np.asarray(initial_hold.get("goal_deg"), dtype=float)
+    if (initial_hold.get("source") not in ("measured_preload", "mcu_acknowledged_commands")
+            or q.shape != (18,) or not np.all(np.isfinite(q))):
+        raise ValueError("initial_hold needs an explicit source and 18 finite goal_deg values")
+    return np.deg2rad(q)
+
+
+def seed_initial_motor_target(env, q_goal: np.ndarray) -> None:
+    """Set command history/profile/actuators/slew, preserving physical qpos."""
+    q_goal = np.asarray(q_goal, dtype=float)
+    qm_goal = robot_abs_rad_to_mujoco_rel_rad(q_goal)
+    env._cmd = q_goal.copy()
+    env._profile.reset(qm_goal)
+    env.data.ctrl[env._pos_act] = qm_goal
+    env.safety.set_nominal(q_goal)
+
+
 def run_probe(policy_path: Path, training: dict, runtime: dict, feedback: dict,
               *, write_hz: float, snapshot_hz: float, duration_s: float,
               vx: float, vy: float, rot60: bool, compare: bool, out: Path,
               body_roll_deg: float, body_pitch_deg: float,
-              attitude_source: str) -> dict:
+              attitude_source: str, initial_hold: dict) -> dict:
     import mujoco
     from linux_control.rl_policy import _walk_vel_ref
     from rl_move.np_policy import load_np_policy
@@ -127,6 +146,7 @@ def run_probe(policy_path: Path, training: dict, runtime: dict, feedback: dict,
     cfg = deployed_walk_config(training, runtime, model.meta,
                                write_hz=write_hz, snapshot_hz=snapshot_hz)
     rp, attitude = initial_model_attitude(body_roll_deg, body_pitch_deg, attitude_source)
+    q_goal = initial_motor_goal(initial_hold)
     q = np.deg2rad([j["deg"] for j in feedback["joints"]])
     if q.shape != (18,) or not np.all(np.isfinite(np.r_[q, rp])):
         raise ValueError("initial pose requires 18 finite joints and finite body attitude")
@@ -135,12 +155,13 @@ def run_probe(policy_path: Path, training: dict, runtime: dict, feedback: dict,
     report = {"policy_sha256": hashlib.sha256(policy_path.read_bytes()).hexdigest(),
               "config": cfg, "initial_feedback": feedback,
               "initial_model_attitude": attitude,
+              "initial_hold": initial_hold,
               "observation_joint_reference": {
                   "mode": "walk_start",
                   "source": "hexapod_core.joint_frame.walk_start_pose_degrees",
                   "q_nom_deg": list(walk_start_pose_degrees()),
-                  "slew_seed": "measured_initial_pose",
-                  "initial_slew_seed_deg": np.rad2deg(q).tolist()},
+                  "slew_seed": initial_hold["source"],
+                  "initial_slew_seed_deg": np.rad2deg(q_goal).tolist()},
               "command": {"vx": vx, "vy": vy, "duration_s": duration_s, "rot60": rot60},
               "hardware_equivalence_claimed": False,
               "limitations": ["Initial height inferred from lowest collision geometry.",
@@ -172,18 +193,16 @@ def run_probe(policy_path: Path, training: dict, runtime: dict, feedback: dict,
             env.data.qpos[2] += .0005 - lowest_collidable_z(env.model, env.data)
             env.data.qvel[:] = 0.
             env.data.ctrl[:] = 0.
-            env.data.ctrl[env._pos_act] = qm
+            seed_initial_motor_target(env, q_goal)
             mujoco.mj_forward(env.model, env.data)
             env._q_nom = np.deg2rad(walk_start_pose_degrees())
-            env._cmd = q.copy()
-            env._profile.reset(qm)
             env._prev_action[:] = env._prev_prev_action[:] = 0.
             env._step_i = 0
             for i in range(len(env._goal_traj.vx)):
                 env._goal_traj.vx[i], env._goal_traj.vy[i] = _walk_vel_ref(i*env.dt, duration_s, vx, vy)
             env._goal_traj.height[:] = env._goal_traj.roll[:] = env._goal_traj.pitch[:] = 0.
             obs, _ = env._reset_finalize()
-            env.safety.set_nominal(q)  # observation nominal and actual slew seed differ
+            env.safety.set_nominal(q_goal)  # reset_finalize rebases safety, not motor state
             env._act_to_q = lambda a: (decoder.decode(a), True, "")
             model.reset()
             adapter = SimpleNamespace(predict=lambda o, deterministic=True: (model.act(o), None))
@@ -213,7 +232,7 @@ def run_probe(policy_path: Path, training: dict, runtime: dict, feedback: dict,
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    for key in ("policy", "training-config", "runtime-config", "feedback", "out"):
+    for key in ("policy", "training-config", "runtime-config", "feedback", "initial-hold", "out"):
         parser.add_argument("--" + key, type=Path, required=True)
     parser.add_argument("--write-hz", type=float, required=True)
     parser.add_argument("--snapshot-hz", type=float, required=True)
@@ -226,13 +245,15 @@ def main() -> None:
     parser.add_argument("--rot60", action="store_true")
     parser.add_argument("--compare", action="store_true")
     args = parser.parse_args()
+    hold_record = json.loads(args.initial_hold.read_text())
+    hold_record = hold_record.get("initial_hold", hold_record)
     report = run_probe(args.policy, json.loads(args.training_config.read_text()),
                        json.loads(args.runtime_config.read_text()), json.loads(args.feedback.read_text()),
                        write_hz=args.write_hz, snapshot_hz=args.snapshot_hz,
                        duration_s=args.duration_s, vx=args.vx, vy=args.vy,
                        rot60=args.rot60, compare=args.compare, out=args.out,
                        body_roll_deg=args.body_roll_deg, body_pitch_deg=args.body_pitch_deg,
-                       attitude_source=args.attitude_source)
+                       attitude_source=args.attitude_source, initial_hold=hold_record)
     print(json.dumps(report["cases"], indent=2))
 
 

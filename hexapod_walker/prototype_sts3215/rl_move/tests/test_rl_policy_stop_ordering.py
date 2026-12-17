@@ -2,6 +2,7 @@ from types import SimpleNamespace
 import threading
 
 import numpy as np
+import pytest
 
 
 import rl_policy
@@ -53,6 +54,7 @@ class _Drive:
         self._lock = threading.Lock()
         self.armed = False
         self.status = ""
+        self.gait = SimpleNamespace(stop=lambda: order.append("gait_stop"))
 
     def _torque_all(self, enabled):
         self.order.append(f"torque:{enabled}")
@@ -125,6 +127,54 @@ def _robot_state(*, bus_ok=True):
         imu_ok=True,
         timing={"source": "stop_ordering_fault_matrix"},
     )
+
+
+@pytest.mark.parametrize("armed", [False, True])
+def test_arm_preloads_fresh_present_goals_before_enable(monkeypatch, armed):
+    order = []
+    bus = _Bus(order)
+    drive = _Drive(order)
+    drive.armed = armed
+    state = _state(timestamp=10.0)
+    est = _Estimator(order, [state])
+    monkeypatch.setattr(rl_policy.time, "monotonic", lambda: 10.01)
+    result = rl_policy._arm_present_pose(
+        bus, drive, est, write_speed=2000, write_acc=80,
+        abort_check=lambda: False, status="test armed")
+    assert result is state
+    assert order == ["gait_stop", "sample", "write", "set_commanded", "torque:True"]
+    np.testing.assert_allclose(bus.commands[0][0], state.joint_position * rl_policy.RAD2DEG)
+    assert drive.armed is True
+    assert drive.status == "test armed"
+
+
+@pytest.mark.parametrize("fault", ["incomplete", "stale", "invalid_pose", "outside_limit", "write"])
+def test_arm_refuses_without_replaying_stale_goal(monkeypatch, fault):
+    order = []
+    bus = _Bus(order, fail_write=fault == "write")
+    drive = _Drive(order)
+    state = _state(timestamp=10.0, complete=fault != "incomplete",
+                   pos_age_ms=500.0 if fault == "stale" else 1.0)
+    if fault == "invalid_pose":
+        state.joint_position[4] = np.nan
+    if fault == "outside_limit":
+        state.joint_position[0] = 90.0 / rl_policy.RAD2DEG
+    est = _Estimator(order, [state])
+    monkeypatch.setattr(rl_policy.time, "monotonic", lambda: 10.01)
+    with pytest.raises((RuntimeError, ValueError)):
+        rl_policy._arm_present_pose(
+            bus, drive, est, write_speed=2000, write_acc=80,
+            abort_check=lambda: False, status="test armed")
+    assert not any(item.startswith("torque:") for item in order)
+    assert not drive.armed
+    assert bus.commands == []
+
+
+def test_torque_limit_setup_does_not_enable_old_goals():
+    calls = []
+    bus = SimpleNamespace(enable_all_torque=lambda enabled: calls.append(enabled))
+    rl_policy._set_weight_bearing_torque(bus)
+    assert calls == []
 
 
 def _run(monkeypatch, states, *, fail_write=False,
@@ -479,6 +529,8 @@ def _run_drive_stop_harness(monkeypatch, *, fault, hold_result):
     monkeypatch.setattr(rl_policy, "_EpisodeLog", _SessionLog)
     monkeypatch.setattr(rl_policy, "_set_weight_bearing_torque",
                         lambda _bus: None)
+    monkeypatch.setattr(rl_policy, "_arm_present_pose",
+                        lambda *_args, **_kwargs: None)
     monkeypatch.setattr(
         rl_policy, "preflight",
         lambda *_args, **_kwargs: (

@@ -241,6 +241,8 @@ def test_persistent_drive_uses_combined_snapshot_every_policy_tick(
     monkeypatch.setattr(rl_policy, "_probe_async_transport",
                         lambda _bus: {"async_capable": True})
     monkeypatch.setattr(rl_policy, "_set_weight_bearing_torque", lambda _bus: None)
+    monkeypatch.setattr(rl_policy, "_arm_present_pose",
+                        lambda *_args, **_kwargs: None)
     monkeypatch.setattr(rl_policy, "_refresh_verified_start_pose",
                         lambda _bus, est, *_a, **_kw: (
                             est.update(want_full_feedback=True), {}, ""))
@@ -1761,6 +1763,8 @@ def test_drive_joint_hold_trips_current_at_fresh_feedback_cadence(monkeypatch):
     monkeypatch.setattr(rl_policy, "_EpisodeLog", _NoopLog)
     monkeypatch.setattr(rl_policy, "_set_weight_bearing_torque",
                         lambda _bus: None)
+    monkeypatch.setattr(rl_policy, "_arm_present_pose",
+                        lambda *_args, **_kwargs: None)
     monkeypatch.setattr(
         rl_policy, "preflight",
         lambda *_args, **_kwargs: (
@@ -1960,7 +1964,7 @@ class _MetadataSnapshotEstimator:
 
 
 def _run_direct_pending_policy_harness(monkeypatch, snapshots, *,
-                                       abort_after_steps):
+                                       abort_after_steps, mode="walk"):
     """Run the real outer policy loop against a sequenced in-memory bus."""
     cfg = {
         "control": {"hz": 25, "inner_hz": 100},
@@ -1977,11 +1981,13 @@ def _run_direct_pending_policy_harness(monkeypatch, snapshots, *,
     class _RecordingPolicy:
         meta = {
             "name": "direct-pending-test",
-            "obs_dim": 74,
+            "obs_dim": 74 if mode == "walk" else 68,
             "training_hz": 25,
             "phase_hz": 1.0,
             "joint_frame": rl_policy.FRAME_ROBOT_ABS,
             "joint_contract": rl_policy.JOINT_CONTRACT,
+            "profile": {"lower": {"hold_s": 0.0, "ramp_s": 0.04,
+                                    "target_m": -0.04, "total_s": 0.04}},
         }
 
         def __init__(self):
@@ -2081,7 +2087,7 @@ def _run_direct_pending_policy_harness(monkeypatch, snapshots, *,
         dry_run=False,
         _lock=threading.RLock(),
         gait=SimpleNamespace(stop=lambda: None),
-        _torque_all=lambda _enabled: None,
+        _torque_all=bus.torque.append,
         armed=False,
         mode="idle",
         status="idle",
@@ -2095,6 +2101,8 @@ def _run_direct_pending_policy_harness(monkeypatch, snapshots, *,
     monkeypatch.setattr(rl_policy, "_EpisodeLog", _Log)
     monkeypatch.setattr(rl_policy, "_set_weight_bearing_torque",
                         lambda _bus: None)
+    monkeypatch.setattr(rl_policy, "_arm_present_pose",
+                        lambda *_args, **_kwargs: None)
     monkeypatch.setattr(
         rl_policy, "preflight",
         lambda *_args, **_kwargs: (
@@ -2121,7 +2129,7 @@ def _run_direct_pending_policy_harness(monkeypatch, snapshots, *,
     monkeypatch.setattr(rl_policy.time, "sleep", lambda _seconds: None)
 
     result = rl_policy._run_policy_move_impl(  # noqa: SLF001
-        drive, "walk", duration_s=3.0, rot60=False,
+        drive, mode, duration_s=3.0, rot60=False,
         abort_check=lambda: bus.steps >= abort_after_steps,
     )
     return SimpleNamespace(
@@ -2131,6 +2139,17 @@ def _run_direct_pending_policy_harness(monkeypatch, snapshots, *,
         debug=debug_instances[0],
         log=log_instances[0],
     )
+
+
+def test_successful_learned_lower_holds_until_landing_is_observed(monkeypatch):
+    run = _run_direct_pending_policy_harness(
+        monkeypatch, [_snapshot(i) for i in range(4)],
+        abort_after_steps=10_000, mode="lower")
+    assert run.result["ok"] is True
+    assert run.result["held_pose"] is True
+    assert run.result["limped"] is False
+    assert run.result["landing_unverified"] is True
+    assert False not in run.bus.torque
 
 
 def test_direct_stream_returns_pending_at_first_repeated_snapshot():

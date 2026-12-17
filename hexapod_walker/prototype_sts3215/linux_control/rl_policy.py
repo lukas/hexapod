@@ -2115,7 +2115,7 @@ def _stream_target_async(bus, sampler: _AsyncSnapshotSampler,
 
 
 def _set_weight_bearing_torque(bus) -> None:
-    """Best-effort full torque limit + torque-enable for RL body support."""
+    """Best-effort full torque limit; enabling belongs after the hold write."""
     if bus is None:
         return
     from hexapod_core.joint_frame import servo_id as _sid_for_joint
@@ -2128,10 +2128,60 @@ def _set_weight_bearing_torque(bus) -> None:
                     RL_HOLD_TORQUE_LIMIT)
             except Exception:
                 pass
-    try:
-        bus.enable_all_torque(True)
-    except Exception:
-        pass
+
+
+def _arm_present_pose(bus, drive, est, *, write_speed: int,
+                      write_acc: int, abort_check, status: str):
+    """Replace stale goals before enabling, without dropping existing support."""
+    from motor_setup.feetech_bus import robot_pose_to_raw_degrees
+
+    with drive._lock:
+        drive.gait.stop()
+        if abort_check():
+            raise RuntimeError("aborted before arm")
+        _set_weight_bearing_torque(bus)
+        state = est.update(want_full_feedback=True)
+        if (state is None or not state.bus_ok or not state.imu_ok
+                or not _AsyncSnapshotSampler._source_full_feedback_complete(state)
+                or not (state.timing or {}).get("feedback_sample_fresh")):
+            raise RuntimeError(
+                "arm requires fresh complete position, IMU and servo feedback")
+        source_age_s = 0.0
+        for key in ("pos_age_ms", "imu_age_ms"):
+            age_ms = float((state.timing or {}).get(key, float("inf")))
+            if (not math.isfinite(age_ms)
+                    or not 0 <= age_ms <= DRIVE_ASYNC_STATE_MAX_AGE_S * 1000):
+                raise RuntimeError(f"arm requires fresh {key}")
+            source_age_s = max(source_age_s, age_ms / 1000.0)
+        q = np.asarray(state.joint_position, dtype=float)
+        if q.shape != (N_JOINTS,) or not np.all(np.isfinite(q)):
+            raise RuntimeError("arm requires all 18 finite measured joint positions")
+        degrees = (q * RAD2DEG).tolist()
+        # Validate the same servo boundary used by write_all. A measured pose
+        # outside it must be refused, never clipped into a different pose.
+        robot_pose_to_raw_degrees(degrees, getattr(bus, "trims", None))
+        host_age_s = time.monotonic() - float(state.timestamp)
+        if (not math.isfinite(host_age_s) or host_age_s < 0
+                or host_age_s + source_age_s > DRIVE_ASYNC_STATE_MAX_AGE_S):
+            raise RuntimeError("arm position sample is stale")
+        if abort_check():
+            raise RuntimeError("aborted before arm")
+        bus.write_all(degrees, speed=write_speed, acc=write_acc)
+        est.set_commanded(q)
+        if abort_check():
+            raise RuntimeError("aborted before torque enable")
+        if (time.monotonic() - float(state.timestamp) + source_age_s
+                > DRIVE_ASYNC_STATE_MAX_AGE_S):
+            raise RuntimeError(
+                "arm hold write completed after the position sample expired")
+        # TA1 changes only TorqueEnable, not GoalPosition. Never send it until
+        # the measured-position write succeeds; never send TA0 to a supported
+        # robot just to re-arm it. This also handles a stale drive.armed flag.
+        drive._torque_all(True)
+        drive.armed = True
+        drive.mode = "demo"
+        drive.status = status
+        return state
 
 
 PREFLIGHT_MAX_TILT_DEG = 12.0
@@ -3656,23 +3706,15 @@ def _run_policy_move_impl(drive, mode: str, *, on_progress=None,
         # the public wrapper so the API records torque_state=unverified.
         _confirmed_limp(drive)
 
-    # --- arm: torque on, hold the PRESENT pose (never yank) ---
-    with drive._lock:
-        drive.mode = "demo"
-        try:
-            drive.gait.stop()
-        except Exception:
-            pass
-        # The cached DriveController.armed flag can survive a UI stop or
-        # controller restart while the servo torque state is actually off.
-        # Force a fresh torque-enable before RL takes ownership; otherwise
-        # the runner can log "hold" while the body physically sags.
-        _set_weight_bearing_torque(bus)
-        drive._torque_all(True)
-        drive.armed = True
-        drive.status = "rl policy armed"
-
     est = RobotStateEstimator(bus, cfg)
+    try:
+        _arm_present_pose(
+            bus, drive, est, write_speed=write_speed, write_acc=write_acc,
+            abort_check=abort_check, status="rl policy armed")
+    except Exception as e:
+        return _finish_debug(debug, {
+            "ok": False, "error": f"arm refused: {e}",
+            "limped": False, "preflight": details})
     safety = SafetyLayer(cfg)
     max_dq_deg, max_dq_explicit = _apply_policy_safety_timing(
         safety, policy, cfg, timing)
@@ -4309,9 +4351,9 @@ def _run_policy_move_impl(drive, mode: str, *, on_progress=None,
         result["ticks"] = n_ticks
 
     if result.get("ok") and mode == "lower":
-        # Finished on the belly: go limp, that's the safe rest state.
-        limp()
-        result["limped"] = True
+        # A policy timer does not prove belly contact. Preserve support until
+        # the supervised caller has actually observed a supported landing.
+        result.update(held_pose=True, limped=False, landing_unverified=True)
     if mode == "walk":
         # Walk ends holding the final stance (torque on) after the
         # decel ramp — the operator decides what happens next.
@@ -4925,21 +4967,15 @@ def _run_drive_session_impl(drive, cmd: DriveCommand, *, on_progress=None,
         # the public wrapper so the API records torque_state=unverified.
         _confirmed_limp(drive)
 
-    with drive._lock:
-        drive.mode = "demo"
-        try:
-            drive.gait.stop()
-        except Exception:
-            pass
-        # Do not trust the cached armed flag here. A stale True with actual
-        # torque disabled lets joint-hold command start pose at ~0A, which
-        # looks like a slow/drop fall when Start Driving is pressed.
-        _set_weight_bearing_torque(bus)
-        drive._torque_all(True)
-        drive.armed = True
-        drive.status = "rl drive armed"
-
     est = RobotStateEstimator(bus, cfg)
+    try:
+        _arm_present_pose(
+            bus, drive, est, write_speed=write_speed, write_acc=write_acc,
+            abort_check=abort_check, status="rl drive armed")
+    except Exception as e:
+        return _finish_debug(debug, {
+            "ok": False, "error": f"arm refused: {e}",
+            "limped": False, "preflight": details})
     safety = SafetyLayer(cfg)
     max_dq_deg, max_dq_explicit = _apply_policy_safety_timing(
         safety, walk_policy, cfg, timing)

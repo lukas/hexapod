@@ -28,6 +28,9 @@ def init_reward_bookkeeping(env):
         value = float(cfg_get(env.cfg, "reward", name, default=0.0))
         if not math.isfinite(value) or value < 0.0:
             raise ValueError(f"reward.{name} must be finite and nonnegative")
+    if cfg_get(env.cfg, "reward", "walk_leg_swing_gap_aggregation",
+               default="max") not in ("max", "mean"):
+        raise ValueError("reward.walk_leg_swing_gap_aggregation must be max or mean")
     # Swing-bonus bookkeeping (see step()): per-foot contact state
     # and world XY at the moment of liftoff.
     env._pad_bids = [env.model.body(f"L{i}_pad").id

@@ -12,6 +12,91 @@ import pytest
 from rl_move.scripts import run_rl_walk_trial as walk_trial
 
 
+def _complete_job_feedback(stamp=100.0):
+    return {"ok": True, "t_unix": stamp, "live": 18,
+            "roll_deg": 1.0, "pitch_deg": 2.0, "gyro_dps": [0.0] * 3,
+            "joints": [{"deg": 5.0, "cur_a": 0.1, "temp_c": 30.0,
+                        "load_pct": 4.0, "volt": 12.0} for _ in range(18)]}
+
+
+def test_job_guard_missing_attitude_cannot_clear_failure_counter():
+    guard = walk_trial.JobHealthGuard()
+    for index in range(3):
+        feedback = _complete_job_feedback(100.0 + index)
+        del feedback["roll_deg"]
+        if index < 2:
+            assert guard.observe(feedback, 100.0 + index) is None
+            assert guard.failures == index + 1
+        else:
+            with pytest.raises(walk_trial.TelemetryLost):
+                guard.observe(feedback, 102.0)
+
+
+def test_job_guard_accepts_honest_busy_cache_and_rejects_retimestamped_cache():
+    guard = walk_trial.JobHealthGuard()
+    feedback = _complete_job_feedback()
+    feedback.update(cached=True, busy=True, source="controller_snapshot",
+                    health_t_unix=100.0, position_t_unix=100.1,
+                    imu_t_unix=100.1, age_s=0.2)
+    assert guard.observe(feedback, 100.2)["healthy"]
+    feedback["t_unix"] = 100.2
+    assert guard.observe(feedback, 100.3) is None
+    assert guard.failures == 1
+    feedback["t_unix"] = 100.0
+    assert guard.observe(feedback, 100.4) is None  # duplicate cannot clear failure
+    assert guard.failures == 1
+
+
+def test_job_guard_requires_three_distinct_confirming_joint_samples():
+    guard = walk_trial.JobHealthGuard()
+    feedback = _complete_job_feedback()
+    feedback["joints"][2]["cur_a"] = 3.1
+    assert guard.observe(feedback, 100.1)["healthy"] is False
+    for _ in range(5):
+        assert guard.observe(feedback, 100.2) is None
+    feedback["t_unix"] = 100.3
+    assert guard.observe(feedback, 100.4)["healthy"] is False
+    feedback["t_unix"] = 100.5
+    with pytest.raises(walk_trial.ConfirmedHealthTrip, match="joint 2 overcurrent"):
+        guard.observe(feedback, 100.6)
+
+
+@pytest.mark.parametrize("bad", [None, float("nan"), "invalid"])
+def test_job_guard_validates_all_joint_fields(bad):
+    guard = walk_trial.JobHealthGuard()
+    feedback = _complete_job_feedback()
+    feedback["joints"][17]["volt"] = bad
+    assert guard.observe(feedback, 100.1) is None
+    assert guard.failures == 1
+
+
+@pytest.mark.parametrize("hard", [False, True])
+def test_job_monitor_software_failure_holds_telemetry_loss_limps(monkeypatch, hard):
+    trial = walk_trial.Trial.__new__(walk_trial.Trial)
+    trial.base = "http://example.invalid"
+    requests = []
+    trial.request = lambda path, body=None: requests.append(path) or {
+        "robot": {"demo": {"running": False}}}
+    trial.event = lambda *a: None
+    monkeypatch.setattr(walk_trial, "_request", lambda base, path, **kwargs:
+                        requests.append((path, kwargs.get("text_body"))))
+    issue = walk_trial.TelemetryLost("lost") if hard else RuntimeError("camera failed")
+    trial.stop_monitored_job(issue)
+    assert requests == ([("/cmd", "X")] if hard else ["/api/demo/stop"])
+
+
+def test_job_monitor_unverified_abort_escalates_without_posture_motion(monkeypatch):
+    trial = walk_trial.Trial.__new__(walk_trial.Trial)
+    trial.base = "http://example.invalid"
+    requests = []
+    trial.request = lambda *a: {"robot": {"demo": {"running": True}}}
+    trial.event = lambda *a: None
+    monkeypatch.setattr(walk_trial, "_request", lambda base, path, **kwargs:
+                        requests.append((path, kwargs.get("text_body"))))
+    trial.stop_monitored_job(RuntimeError("camera failed"))
+    assert requests == [("/cmd", "X")]
+
+
 @pytest.mark.parametrize("alpha", ["nan", "inf", "-0.1", "1.1"])
 def test_bad_velocity_alpha_refused_before_trial_setup(tmp_path, monkeypatch, alpha):
     monkeypatch.setattr(sys, "argv", ["trial", "--output-dir", str(tmp_path),

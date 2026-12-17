@@ -237,6 +237,89 @@ class ConfirmedHealthTrip(RuntimeError):
     """Three fresh scans confirmed a hard health fault."""
 
 
+class TelemetryLost(RuntimeError):
+    """Three consecutive invalid/unavailable observations; health is unknown."""
+
+
+class JobHealthGuard:
+    """Validate the entire observation before resetting failures or voting."""
+
+    def __init__(self, *, temp_c=55.0, current_a=2.4, tilt_deg=30.0):
+        self.temp_c, self.current_a, self.tilt_deg = temp_c, current_a, tilt_deg
+        self.failures = 0
+        self.last_stamp = -math.inf
+        self.counts: dict[str, int] = {}
+
+    def failed(self, reason: Any) -> None:
+        self.failures += 1
+        if self.failures >= 3:
+            raise TelemetryLost(f"three invalid telemetry observations: {reason}")
+
+    def observe(self, feedback: Any, now: float) -> dict | None:
+        try:
+            if not isinstance(feedback, dict) or feedback.get("ok") is not True:
+                raise ValueError("feedback not ok")
+            def number(value):
+                value = float(value)
+                if not math.isfinite(value):
+                    raise ValueError("non-finite telemetry")
+                return value
+            stamp = number(feedback["t_unix"])
+            if not -0.5 <= now - stamp <= 2.0:
+                raise ValueError("stale or future telemetry timestamp")
+            if feedback.get("cached") or feedback.get("busy"):
+                if feedback.get("source") != "controller_snapshot":
+                    raise ValueError("busy telemetry lacks controller source identity")
+                sources = [number(feedback[key]) for key in (
+                    "health_t_unix", "position_t_unix", "imu_t_unix")]
+                if abs(stamp - min(sources)) > 0.002:
+                    raise ValueError("combined timestamp does not match oldest source")
+                if any(not -0.5 <= now - value <= 2.0 for value in sources):
+                    raise ValueError("stale controller telemetry source")
+                if number(feedback["age_s"]) > 2.0:
+                    raise ValueError("controller telemetry age exceeds two seconds")
+            roll, pitch = (number(feedback[key]) for key in ("roll_deg", "pitch_deg"))
+            gyro = feedback["gyro_dps"]
+            if len(gyro) != 3:
+                raise ValueError("incomplete gyro")
+            for value in gyro:
+                number(value)
+            joints = feedback["joints"]
+            if len(joints) != 18:
+                raise ValueError("feedback must contain 18 joint slots")
+            missing = {j for j, record in enumerate(joints) if record is None}
+            if int(feedback["live"]) != 18 - len(missing):
+                raise ValueError("live count disagrees with joint slots")
+            faults = {f"missing joint {j}" for j in missing}
+            for j, record in enumerate(joints):
+                if record is None:
+                    continue
+                values = {key: number(record[key]) for key in (
+                    "deg", "cur_a", "temp_c", "load_pct", "volt")}
+                if abs(values["cur_a"]) >= self.current_a:
+                    faults.add(f"joint {j} overcurrent")
+                if values["temp_c"] >= self.temp_c:
+                    faults.add(f"joint {j} hot")
+                if values["volt"] < 9.5:
+                    faults.add(f"joint {j} low voltage")
+            if max(abs(roll), abs(pitch)) >= self.tilt_deg:
+                faults.add("excessive tilt")
+        except (KeyError, TypeError, ValueError, OverflowError) as error:
+            self.failed(error)
+            return None
+        if stamp <= self.last_stamp:
+            return None  # duplicate acquisitions neither vote nor clear failures
+        self.last_stamp = stamp
+        if not missing:
+            self.failures = 0  # only after all fields and attitude validated
+        self.counts = {fault: self.counts.get(fault, 0) + 1 for fault in faults}
+        confirmed = [fault for fault, count in self.counts.items() if count >= 3]
+        if confirmed:
+            raise ConfirmedHealthTrip("; ".join(confirmed))
+        return {"t_unix": stamp, "healthy": not faults, "faults": sorted(faults),
+                "roll_deg": roll, "pitch_deg": pitch, "live": 18 - len(missing)}
+
+
 class Trial:
     def __init__(self, args: argparse.Namespace, output_dir: Path) -> None:
         self.args = args
@@ -279,6 +362,125 @@ class Trial:
     def close(self) -> None:
         self.events_file.close()
         self.telemetry_file.close()
+
+    def stop_monitored_job(self, issue: BaseException) -> None:
+        hard = isinstance(issue, (ConfirmedHealthTrip, TelemetryLost))
+        event = "EMERGENCY_STOP"
+        if not hard:
+            try:
+                stopped = self.request("/api/demo/stop", {})
+                robot = stopped.get("robot") or self.request("/api/robot")
+                if (robot.get("demo") or {}).get("running") is not False:
+                    raise RuntimeError("worker stop could not be verified")
+                event = "failure_pause_holding_stationary_pose"
+            except Exception:
+                hard = True
+        if hard:
+            _request(self.base, "/cmd", text_body="X", timeout=5.0)
+        # A broken recorder/disk must never turn a verified hold into a limp.
+        try:
+            self.event(event, str(issue))
+        except Exception:
+            pass
+
+    def single_job(self) -> None:
+        """One explicit learned job, or attach-only recovery supervision.
+
+        No automatic stand, lower, zero, policy selection, or retries. The
+        operator owns posture recovery and the thirty-second assessment.
+        """
+        self.phase = f"job_{self.args.job}"
+        guard = JobHealthGuard(temp_c=self.args.temp_trip_c,
+                               current_a=self.args.job_current_a,
+                               tilt_deg=self.args.job_tilt_deg)
+        last_robot: dict = {}
+        observed_running = False
+        state_failures = 0
+        active_started: float | None = None
+        raw_file = (self.output_dir / "feedback.jsonl").open("w")
+        try:
+            self.recorder.assert_live()
+            last_robot = self.request("/api/robot")
+            active = bool((last_robot.get("demo") or {}).get("running"))
+            if self.args.job == "observe":
+                self.motion_started = active
+            first = self.request("/api/feedback")
+            initial = guard.observe(first, time.time())
+            raw_file.write(json.dumps({"received": time.time(), "feedback": first}) + "\n")
+            raw_file.flush()
+            if initial is None or not initial["healthy"]:
+                raise RuntimeError("initial feedback is incomplete or unhealthy; no job started")
+            if self.args.job != "observe":
+                if active:
+                    raise RuntimeError("a job is already running; use --job observe")
+                body: dict = {"learned": True}
+                if self.args.job == "walk":
+                    vx, vy = DIRECTIONS[self.args.phases[0]]
+                    body = {"vx": vx * self.args.speed_m_s,
+                            "vy": vy * self.args.speed_m_s,
+                            "duration_s": self.args.duration_s}
+                self.motion_started = True  # a timed-out POST may still start
+                response = self.request(f"/api/rl/{self.args.job}", body)
+                self.event("job_start", response)
+                if not isinstance(response, dict) or not response.get("ok"):
+                    self.motion_started = False
+                    raise RuntimeError(f"job refused: {response}")
+            else:
+                self.motion_started = active
+                if active:
+                    observed_running = True
+                    active_started = time.monotonic()
+            print("MONITOR_READY", flush=True)
+            deadline = time.monotonic() + self.args.job_timeout_s
+            while time.monotonic() < deadline:
+                self.recorder.assert_live()
+                try:
+                    feedback = self.request("/api/feedback")
+                except Exception as error:
+                    feedback = {"ok": False, "error": str(error)}
+                raw_file.write(json.dumps({"received": time.time(), "feedback": feedback}) + "\n")
+                raw_file.flush()
+                observation = guard.observe(feedback, time.time())
+                try:
+                    robot = self.request("/api/robot")
+                    if not isinstance(robot, dict) or not isinstance(robot.get("demo"), dict):
+                        raise ValueError("invalid robot job state")
+                    last_robot = robot
+                except Exception as error:
+                    state_failures += 1
+                    if state_failures >= 3:
+                        raise TelemetryLost(f"job state unavailable three times: {error}")
+                    time.sleep(0.2)
+                    continue
+                state_failures = 0
+                demo = robot["demo"]
+                running = bool(demo.get("running"))
+                if running and active_started is None:
+                    active_started = time.monotonic()
+                observed_running = observed_running or running
+                self.motion_started = self.motion_started or running
+                if (not running and observation is not None and observation["healthy"]
+                        and (observed_running or self.args.job != "observe")):
+                    terminal = self.request("/api/calibrate")
+                    result = terminal.get("result") or {}
+                    self.results.append({"phase": self.phase, "name": demo.get("name"),
+                                         "observed_active_s": (time.monotonic() - active_started
+                                                               if active_started is not None else None),
+                                         "result": result})
+                    self.event("job_terminal", self.results[-1])
+                    self.motion_started = False
+                    if result.get("ok") is not True:
+                        raise RuntimeError(f"job ended: {result.get('error') or demo.get('status')}")
+                    self.completed = True
+                    return
+                time.sleep(0.2)
+            raise RuntimeError("bounded job monitor timed out")
+        except BaseException as issue:
+            if self.motion_started:
+                self.stop_monitored_job(issue)
+            raise
+        finally:
+            raw_file.close()
 
     def event(self, name: str, detail: Any = "") -> None:
         elapsed = time.monotonic() - self.started
@@ -1337,6 +1539,11 @@ def main() -> int:
         help="roll/pitch trip for --learned-rise (robot clamps to 5..30 deg)",
     )
     parser.add_argument("--output-dir", type=Path, required=True)
+    parser.add_argument("--job", choices=("stand", "lower", "walk", "observe"),
+                        help="one learned job, or attach-only observation; no automatic posture transitions")
+    parser.add_argument("--job-timeout-s", type=float, default=60.0)
+    parser.add_argument("--job-current-a", type=float, default=2.4)
+    parser.add_argument("--job-tilt-deg", type=float, default=30.0)
     parser.add_argument(
         "--phases", nargs="+", choices=(*DIRECTIONS, "course"),
         default=["forward"],
@@ -1393,6 +1600,12 @@ def main() -> int:
               "transition during a recoverable retry"),
     )
     args = parser.parse_args()
+    if not 5.0 <= args.job_timeout_s <= 180.0:
+        parser.error("--job-timeout-s must be in [5, 180]")
+    if not 0.5 <= args.job_current_a <= 3.0 or not 5.0 <= args.job_tilt_deg <= 30.0:
+        parser.error("job guards require current [0.5, 3] A and tilt [5, 30] degrees")
+    if args.job == "walk" and (len(args.phases) != 1 or args.phases[0] not in DIRECTIONS):
+        parser.error("--job walk requires one directional --phases value")
     if args.velocity_filter_alpha is not None:
         if (not math.isfinite(args.velocity_filter_alpha)
                 or not 0.0 <= args.velocity_filter_alpha <= 1.0):
@@ -1424,6 +1637,9 @@ def main() -> int:
         trial.start_communication_capture()
         trial.recorder.start()
         trial.event("recorder_ready")
+        if args.job:
+            trial.single_job()
+            return 0
         trial.communication_mark("setup_begin")
         trial.stand_walk_ready()
         trial.communication_mark("setup_complete")
@@ -1444,6 +1660,8 @@ def main() -> int:
     except Exception as issue:
         error = str(issue)
         trial.event("trial_error", error)
+        if args.job:
+            return 1  # single_job already selected hold versus hard stop
         limped_for_confirmed_health = False
         if isinstance(issue, ConfirmedHealthTrip):
             try:

@@ -52,7 +52,7 @@ function renderStatus(data) {
   liveTitle.lastChild.textContent = cloud ? 'Workshop snapshot' : 'Workshop now';
   $('recording-status').textContent = cloud ? `Archive snapshot · ${formatTime(data.snapshot_at)}` : active ? 'Passive recording active' : recording.error ? 'Recorder needs attention' : 'Recorder paused';
   $('live-dot').className = `status-dot ${active ? 'active' : 'warning'}`;
-  $('recorder-mode').textContent = cloud ? 'Private archive replica' : active ? 'Low-resolution archive' : 'Not recording';
+  $('recorder-mode').textContent = cloud ? 'Private archive replica' : active ? `Low-resolution archive${recording.fps ? ` · ${recording.fps} fps` : ''}` : 'Not recording';
   $('event-count').textContent = (data.summary?.events ?? state.events.length).toLocaleString();
   $('clip-count').textContent = (data.summary?.clips ?? state.recordings.length).toLocaleString();
   const storage = data.storage || {};

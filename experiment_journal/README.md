@@ -46,7 +46,7 @@ The viewer maps playback to per-frame source timestamps before finding telemetry
 uv run python -m experiment_journal.import_evidence
 ```
 
-The importer checks open files, stability, valid finalized video metadata and source SHA-256s before copying. It does not move or remove originals. The December16 campaign seed is evidence-specific; future experiments should use the ingestion interface. Source changes create an explicit conflict rather than replacing preserved evidence.
+The importer checks open files, stability, valid finalized video metadata and source SHA-256s before copying. It does not move or remove originals. The December16 campaign seed is evidence-specific; future experiments should use the ingestion interface. Source changes are preserved under hash-suffixed filenames rather than replacing older evidence. Import a new finalized controller directory with `--root /absolute/path/to/trial --no-seed`, then attach its returned `/assets/imported/` URLs to a new event.
 
 ## Private GCP replica
 

@@ -1,0 +1,99 @@
+"""A deployed observation claim excludes privileged velocity and true qdot."""
+import copy
+
+import numpy as np
+import pytest
+
+from rl_move.action_decoder import joint_action_decoder_from_cfg
+from rl_move.config import load_config
+from rl_move.sim.eval_deployed_walk import (
+    deployed_walk_config, motion_metrics, require_deployed_observations)
+
+
+def _config():
+    runtime = load_config()
+    training = copy.deepcopy(runtime)
+    training["goal"]["walk_obs_body_vel"] = 1.
+    training["safety"]["max_current_a"] = 100.
+    meta = {"training_hz": 50., "control_hz": 50., "max_delta_q_deg": 3.5,
+            "bus_write_speed": 4095, "bus_write_acc": 254,
+            "action_decoder": joint_action_decoder_from_cfg({})}
+    return deployed_walk_config(training, runtime, meta, write_hz=50., snapshot_hz=50.)
+
+
+def test_deployed_config_replaces_privileged_observations_and_training_guards():
+    cfg = _config()
+    assert cfg["goal"]["walk_obs_body_vel"] == 2.
+    assert cfg["obs"]["joint_reference"] == "walk_start"
+    assert cfg["transport"] == {
+        "enabled": True, "write_hz": 50., "snapshot_hz": 50.,
+        "velocity_alpha": .3, "velocity_max_jump_rad": .5, "attitude_alpha": .98}
+    assert cfg["safety"]["max_current_a"] == 2.5
+    assert cfg["safety"]["max_delta_q_deg"] == 3.5
+
+
+@pytest.mark.parametrize("change", ["privileged", "true_qdot", "implicit_filter", "settled_reference"])
+def test_incomplete_runtime_parity_claim_is_rejected(change):
+    cfg = _config()
+    if change == "privileged":
+        cfg["goal"]["walk_obs_body_vel"] = 1.
+    elif change == "true_qdot":
+        cfg["transport"]["enabled"] = False
+    elif change == "implicit_filter":
+        del cfg["transport"]["velocity_alpha"]
+    else:
+        cfg["obs"]["joint_reference"] = "settled"
+    with pytest.raises(ValueError, match="deployed replay"):
+        require_deployed_observations(cfg)
+
+
+def test_physics_readout_observation_uses_filtered_encoders_and_reference_velocity(monkeypatch):
+    from hexapod_core.joint_frame import walk_start_pose_degrees
+    from rl_move.env import build_obs
+    from rl_move.sim.servo_model import SimServoParams
+    from rl_move.sim.walk_task import SimHexapodJointWalkEnv
+
+    monkeypatch.setenv("HEXAPOD_MODEL_SOURCE", "mesh_mjx")
+    cfg = _config()
+    env = SimHexapodJointWalkEnv(cfg=cfg, params=SimServoParams.from_cfg(cfg),
+                                  randomize=False, episode_seconds=5., seed=0)
+    try:
+        for key in vars(env._goal_gen):
+            if key.startswith("p_"):
+                setattr(env._goal_gen, key, 0.)
+        env._goal_gen.p_walk = 1.
+        env.reset(seed=0)
+        env._deployed_transport.reset()
+        env.data.qvel[:] = 999.  # privileged qdot must never reach the actor
+        first = env._read_state()
+        np.testing.assert_array_equal(first.joint_velocity, np.zeros(18))
+        env.data.time += .02
+        env.data.qpos[env._qadr[0]] += .02
+        state = env._read_state()
+        assert state.joint_velocity[0] == pytest.approx(.3)  # .3 * .02/.02
+        np.testing.assert_allclose(state.joint_velocity[1:], 0., atol=1e-12)
+        env._state = state
+        env._goal_traj.vx[:] = .06
+        env._goal_traj.vy[:] = 0.
+
+        def forbidden_privileged_velocity():
+            raise AssertionError("actor observed privileged body velocity")
+
+        env._body_vel_xy = forbidden_privileged_velocity
+        qnom = np.deg2rad(walk_start_pose_degrees())
+        obs = env._augment_obs(build_obs(
+            cfg, state, qnom, np.zeros(18), goal=env._current_goal(),
+            tilt_ref=(state.imu_roll, state.imu_pitch)))
+        assert obs[18] == pytest.approx(.15)  # runtime qd_scale=2
+        np.testing.assert_allclose(obs[-4:], [.4, 0., .4, 0.], atol=1e-7)
+    finally:
+        env.close()
+
+
+def test_startup_motion_does_not_count_as_sustained_plateau_progress():
+    trace = [{"t_s": i*.02, "command_deg": [20.]*18,
+              "body_xy_m": [min(i*.001, .02), 0.]}
+             for i in range(250)]
+    metrics = motion_metrics(trace, 5.)
+    assert metrics["last_plateau_second"]["displacement_m"] == 0.
+    assert metrics["last_plateau_second"]["max_command_range_deg"] == 0.

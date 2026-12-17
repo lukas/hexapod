@@ -30,11 +30,12 @@ Usage::
     uv run python -m rl_move.sim.export_policy_np \
         --policy rl_move/sim/policies/ppo_goal_cw_lower.zip \
         --out linux_control/rl_policy_weights.json \
-        --training-hz 25
+        --training-hz 25 --action-config verified-training-config.json
 """
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import re
 import math
@@ -544,11 +545,30 @@ def _bus_profile_for(policy_path: str, run: str | None) -> dict:
 def export(policy_path: str, out_path: str, *, name: str = "",
            notes: str = "", extra_meta: dict | None = None,
            training_hz: float | None = None,
-           control_hz: float | None = None) -> dict:
+           control_hz: float | None = None,
+           action_cfg: dict | None = None) -> dict:
     """Export, verify, and write one portable actor artifact."""
+    from rl_move.action_decoder import joint_action_decoder_from_cfg
     from .gru_policy import (DualGruActorCriticPolicy, GruActorCriticPolicy,
                              load_checkpoint_auto)
 
+    if not isinstance(action_cfg, dict):
+        raise ValueError("export requires the verified training action config; "
+                         "pass action_cfg or --action-config (never runtime defaults)")
+    action_decoder = joint_action_decoder_from_cfg(action_cfg)
+    from .trained_profile import trained_cfg_values
+    action_keys = [f"goal.{key}" for key in (
+        "joint_action_bias_hip_deg", "joint_action_bias_knee_deg",
+        "joint_action_box_yaw_deg", "joint_action_box_hip_deg",
+        "joint_action_box_knee_deg", "walk_cart_foot_box_x_m",
+        "walk_cart_foot_box_y_m", "walk_cart_foot_box_z_m")]
+    for key, recorded in trained_cfg_values(policy_path, action_keys).items():
+        supplied = float(action_cfg.get("goal", {}).get(key.split(".")[1], 0.0))
+        if supplied != recorded:
+            raise ValueError(f"training action config contradicts checkpoint sidecar: {key}")
+    action_config_sha = hashlib.sha256(json.dumps(
+        action_cfg, sort_keys=True, separators=(",", ":"), allow_nan=False
+    ).encode()).hexdigest()
     model = load_checkpoint_auto(policy_path, device="cpu")
     if (getattr(model, "joint_frame", None) != FRAME_ROBOT_ABS
             or getattr(model, "joint_contract", None) != JOINT_CONTRACT):
@@ -578,6 +598,14 @@ def export(policy_path: str, out_path: str, *, name: str = "",
         architecture = ARCH_MLP
 
     extra = dict(extra_meta or {})
+    if ("action_decoder" in extra and extra["action_decoder"] != action_decoder):
+        raise ValueError("extra metadata cannot override the trained action decoder")
+    extra["action_decoder"] = action_decoder
+    extra["action_decoder_provenance"] = {
+        "origin": "explicit verified training action config",
+        "config_sha256": action_config_sha,
+        "checkpoint_sha256": hashlib.sha256(Path(policy_path).read_bytes()).hexdigest(),
+    }
     hz = _validated_hz(extra.pop("training_hz", training_hz))
     meta = {
         "source": str(policy_path),
@@ -683,6 +711,9 @@ def _main() -> None:
                          "trained command/safety contract belong here)")
     ap.add_argument("--training-hz", type=float, default=None,
                     help="trained control-loop rate (required)")
+    ap.add_argument("--action-config", required=True,
+                    help="JSON object containing the verified training goal action "
+                         "bias/box config; never substitute runtime defaults")
     ap.add_argument("--inner-hz", type=float, default=None,
                     help="optional robot-only servo stream rate override")
     ap.add_argument("--bus-write-speed", type=int, default=None,
@@ -704,7 +735,8 @@ def _main() -> None:
     export(args.policy, args.out, name=args.name, notes=args.notes,
            extra_meta=extra_meta or None,
            training_hz=args.training_hz,
-           control_hz=args.control_hz)
+           control_hz=args.control_hz,
+           action_cfg=json.loads(Path(args.action_config).read_text()))
 
 
 if __name__ == "__main__":

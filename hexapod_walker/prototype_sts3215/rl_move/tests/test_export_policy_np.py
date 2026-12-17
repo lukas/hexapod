@@ -19,7 +19,12 @@ from rl_move.np_policy import (
     load_np_policy,
     validate_np_policy,
 )
-from rl_move.sim.export_policy_np import export
+from rl_move.sim.export_policy_np import export as _export
+
+
+def export(*args, **kwargs):
+    """Synthetic fixtures explicitly use the legacy action mapping."""
+    return _export(*args, action_cfg={}, **kwargs)
 
 
 class _ExportEnv(gym.Env):
@@ -40,6 +45,40 @@ class _ExportEnv(gym.Env):
 def _stamp(model) -> None:
     model.joint_frame = FRAME_ROBOT_ABS
     model.joint_contract = JOINT_CONTRACT
+
+
+def test_export_refuses_unverified_action_config_before_loading_checkpoint(tmp_path):
+    with pytest.raises(ValueError, match="verified training action config"):
+        _export(str(tmp_path / "missing.zip"), str(tmp_path / "no.json"), training_hz=50.)
+
+
+def test_export_stamps_verified_decoder_without_changing_actor_weights(tmp_path):
+    from stable_baselines3 import PPO
+    from rl_move.action_decoder import JointActionDecoder
+
+    model = PPO("MlpPolicy", _ExportEnv(72), n_steps=8, batch_size=8,
+                n_epochs=1, seed=5, device="cpu", policy_kwargs={"net_arch": [8, 8]})
+    _stamp(model)
+    checkpoint = tmp_path / "source.zip"
+    model.save(checkpoint)
+    cfg = {"goal": {"joint_action_bias_hip_deg": 40., "joint_action_bias_knee_deg": 35.,
+                   "joint_action_box_yaw_deg": 15., "joint_action_box_hip_deg": 20.,
+                   "joint_action_box_knee_deg": 25.}}
+    legacy = _export(str(checkpoint), str(tmp_path / "legacy.json"), training_hz=50., action_cfg={})
+    corrected = _export(str(checkpoint), str(tmp_path / "corrected.json"), training_hz=50., action_cfg=cfg)
+    assert {k:v for k,v in legacy.items() if k != "meta"} == {
+        k:v for k,v in corrected.items() if k != "meta"}
+    decoder = JointActionDecoder.from_meta(corrected["meta"])
+    assert np.allclose(np.degrees(decoder.decode(np.zeros(18))), [0., 20., 100.] * 6)
+    provenance = corrected["meta"]["action_decoder_provenance"]
+    assert len(provenance["config_sha256"]) == len(provenance["checkpoint_sha256"]) == 64
+    with pytest.raises(ValueError, match="cannot override"):
+        _export(str(checkpoint), str(tmp_path / "contradictory.json"), training_hz=50.,
+                action_cfg=cfg, extra_meta={"action_decoder": legacy["meta"]["action_decoder"]})
+    checkpoint.with_suffix(".training_complete.json").write_text(json.dumps({
+        "resolved_config": "{'goal.joint_action_bias_hip_deg': 40.0}"}))
+    with pytest.raises(ValueError, match="contradicts checkpoint sidecar"):
+        _export(str(checkpoint), str(tmp_path / "wrong-source.json"), training_hz=50., action_cfg={})
 
 
 def test_export_dual_gru_is_compact_valid_and_loadable(tmp_path):

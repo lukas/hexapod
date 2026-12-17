@@ -891,7 +891,9 @@ class CoreApi:
                 DEFAULT_ACC, DEFAULT_SPEED, robot_pose_to_raw_degrees,
             )
             from hexapod_core.hardware_envelope import clip_robot_abs, stops_for
-            from rl_policy import _arm_present_pose
+            from rl_policy import (
+                DRIVE_ASYNC_STATE_MAX_AGE_S, _arm_present_pose, _u16_seq_advanced,
+            )
             from rl_move.robot_state import RAD2DEG, RobotStateEstimator
         except ImportError as e:
             return {"ok": False, "error": str(e)}
@@ -965,13 +967,53 @@ class CoreApi:
             # One complete fresh sample admits all joints. The shared helper
             # preserves proven loaded goals, or preloads the measured pose
             # before torque enable; TA1 must never replay an old target.
+            estimator = RobotStateEstimator(d.bus)
             armed_state = _arm_present_pose(
-                d.bus, d, RobotStateEstimator(d.bus),
+                d.bus, d, estimator,
                 write_speed=DEFAULT_SPEED, write_acc=DEFAULT_ACC,
                 abort_check=check, status=self._demo_status, torque_limit=torque,
                 require_held_if_armed=True)
             live = set(SERVO_IDS)
             start = (armed_state.joint_position * RAD2DEG).tolist()
+            previous_seq = (armed_state.timing or {}).get("snapshot_seq")
+            previous_timestamp = armed_state.timestamp
+
+            def arrival_read():
+                # Reuse the coherent position acquisition, without another
+                # full-health scan. Cached, partial, or malformed samples
+                # reset the glide's three-sample arrival confirmation.
+                nonlocal previous_seq, previous_timestamp
+                state = estimator.update(want_full_feedback=False)
+                if state is None or not state.bus_ok:
+                    return None
+                try:
+                    timing = state.timing or {}
+                    raw_seq = timing["snapshot_seq"]
+                    seq = float(raw_seq)
+                    if (isinstance(raw_seq, bool) or not math.isfinite(seq)
+                            or not seq.is_integer() or not 0 <= seq <= 65535):
+                        return None
+                    timestamp = float(state.timestamp)
+                    host_age = time.monotonic() - timestamp
+                    source_age = float(timing["pos_age_ms"]) / 1000.0
+                    positions = [float(q) * RAD2DEG for q in state.joint_position]
+                    if (not math.isfinite(host_age) or not math.isfinite(source_age)
+                            or host_age < 0 or source_age < 0
+                            or host_age + source_age > DRIVE_ASYNC_STATE_MAX_AGE_S
+                            or len(positions) != N_JOINTS
+                            or not all(math.isfinite(q) for q in positions)):
+                        return None
+                except (KeyError, TypeError, ValueError, AttributeError):
+                    return None
+                if previous_seq is None:
+                    previous_seq, previous_timestamp = int(seq), timestamp
+                    return None  # establish an identity baseline, not arrival
+                if (timestamp <= previous_timestamp
+                        or not _u16_seq_advanced(int(seq), previous_seq)):
+                    return None
+                previous_seq, previous_timestamp = int(seq), timestamp
+                return positions
+
             ok = ease_to_pose(
                 d.bus, goal,
                 abort_check=check,
@@ -979,6 +1021,7 @@ class CoreApi:
                 label=label,
                 current_tracker=tracker,
                 _admitted_start=start,
+                _arrival_read=arrival_read,
             )
             if gen != self._demo_gen:
                 return {"ok": False, "aborted": True,

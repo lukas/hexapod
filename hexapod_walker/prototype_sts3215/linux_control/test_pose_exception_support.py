@@ -73,17 +73,20 @@ def rig(monkeypatch, tmp_path):
         servo_load=np.zeros(18), timing={
             "full_feedback": True, "full_feedback_complete": True,
             "full_feedback_count": 18, "full_feedback_ids": list(range(18)),
-            "feedback_sample_fresh": True, "pos_age_ms": 1., "imu_age_ms": 1.})
+            "feedback_sample_fresh": True, "pos_age_ms": 1., "imu_age_ms": 1.,
+            "snapshot_seq": 0})
     bus.arm_state = state
     bus.arm_samples = 0
 
     def update(*, want_full_feedback):
-        assert want_full_feedback
-        bus.arm_samples += 1
+        if want_full_feedback:
+            bus.arm_samples += 1
         state.timestamp = time.monotonic()
+        state.timing['snapshot_seq'] += 1
         return state
 
     estimator = SimpleNamespace(update=update, set_commanded=lambda _q: None)
+    bus.estimator = estimator
     monkeypatch.setattr(robot_state, "RobotStateEstimator", lambda _b: estimator)
     return api, drive, bus, [0.0, 10.0, 80.0] * 6
 
@@ -281,6 +284,132 @@ def test_admitted_glide_uses_physical_start_without_scan_enable_or_hold(monkeypa
     with pytest.raises(RuntimeError, match='stop after requested glide write'):
         inplace_demos.ease_to_pose(object(), goal, _admitted_start=start)
     assert calls == [(goal, 123, 45)]
+
+
+def test_glide_profile_sizes_relative_hinge_travel():
+    start = [0., 0., 80.] * 6
+    goal = [0., 0., 80.] * 6
+    goal[:3] = [0., -12.3, 96.2]  # abs max16.2, physical hinge travel28.5
+    speed, acc = inplace_demos._glide_speed_acc(start, goal, set(SERVO_IDS), 3.)
+    assert speed == int(28.5 * inplace_demos.COUNTS_PER_DEG / 3.)
+    assert acc == 8
+    # A missing hinge servo does not inflate the live-servo profile.
+    live = set(SERVO_IDS) - {SERVO_IDS[2]}
+    speed, _ = inplace_demos._glide_speed_acc(start, goal, live, 3.)
+    assert speed == int(12.3 * inplace_demos.COUNTS_PER_DEG / 3.)
+
+
+@pytest.fixture
+def glide_clock(monkeypatch):
+    now = [0.]
+    monkeypatch.setattr(inplace_demos, 'time', SimpleNamespace(
+        monotonic=lambda: now[0], sleep=lambda seconds: now.__setitem__(0, now[0] + seconds)))
+    return now
+
+
+@pytest.mark.parametrize('fault', ['stuck', 'hinge', 'partial', 'nonfinite', 'stale',
+                                  'old_host', 'repeated', 'missing_seq', 'fractional_seq',
+                                  'negative_age', 'future_host', 'short_vector', 'frozen_host'])
+def test_api_unverified_arrival_retains_goal_without_limp(rig, monkeypatch, glide_clock, fault):
+    api, drive, bus, goal = rig
+    original_update = bus.estimator.update
+    admitted_timestamp = [None]
+
+    def sample(*, want_full_feedback):
+        state = original_update(want_full_feedback=want_full_feedback)
+        if want_full_feedback:
+            admitted_timestamp[0] = state.timestamp
+            return state
+        state.joint_position = np.deg2rad(goal)
+        if fault == 'stuck':
+            state.joint_position[0] += np.deg2rad(5.)
+        elif fault == 'hinge':
+            state.joint_position[1] += np.deg2rad(2.)
+            state.joint_position[2] -= np.deg2rad(2.)  # abs passes, hinge4° fails
+        elif fault == 'partial':
+            state.bus_ok = False
+        elif fault == 'nonfinite':
+            state.joint_position[0] = np.nan
+        elif fault == 'stale':
+            state.timing['pos_age_ms'] = 200.
+        elif fault == 'old_host':
+            state.timestamp -= 1.
+        elif fault == 'future_host':
+            state.timestamp += 1.
+        elif fault == 'frozen_host':
+            state.timestamp = admitted_timestamp[0]
+        elif fault == 'short_vector':
+            state.joint_position = state.joint_position[:17]
+        elif fault == 'negative_age':
+            state.timing['pos_age_ms'] = -1.
+        elif fault == 'repeated':
+            state.timing['snapshot_seq'] = 1
+        elif fault == 'missing_seq':
+            state.timing['snapshot_seq'] = None
+        elif fault == 'fractional_seq':
+            state.timing['snapshot_seq'] = 1.5
+        return state
+
+    # Keep the fixture's identity update valid even after corrupting one read.
+    seq_counter = [0]
+    def update(**kw):
+        bus.arm_state.timing['snapshot_seq'] = seq_counter[0]
+        seq_counter[0] += 1
+        return sample(**kw)
+    monkeypatch.setattr(bus.estimator, 'update', update)
+    monkeypatch.setattr(inplace_demos.CurrentPeakTracker, 'sample', lambda *a: None)
+    monkeypatch.setattr(inplace_demos, '_write_pose',
+                        lambda b, q, *a, **kw: b.target(q))
+    for name in ('_read_pose', '_hold_here', '_enable_torque', '_live_robot_ids'):
+        monkeypatch.setattr(inplace_demos, name,
+                            lambda *a, **kw: pytest.fail('strict path cannot rebase or use partial reads'))
+    result = api.command_pose(goal, seconds=.2, limp_after=True)
+    assert not result['ok'] and not result['limped']
+    assert 'arrival unverified' in result['error']
+    assert result['last_goal_preserved'] and result['motion_state'] == 'unverified'
+    assert drive.armed and api._bus_hot == 0
+    assert bus.calls == [('target', tuple(goal))]  # no timeout rewrite or torque off
+    assert bus.hold['goal_deg'] == goal
+
+
+@pytest.mark.parametrize('interruption', ['repeated', 'partial', 'wrap'])
+def test_api_three_fresh_arrivals_allow_requested_release(rig, monkeypatch, glide_clock, interruption):
+    api, drive, bus, goal = rig
+    original_update = bus.estimator.update
+    reads = []
+    sequences = ([65532, 65533, 65534, 65535, 0, 0, 1, 2, 3] if interruption == 'wrap'
+                 else [2, 3, 4, 5, 5, 6, 7, 8] if interruption == 'repeated'
+                 else [2, 3, 4, 5, 6, 7, 8, 9])
+    if interruption == 'wrap':
+        bus.arm_state.timing['snapshot_seq'] = 65530
+    def update(*, want_full_feedback):
+        state = original_update(want_full_feedback=want_full_feedback)
+        if not want_full_feedback:
+            state.joint_position = np.deg2rad(goal)
+            # Interleaved repeated samples must reset the consecutive count.
+            seq = sequences[len(reads)]
+            state.timing['snapshot_seq'] = seq
+            state.bus_ok = not (interruption == 'partial' and len(reads) == 4)
+            reads.append(seq)
+        return state
+    monkeypatch.setattr(bus.estimator, 'update', update)
+    monkeypatch.setattr(inplace_demos.CurrentPeakTracker, 'sample', lambda *a: None)
+    monkeypatch.setattr(inplace_demos, '_write_pose', lambda b, q, *a, **kw: b.target(q))
+    result = api.command_pose(goal, seconds=.2, limp_after=True)
+    assert result['ok'] and result['limped'] and not drive.armed
+    assert reads == sequences
+    assert bus.calls == [('target', tuple(goal)), ('torque', False)]
+
+
+def test_legacy_glide_timeout_behavior_is_unchanged(monkeypatch, glide_clock):
+    start, goal = [0., 0., 0.] * 6, [0., 10., 80.] * 6
+    writes = []
+    monkeypatch.setattr(inplace_demos, '_read_pose', lambda *a: start)
+    monkeypatch.setattr(inplace_demos, '_write_pose',
+                        lambda b, q, live, **kw: writes.append((q, kw)))
+    assert inplace_demos.ease_to_pose(object(), goal, seconds=.2, _admitted_start=start)
+    assert len(writes) == 2
+    assert writes[-1] == (goal, {'speed': inplace_demos.ZERO_SPEED, 'acc': inplace_demos.ZERO_ACC})
 
 
 @pytest.mark.parametrize('abort_at', [1, 2])

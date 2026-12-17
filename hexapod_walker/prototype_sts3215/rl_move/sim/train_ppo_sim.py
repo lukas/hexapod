@@ -1975,6 +1975,15 @@ def train(args) -> int:
         # arms use 0.005-0.01, not the historic 1e-3).
         model.ent_coef = float(args.ent_coef)
         print(f"[train] ent_coef overridden to {args.ent_coef}")
+    if getattr(args, "batch_size", None) is not None:
+        batch_size = int(args.batch_size)
+        rollout_size = int(model.n_steps) * int(args.n_envs)
+        if batch_size < 2 or batch_size > rollout_size or rollout_size % batch_size:
+            raise ValueError(
+                f"--batch-size must divide the {rollout_size}-sample rollout "
+                "and be between 2 and its size")
+        model.batch_size = batch_size
+        print(f"[train] minibatch {batch_size}; rollout {rollout_size}")
     # Output name: overridable so parallel experiments don't race to
     # overwrite the same checkpoint prefix and final .zip (2026-08-07:
     # two concurrent warm-starts were both writing ppo_goal.zip).
@@ -2297,6 +2306,11 @@ def main(argv: list[str] | None = None) -> int:
                          "lean / track / weight-shift (default)")
     ap.add_argument("--steps", type=int, default=1_000_000)
     ap.add_argument("--n-envs", type=int, default=8)
+    ap.add_argument("--batch-size", type=int, default=None,
+                    help="explicit minibatch size, including warm starts; "
+                         "must divide the rollout (default keeps checkpoint)")
+    ap.add_argument("--output-dir", type=Path, default=None,
+                    help="isolated checkpoint and lineage directory")
     ap.add_argument("--subproc", action="store_true",
                     help="run each env in its own process (SubprocVecEnv) "
                          "so n_envs scales across cores")
@@ -2438,6 +2452,10 @@ def main(argv: list[str] | None = None) -> int:
                          "active goal modes so one video covers the whole "
                          "training mix (~40 s at 4 x 10 s episodes)")
     args = ap.parse_args(argv)
+    if args.output_dir is not None:
+        global POLICY_DIR, LINEAGE_FILE
+        POLICY_DIR = args.output_dir.expanduser().resolve()
+        LINEAGE_FILE = POLICY_DIR / "lineage.json"
 
     # Profile ramp-in (08-20) is wired in train_ppo_mjx ONLY (per-
     # rollout apply_profile_ramp_frac broadcast). TRAINING through this

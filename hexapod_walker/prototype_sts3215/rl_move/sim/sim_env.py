@@ -989,6 +989,16 @@ class SimHexapodBalanceEnv(_GymBase):
         """Convert the joint contract to the private MuJoCo hinge vector."""
         return robot_abs_rad_to_mujoco_rel_rad(q_rad)
 
+    def _observation_q_nom(self) -> np.ndarray:
+        """Observation reference only; never changes the held goal or slew seed."""
+        reference = str(cfg_get(self.cfg, "obs", "joint_reference",
+                                default="settled"))
+        if reference != "settled":
+            raise ValueError(
+                "obs.joint_reference must be settled; walk_start requires "
+                "the joint_walk task")
+        return self._q_nom
+
     def _final_obs(self, obs: np.ndarray, *, reset: bool,
                    augment_reset: bool | None = None) -> np.ndarray:
         """Apply the augment hook, then the obs-history stack."""
@@ -1024,7 +1034,7 @@ class SimHexapodBalanceEnv(_GymBase):
         self._state = self._read_state()
         goal = self._current_goal()
         return self._final_obs(
-            build_obs(self.cfg, self._state, self._q_nom,
+            build_obs(self.cfg, self._state, self._observation_q_nom(),
                       self._prev_action, goal=goal,
                       tilt_ref=self._tilt_ref0,
                       height_vel_mps=self._height_vel_mps),
@@ -2462,6 +2472,8 @@ class SimHexapodBalanceEnv(_GymBase):
         info = {
             "episode": self._episode,
             "q_nominal_deg": (self._q_nom * RAD2DEG).tolist(),
+            "observation_q_nominal_deg": (
+                self._observation_q_nom() * RAD2DEG).tolist(),
             "roll_deg": self._state.imu_roll * RAD2DEG,
             "pitch_deg": self._state.imu_pitch * RAD2DEG,
             # Attitude relative to the episode's tilt reference — the
@@ -2490,7 +2502,7 @@ class SimHexapodBalanceEnv(_GymBase):
         if goal is not None:
             info["goal_mode"] = self._goal_traj.mode
         return self._final_obs(
-            build_obs(self.cfg, self._state, self._q_nom,
+            build_obs(self.cfg, self._state, self._observation_q_nom(),
                       self._prev_action, goal=goal,
                       tilt_ref=self._tilt_ref0,
                       height_vel_mps=self._height_vel_mps), reset=True), info
@@ -3004,7 +3016,7 @@ class SimHexapodBalanceEnv(_GymBase):
                 pen += rem_cost
             parts = {"reward_termination": -pen}
             return (self._final_obs(
-                        build_obs(self.cfg, self._state, self._q_nom,
+                        build_obs(self.cfg, self._state, self._observation_q_nom(),
                                   self._prev_action,
                                   goal=self._current_goal(),
                                   tilt_ref=self._tilt_ref0,
@@ -3798,7 +3810,7 @@ class SimHexapodBalanceEnv(_GymBase):
             if unload_f is not None:
                 info["unload_force_n"] = unload_f
         return (self._final_obs(
-                    build_obs(self.cfg, self._state, self._q_nom,
+                    build_obs(self.cfg, self._state, self._observation_q_nom(),
                               self._prev_action, goal=goal,
                               tilt_ref=self._tilt_ref0,
                               height_vel_mps=self._height_vel_mps),

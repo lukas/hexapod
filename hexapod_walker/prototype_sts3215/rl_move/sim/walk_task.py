@@ -755,6 +755,13 @@ from . import walk_env_init  # noqa: E402
 class SimHexapodJointWalkEnv(SimHexapodJointGoalEnv):
     """Joint-action goal env + walk mode (obs 59 + 11 + 2 vel feedback)."""
 
+    def _observation_q_nom(self) -> np.ndarray:
+        if str(cfg_get(self.cfg, "obs", "joint_reference",
+                       default="settled")) == "walk_start":
+            from hexapod_core.joint_frame import walk_start_pose_degrees
+            return np.asarray(walk_start_pose_degrees(), dtype=float) * DEG2RAD
+        return super()._observation_q_nom()
+
     # Modes the periodic eval isolates for this env (train_ppo_sim reads
     # this class attribute; "lean" dropped to keep eval time bounded —
     # lean is a subset of track).

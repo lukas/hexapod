@@ -24,7 +24,7 @@ CAMPAIGN = Path.home() / '.hexapod/experiments/hexapod2-autonomy-20261216'
 DEFAULT_ROOTS = [CAMPAIGN, *[Path('/tmp') / ('hexapod2-' + part + '-20261216') for part in (
     'walk-comparison', 'cable-recovery', 'post-candidate-lower',
     'post-candidate-lower-attempt2', 'controlled-grounding')]]
-ALLOWED = {'.mp4', '.jpg', '.json', '.jsonl', '.csv', '.txt', '.log', '.py'}
+ALLOWED = {'.mp4', '.jpg', '.png', '.json', '.jsonl', '.csv', '.txt', '.log', '.py'}
 
 
 def read_json(path):

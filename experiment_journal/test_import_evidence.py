@@ -50,6 +50,32 @@ def test_safe_import_skips_open_source_and_preserves_original(tmp_path, monkeypa
     assert video.read_bytes() == b'writer owns this'
 
 
+def test_native_png_evidence_preserves_bytes_and_budget_provenance(tmp_path, monkeypatch):
+    import hashlib
+    import os
+    from experiment_journal import import_evidence as module
+
+    monkeypatch.setattr(module, 'open_files', lambda _: set())
+    monkeypatch.setattr(module.time, 'sleep', lambda _: None)
+    source, destination = tmp_path/'source', tmp_path/'journal'
+    source.mkdir()
+    image = source/'native-crop.png'
+    contents = b'\x89PNG\r\n\x1a\noriginal evidence bytes'
+    image.write_bytes(contents)
+    os.utime(image, (1, 1))
+    importer = Importer(destination, [source], budget_bytes=len(contents))
+    importer.copy_finalized()
+
+    manifest = json.loads((destination/'import-manifest.json').read_text())
+    assert len(manifest['files']) == 1
+    record = manifest['files'][0]
+    assert (destination/record['path'].lstrip('/')).read_bytes() == contents
+    assert record['sha256'] == hashlib.sha256(contents).hexdigest()
+    assert manifest['bytes'] == len(contents)
+    assert image.read_bytes() == contents
+    assert importer.videos == []
+
+
 def test_importing_new_roots_preserves_library_and_provenance(tmp_path, monkeypatch):
     import os
     from experiment_journal import import_evidence as module

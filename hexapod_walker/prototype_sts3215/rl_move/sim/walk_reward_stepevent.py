@@ -133,6 +133,10 @@ def step_event_package(env,
     gait_stride_m = float(cfg_get(env.cfg, "reward",
                                   "gait_gate_stride_mm",
                                   default=10.0)) / 1000.0
+    gap_min_air_s = float(cfg_get(
+        env.cfg, "reward", "walk_leg_swing_gap_min_air_s", default=0.0))
+    gap_min_rise_m = float(cfg_get(
+        env.cfg, "reward", "walk_leg_swing_gap_min_rise_mm", default=0.0)) / 1000.0
     # Tangential planted-foot slip charge and contact diagnostics
     # (2026-08-23 Stage-A probe). This is deliberately lighter
     # than the episode-level loadslip ratio above: it only
@@ -278,6 +282,7 @@ def step_event_package(env,
             wts_meaningful = (k_wts > 0.0
                                and on and force >= wts_contact_n)
             xy = env.data.xpos[env._pad_bids[f], :2]
+            z = float(env.data.xpos[env._pad_bids[f], 2])
             if on and not env._foot_on[f]:
                 touchdown_flags[f] = True
                 # Touchdown: a new stance period earns a fresh
@@ -303,6 +308,9 @@ def step_event_package(env,
                 liftoff_flags[f] = True
                 env._liftoff_xy[f] = xy.copy()
                 env._liftoff_step[f] = env._step_i
+                env._liftoff_z[f] = (env._foot_prev_z[f]
+                                      if env._foot_prev_z[f] is not None else z)
+                env._swing_peak_rise_m[f] = max(0.0, z - env._liftoff_z[f])
                 # walk_leg_swing_initiation_income bookkeeping:
                 # was THIS leg carrying the single highest
                 # TRAILING LOAD EMA of all six at the point it
@@ -372,14 +380,14 @@ def step_event_package(env,
                         and stride >= gait_stride_m \
                         and f not in lift:
                     ratio_swing_flags[f] = True
-                # walk_leg_swing_gap_charge bookkeeping:
-                # identical qualifying-swing definition, own
-                # flag array so this charge's dose can be
-                # swept standalone (never perturbs
-                # walk_swing_gate/the duty-ratio swing floor's
-                # own arrays).
+                # Only this charge opts into physical lift qualification.
+                # Chatter can satisfy the old two-tick/XY test without a
+                # useful lift. Do not reset the gap for a shallow/brief
+                # event, and never infer clearance from contact alone.
                 if g_swinggap > 0.0 and air >= 2 \
                         and stride >= gait_stride_m \
+                        and air * env.dt + 1e-12 >= gap_min_air_s \
+                        and env._swing_peak_rise_m[f] + 1e-12 >= gap_min_rise_m \
                         and f not in lift:
                     swinggap_flags[f] = True
                 # walk_leg_swing_initiation_income: pay the
@@ -475,10 +483,14 @@ def step_event_package(env,
                         wts_excess.append(wts_live_charge)
                         wts_td_events += 1
             if not on and env._liftoff_xy[f] is not None:
+                if env._liftoff_z[f] is not None:
+                    env._swing_peak_rise_m[f] = max(
+                        env._swing_peak_rise_m[f], z - env._liftoff_z[f])
                 swinging_flags[f] = True
                 air_times_s[f] = (env._step_i
                                   - env._liftoff_step[f]) * env.dt
             env._foot_prev_xy[f] = xy.copy()
+            env._foot_prev_z[f] = z
             env._foot_prev_force[f] = force
             if g_swinit > 0.0:
                 env._swinit_load_ema[f] = (
@@ -644,6 +656,7 @@ def step_event_package(env,
             # events so the price block (which ran earlier
             # this same step()) always reads last tick's
             # value -- same one-tick lag every other gate uses.
+            info["walk_swing_gap_qualified_count"] = float(sum(swinggap_flags))
             env._swing_gap_s = [
                 0.0 if swinggap_flags[f]
                 else (env._swing_gap_s[f] + env.dt)

@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="theme-color" content="#101922"><meta name="color-scheme" content="dark">
+<title>Hexapod 02 · Experiment journal</title>
+<link rel="stylesheet" href="/style.css">
+<script src="/app.js" defer></script>
+</head>
+<body>
+<a class="skip-link" href="#journal">Skip to experiment history</a>
+<header class="masthead">
+  <a class="brand" href="/" aria-label="Hexapod experiment journal home"><svg class="brand-mark" viewBox="0 0 48 48" fill="none" aria-hidden="true"><path d="m17 13 7-4 7 4v22l-7 4-7-4V13Z" stroke="currentColor" stroke-width="2"/><path d="m17 16-9-5-5 5m14 8H6l-4 5m15 3-8 5v7m22-28 9-5 5 5m-14 8h11l4 5m-15 3 8 5v7" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg><span>HEXAPOD <b>02</b><small>EXPERIMENT JOURNAL</small></span></a>
+  <div class="header-meta"><span class="private-badge"><svg viewBox="0 0 16 16" fill="none" aria-hidden="true"><rect x="3" y="7" width="10" height="7" rx="2" stroke="currentColor"/><path d="M5 7V5a3 3 0 0 1 6 0v2" stroke="currentColor"/></svg><span id="access-label">Local journal</span></span><button id="contract-button" class="text-button" type="button">Agent integration</button></div>
+</header>
+<main>
+  <div class="page-heading"><div><p class="eyebrow">OBSERVE · EXPERIMENT · IMPROVE</p><h1>A record of what happened.</h1><p class="intro">Live views and evidence from the workshop, with every result in context.</p></div><div class="heading-aside"><span class="observer-badge">PASSIVE OBSERVER</span><p>No robot controls</p></div></div>
+  <div id="connection-warning" class="notice error" role="status" hidden></div>
+  <section class="live-section" aria-labelledby="live-title">
+    <div class="section-heading"><h2 id="live-title"><span id="live-dot" class="status-dot"></span>Workshop now</h2><span id="recording-status" class="muted">Checking recorder…</span></div>
+    <div class="camera-grid">
+      <figure class="camera-panel" data-camera="0"><div class="camera-image"><img id="camera-0" alt="Close view of hexapod 02" decoding="async"><span class="camera-tag">01 / CLOSE VIEW</span><span id="camera-resolution-0" class="resolution-tag">Awaiting frame</span><div id="camera-state-0" class="camera-state">Connecting to the passive preview…</div></div><figcaption><span id="camera-time-0">Source time unavailable</span><span id="camera-age-0">—</span></figcaption></figure>
+      <figure class="camera-panel" data-camera="1"><div class="camera-image"><img id="camera-1" alt="Overhead view of hexapod 02" decoding="async"><span class="camera-tag">02 / OVERHEAD</span><span id="camera-resolution-1" class="resolution-tag">Awaiting frame</span><div id="camera-state-1" class="camera-state">Connecting to the passive preview…</div></div><figcaption><span id="camera-time-1">Source time unavailable</span><span id="camera-age-1">—</span></figcaption></figure>
+    </div>
+    <div class="recorder-bar"><div><span class="metric-label">OBSERVATIONS</span><strong id="event-count">—</strong></div><div><span class="metric-label">SAVED CLIPS</span><strong id="clip-count">—</strong></div><div><span class="metric-label">RECORDER</span><strong id="recorder-mode">Checking…</strong></div><div><span class="metric-label">STORAGE</span><strong id="storage-usage">—</strong></div></div>
+    <div id="capture-note" class="capture-note">Source timestamps are retained. Recording gaps remain visible.</div><div id="status-warnings" class="warnings" aria-live="polite"></div>
+  </section>
+  <section id="journal" class="journal-section" aria-labelledby="journal-title">
+    <div class="journal-heading"><div><p class="eyebrow">THE EXPERIMENT RECORD</p><h2 id="journal-title">Progress, with the evidence.</h2></div><div class="view-tabs" role="tablist" aria-label="Journal views"><button id="timeline-tab" type="button" role="tab" aria-selected="true" aria-controls="timeline-panel">Timeline</button><button id="recordings-tab" type="button" role="tab" aria-selected="false" aria-controls="recordings-panel" tabindex="-1">Recordings</button></div></div>
+    <div id="timeline-panel" role="tabpanel" aria-labelledby="timeline-tab">
+      <div class="filter-bar"><label class="search-box"><svg viewBox="0 0 20 20" fill="none" aria-hidden="true"><circle cx="8.5" cy="8.5" r="5.5" stroke="currentColor" stroke-width="1.5"/><path d="m13 13 4 4" stroke="currentColor" stroke-width="1.5"/></svg><input id="search" type="search" placeholder="Search experiments, corrections, evidence…" aria-label="Search journal"></label><label class="select-label"><span class="sr-only">Environment</span><select id="environment-filter"><option value="">All environments</option><option value="hardware">Physical robot</option><option value="simulation">Simulation</option><option value="analysis">Analysis</option><option value="planned">Planned</option></select></label><label class="select-label"><span class="sr-only">Outcome</span><select id="status-filter"><option value="">All outcomes</option><option value="completed">Completed</option><option value="incomplete">Incomplete</option><option value="planned">Planned</option><option value="failed">Failed</option></select></label></div>
+      <div class="history-layout"><aside class="timeline-sidebar" aria-label="Experiment list"><div class="list-heading"><span id="filtered-count">Loading history…</span><span>NEWEST FIRST</span></div><div id="event-list" class="event-list" aria-live="polite"><div class="empty-state">Loading the experiment record…</div></div></aside><article id="event-detail" class="event-detail" aria-label="Selected experiment"><div class="detail-empty"><span class="empty-glyph">⌁</span><h3>Every experiment leaves a trace.</h3><p>Select an event to review its outcome, recordings and supporting evidence.</p></div></article></div>
+    </div>
+    <div id="recordings-panel" role="tabpanel" aria-labelledby="recordings-tab" hidden><div class="recordings-heading"><p>Ordinary activity and preserved event clips. Resolution is reported from the recording.</p><label class="select-label"><span class="sr-only">Filter recording camera</span><select id="camera-filter"><option value="">All cameras</option><option value="0">Close view</option><option value="1">Overhead</option></select></label></div><div id="recordings-grid" class="recordings-grid"></div></div>
+  </section>
+</main>
+<footer><span>HEXAPOD 02 <span class="footer-separator">/</span> A workshop memory for people and agents.</span><span>Times shown in America/Los_Angeles</span></footer>
+<dialog id="contract-dialog"><div class="dialog-header"><div><p class="eyebrow">APPEND-ONLY INGESTION</p><h2>Feed the experiment journal</h2></div><button id="close-contract" class="close-button" type="button" aria-label="Close integration details">×</button></div><p>Record a public decision summary with source timestamps and evidence. Keep simulation, physical outcomes and planned actions distinct.</p><pre id="contract-content">Loading integration contract…</pre><a href="/api/manifest" class="inline-link" target="_blank" rel="noopener">Open machine-readable contract</a></dialog>
+</body>
+</html>

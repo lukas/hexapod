@@ -1235,6 +1235,11 @@ class Handler(BaseHTTPRequestHandler):
                 data = json.loads(body or "{}") if body else {}
             except ValueError:
                 data = {}
+            if ("recover_from_present" in data
+                    and type(data["recover_from_present"]) is not bool):
+                self._json(400, {"ok": False,
+                                 "error": "recover_from_present must be a JSON boolean"})
+                return
             if not BENCH:
                 self._json(400, {"ok": False, "error": "no bench"})
             else:
@@ -1250,7 +1255,8 @@ class Handler(BaseHTTPRequestHandler):
                     # "right" = arc turn, "hold" = heading hold;
                     # absent = today's naked path, bit-identical.
                     turn=(str(data["turn"]).strip().lower()
-                          if data.get("turn") else None)))
+                          if data.get("turn") else None),
+                    recover_from_present=data.get("recover_from_present", False)))
         elif path == "/api/rl/set_stance":
             try:
                 data = json.loads(body or "{}") if body else {}

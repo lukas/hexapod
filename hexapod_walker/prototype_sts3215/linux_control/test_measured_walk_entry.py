@@ -1,16 +1,104 @@
 """Measured walk entry keeps training observations separate from motor holds."""
 import json
 import time
+import threading
+from io import BytesIO
 from types import SimpleNamespace
 
 import numpy as np
 import pytest
 
 import rl_policy as p
+import web_drive
 from api.rl import RlApi
 from hexapod_core.joint_frame import walk_start_pose_degrees
 from rl_move.robot_state import RobotState
 from rl_move.action_decoder import JointActionDecoder, joint_action_decoder_from_cfg
+
+
+def _post_walk(monkeypatch, api, body):
+    """Exercise the real HTTP adapter without sockets or event-log writes."""
+    import command_journal
+    import event_log
+    monkeypatch.setattr(web_drive, "BENCH", api)
+    monkeypatch.setattr(web_drive, "SETUP", None)
+    monkeypatch.setattr(event_log, "emit_http", lambda *a, **kw: None)
+    monkeypatch.setattr(command_journal, "record", lambda *a, **kw: None)
+    handler = web_drive.Handler.__new__(web_drive.Handler)
+    raw = json.dumps(body).encode()
+    handler.path = "/api/rl/walk"
+    handler.command = "POST"
+    handler.headers = {"Content-Length": str(len(raw))}
+    handler.rfile = BytesIO(raw)
+    handler._peer = lambda: "test"
+    handler._reject_quarantined_bus = lambda: False
+    response = []
+    handler._json = lambda code, result: response.append((code, result))
+    handler.do_POST()
+    return response[0]
+
+
+@pytest.fixture
+def http_api(artifact, monkeypatch):
+    path, _, _ = artifact
+    api = RlApi()
+    api.drive = SimpleNamespace(bus=object(), dry_run=False,
+                                _lock=threading.RLock(), mode="idle", armed=True)
+    api._lock = threading.RLock()
+    api._demo_thread = None
+    api._demo_gen = 0
+    api._demo_abort = threading.Event()
+    for name in ("_bus_hot_begin", "_bus_hot_end", "_set_activity"):
+        monkeypatch.setattr(api, name, lambda *a: None, raising=False)
+    monkeypatch.setattr(api, "_bus_admission_error", lambda: None, raising=False)
+    monkeypatch.setattr(api, "_role_weights", lambda mode: path)
+    monkeypatch.setattr(api, "calibrate_state", lambda: {}, raising=False)
+    monkeypatch.setattr(p, "preflight", lambda *a, **kw: (True, "", {}))
+    calls = []
+
+    def run(_drive, mode, **kwargs):
+        calls.append((mode, kwargs))
+        return {"ok": True, "held_pose": True, "limped": False}
+
+    class ImmediateThread:
+        def __init__(self, *, target, daemon): self.target = target
+        def start(self): self.target()
+        def is_alive(self): return False
+
+    monkeypatch.setattr(p, "run_policy_move", run)
+    monkeypatch.setattr(threading, "Thread", ImmediateThread)
+    return api, calls
+
+
+@pytest.mark.parametrize("flag", [True, False, "absent"])
+def test_http_walk_forwards_measured_intent_to_policy_worker(http_api, monkeypatch, flag):
+    api, calls = http_api
+    body = dict(vx=.08, vy=0., duration_s=3., rot60=False)
+    if flag != "absent": body["recover_from_present"] = flag
+    code, result = _post_walk(monkeypatch, api, body)
+    assert code == 200 and result["ok"]
+    assert len(calls) == 1 and calls[0][0] == "walk"
+    assert calls[0][1].get("recover_from_present", False) is (flag is True)
+    assert calls[0][1]["duration_s"] == 3.
+    assert calls[0][1]["rot60"] is False
+
+
+def test_http_measured_walk_refusal_does_not_fall_back_to_normal_walk(http_api, monkeypatch):
+    api, calls = http_api
+    code, result = _post_walk(monkeypatch, api, dict(
+        vx=.08, vy=0., duration_s=2., rot60=False, recover_from_present=True))
+    assert code == 200 and not result["ok"]
+    assert "exact evaluated command" in result["error"]
+    assert calls == []
+
+
+@pytest.mark.parametrize("flag", ["true", "false", 1, 0, None])
+def test_http_walk_rejects_ambiguous_measured_flag(http_api, monkeypatch, flag):
+    api, calls = http_api
+    code, result = _post_walk(monkeypatch, api, dict(recover_from_present=flag))
+    assert code == 400 and not result["ok"]
+    assert "JSON boolean" in result["error"]
+    assert calls == []
 
 
 @pytest.fixture

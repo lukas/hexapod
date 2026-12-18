@@ -2150,6 +2150,37 @@ def _set_weight_bearing_torque(bus, limit: int | None = None) -> None:
                     f"torque limit {limit} not acknowledged by servo {sid}: {error}") from error
 
 
+def _fresh_hold_state(bus, est):
+    """One complete fresh read; no goal, profile or torque mutations."""
+    from motor_setup.feetech_bus import robot_pose_to_raw_degrees
+
+    state = est.update(want_full_feedback=True)
+    if (state is None or not state.bus_ok or not state.imu_ok
+            or not _AsyncSnapshotSampler._source_full_feedback_complete(state)
+            or not (state.timing or {}).get("feedback_sample_fresh")):
+        raise RuntimeError(
+            "arm requires fresh complete position, IMU and servo feedback")
+    source_age_s = 0.0
+    for key in ("pos_age_ms", "imu_age_ms"):
+        age_ms = float((state.timing or {}).get(key, float("inf")))
+        if (not math.isfinite(age_ms)
+                or not 0 <= age_ms <= DRIVE_ASYNC_STATE_MAX_AGE_S * 1000):
+            raise RuntimeError(f"arm requires fresh {key}")
+        source_age_s = max(source_age_s, age_ms / 1000.0)
+    q = np.asarray(state.joint_position, dtype=float)
+    if q.shape != (N_JOINTS,) or not np.all(np.isfinite(q)):
+        raise RuntimeError("arm requires all 18 finite measured joint positions")
+    degrees = (q * RAD2DEG).tolist()
+    # Validate the same servo boundary used by write_all. A measured pose
+    # outside it must be refused, never clipped into a different pose.
+    robot_pose_to_raw_degrees(degrees, getattr(bus, "trims", None))
+    host_age_s = time.monotonic() - float(state.timestamp)
+    if (not math.isfinite(host_age_s) or host_age_s < 0
+            or host_age_s + source_age_s > DRIVE_ASYNC_STATE_MAX_AGE_S):
+        raise RuntimeError("arm position sample is stale")
+    return state, source_age_s
+
+
 def _arm_present_pose(bus, drive, est, *, write_speed: int,
                       write_acc: int, abort_check, status: str,
                       initial_hold_entry: dict | None = None,
@@ -2163,30 +2194,9 @@ def _arm_present_pose(bus, drive, est, *, write_speed: int,
         if abort_check():
             raise RuntimeError("aborted before arm")
         _set_weight_bearing_torque(bus, torque_limit)
-        state = est.update(want_full_feedback=True)
-        if (state is None or not state.bus_ok or not state.imu_ok
-                or not _AsyncSnapshotSampler._source_full_feedback_complete(state)
-                or not (state.timing or {}).get("feedback_sample_fresh")):
-            raise RuntimeError(
-                "arm requires fresh complete position, IMU and servo feedback")
-        source_age_s = 0.0
-        for key in ("pos_age_ms", "imu_age_ms"):
-            age_ms = float((state.timing or {}).get(key, float("inf")))
-            if (not math.isfinite(age_ms)
-                    or not 0 <= age_ms <= DRIVE_ASYNC_STATE_MAX_AGE_S * 1000):
-                raise RuntimeError(f"arm requires fresh {key}")
-            source_age_s = max(source_age_s, age_ms / 1000.0)
+        state, source_age_s = _fresh_hold_state(bus, est)
         q = np.asarray(state.joint_position, dtype=float)
-        if q.shape != (N_JOINTS,) or not np.all(np.isfinite(q)):
-            raise RuntimeError("arm requires all 18 finite measured joint positions")
         degrees = (q * RAD2DEG).tolist()
-        # Validate the same servo boundary used by write_all. A measured pose
-        # outside it must be refused, never clipped into a different pose.
-        robot_pose_to_raw_degrees(degrees, getattr(bus, "trims", None))
-        host_age_s = time.monotonic() - float(state.timestamp)
-        if (not math.isfinite(host_age_s) or host_age_s < 0
-                or host_age_s + source_age_s > DRIVE_ASYNC_STATE_MAX_AGE_S):
-            raise RuntimeError("arm position sample is stale")
         if abort_check():
             raise RuntimeError("aborted before arm")
         hold_reader = getattr(bus, "acknowledged_hold", None)

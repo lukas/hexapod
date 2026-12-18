@@ -6,7 +6,9 @@ drive API with translation-only heartbeats; it never sends yaw. A
 normal trial starts from verified logical zero, runs the known STEP transition
 to the simulator walk-ready pose, records each policy episode, then performs a
 planned STEP lower. ``--learned-rise`` selects learned rise and lower roles
-together. Job completion preserves the controller output; it does not verify
+together. ``--standup-mode NAME --standup-speed 0.25`` explicitly selects a
+reviewed deployed STEP variant and tempo for both rise and planned lower.
+Job completion preserves the controller output; it does not verify
 landing or request limp. Robot-side policy guards remain authoritative.
 
 ``--job stand|lower|walk --recover-from-present`` explicitly requests the
@@ -30,6 +32,7 @@ import urllib.parse
 import urllib.request
 import uuid
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import cv2
@@ -37,8 +40,9 @@ import numpy as np
 
 
 from hexapod_core.joint_frame import FRAME_ROBOT_ABS, JOINT_CONTRACT
+from linux_control.rl_policy import _policy_walk_speed_band, policy_training_hz
 from rl_move.deployed_policy import WALK_OBS_DIMS, WALK_PHASE_OBS_DIMS
-from rl_move.np_policy import ARCH_DUAL_GRU, MODE_ONEHOT_ORDER
+from rl_move.np_policy import ARCH_DUAL_GRU, MODE_ONEHOT_ORDER, tick_obs_width
 from rl_move.scripts.experiment_run import RunJournal, actual_policies
 
 
@@ -60,6 +64,32 @@ JOYSTICK_RESPONSE_SEQUENCE = (
     ("gentle_right_arc", 3.0, 0.08, 0.0, -0.2),
     ("release_after_right_arc", 2.0, 0.0, 0.0, 0.0),
 )
+
+
+def reviewed_standup_payload(args: argparse.Namespace, direction: str) -> dict | None:
+    """Select a reviewed deployed variant without substituting another transition."""
+    mode = getattr(args, "standup_mode", None)
+    speed = getattr(args, "standup_speed", None)
+    if mode is None:
+        if speed is not None:
+            raise ValueError("--standup-speed requires --standup-mode")
+        return None
+    if not mode.strip():
+        raise ValueError("--standup-mode must name a reviewed deployed variant")
+    if (args.learned_rise or args.job or args.recover_from_present
+            or args.resume_walk_ready or args.acquire_current
+            or args.tuck_recovery or args.keep_current_walk_ready):
+        raise ValueError(
+            "--standup-mode requires a normal cycle from verified logical zero; "
+            "it cannot combine with --learned-rise, --job, or recovery/resume options")
+    if speed is not None and (not math.isfinite(speed) or not 0.25 <= speed <= 1.0):
+        raise ValueError("--standup-speed must be finite and in [0.25, 1]")
+    payload = {"mode": mode, "direction": direction,
+               "speed": speed if speed is not None else 1.0, "torque": 700}
+    if direction == "up":
+        # The normal cycle has already checked logical zero and fresh health.
+        payload["force"] = True
+    return payload
 
 
 def single_job_request(args: argparse.Namespace) -> tuple[str, dict] | None:
@@ -115,15 +145,15 @@ def single_job_request(args: argparse.Namespace) -> tuple[str, dict] | None:
     return f"/api/rl/{args.job}", body
 
 
-def measured_walk_v2_intent(request, body: dict) -> dict:
-    """Check selected-role metadata only; runtime admission remains authoritative."""
+def selected_walk_metadata(request) -> tuple[str | None, dict | None]:
+    """Resolve the same selected role as the controller, without bus traffic."""
     roles = request("/api/rl/roles")
     role_map = roles.get("roles") if isinstance(roles, dict) else None
     role = role_map.get("walk") if isinstance(role_map, dict) else None
     if (not isinstance(roles, dict) or not roles.get("ok")
             or not isinstance(role, dict) or "file" not in role
             or (role["file"] is not None and not isinstance(role["file"], str))):
-        raise ValueError("cannot resolve selected walk role for explicit v2 intent")
+        raise ValueError("cannot resolve selected walk role")
     name = role["file"]
     if name and name != "walk":
         payload = request("/api/rl/policies/" + urllib.parse.quote(str(name), safe=""))
@@ -132,6 +162,12 @@ def measured_walk_v2_intent(request, body: dict) -> dict:
         payload = request("/api/rl/policy")
         meta = (payload.get("walk") if isinstance(payload, dict)
                 and payload.get("ok") else None)
+    return name, meta if isinstance(meta, dict) else None
+
+
+def measured_walk_v2_intent(request, body: dict) -> dict:
+    """Check selected-role metadata only; runtime admission remains authoritative."""
+    name, meta = selected_walk_metadata(request)
     entry = meta.get("measured_walk_entry") if isinstance(meta, dict) else None
     command = {key: body[key] for key in ("vx", "vy", "duration_s", "rot60")}
     if (not isinstance(entry, dict) or entry.get("version") != 2 or entry.get("mode") != "walk"
@@ -1140,10 +1176,12 @@ class Trial:
 
     def validate_walk_policy(self) -> dict[str, Any]:
         """Fail closed on the deploy contract before moving to stand."""
-        policy = self.request("/api/rl/policy")
-        walk = policy.get("walk") if isinstance(policy, dict) else None
+        try:
+            role_file, walk = selected_walk_metadata(self.request)
+        except ValueError as issue:
+            raise RuntimeError(str(issue)) from issue
         if not isinstance(walk, dict):
-            raise RuntimeError(f"walk policy metadata unavailable: {policy}")
+            raise RuntimeError(f"walk policy metadata unavailable for role {role_file!r}")
         problems: list[str] = []
         if walk.get("joint_frame") != FRAME_ROBOT_ABS:
             problems.append(
@@ -1155,27 +1193,34 @@ class Trial:
                 f"joint_contract={walk.get('joint_contract')!r}, expected "
                 f"{JOINT_CONTRACT!r}"
             )
-        obs_dim = walk.get("obs_dim")
+        obs_dim = tick_obs_width(walk)
         if obs_dim not in WALK_OBS_DIMS:
             problems.append(f"unsupported walk obs_dim={walk.get('obs_dim')!r}")
+        selected = SimpleNamespace(meta=walk)
+        training_hz = None
         try:
-            training_hz = float(walk["training_hz"])
-        except (KeyError, TypeError, ValueError):
-            problems.append("training_hz is missing or invalid")
-        else:
-            if abs(training_hz - 100.0) > 1e-6:
-                problems.append(f"training_hz={training_hz}, expected 100")
-        try:
-            speed_min = float(walk["walk_speed_min_m_s"])
-            speed_max = float(walk["walk_speed_max_m_s"])
-        except (KeyError, TypeError, ValueError):
-            problems.append("trained walk speed band is missing or invalid")
-        else:
-            if not speed_min <= self.args.speed_m_s <= speed_max:
-                problems.append(
-                    f"requested {self.args.speed_m_s} m/s is outside trained "
-                    f"band [{speed_min}, {speed_max}]"
-                )
+            training_hz = policy_training_hz(selected)
+        except ValueError as issue:
+            problems.append(str(issue))
+        # Reuse the controller's legacy band only when the stamp is absent;
+        # a malformed explicit stamp remains a refusal, never a quiet fallback.
+        for key in ("walk_speed_min_m_s", "walk_speed_max_m_s"):
+            if key in walk:
+                try:
+                    value = float(walk[key])
+                    if not math.isfinite(value) or value <= 0:
+                        raise ValueError
+                except (TypeError, ValueError):
+                    problems.append(f"{key} is invalid")
+        speed_min, speed_max = _policy_walk_speed_band(selected)
+        if ("walk_speed_max_m_s" in walk and not problems
+                and float(walk["walk_speed_max_m_s"]) < speed_min):
+            problems.append("trained walk speed band is reversed")
+        if not speed_min <= self.args.speed_m_s <= speed_max:
+            problems.append(
+                f"requested {self.args.speed_m_s} m/s is outside controller "
+                f"band [{speed_min}, {speed_max}]"
+            )
         if obs_dim in WALK_PHASE_OBS_DIMS:
             try:
                 phase_hz = float(walk["phase_hz"])
@@ -1196,7 +1241,13 @@ class Trial:
             if list(walk.get("mode_onehot_order") or []) != list(
                     MODE_ONEHOT_ORDER):
                 problems.append("obs-81 policy has the wrong mode-onehot order")
-        self.event("walk_policy_contract", {"walk": walk, "problems": problems})
+        self.event("walk_policy_contract", {
+            "walk": walk, "problems": problems, "policy_hz": training_hz,
+            "role_file": role_file, "tick_obs_dim": obs_dim,
+            "effective_speed_band_m_s": [speed_min, speed_max],
+            "controller_default_speed_fields": [key for key in (
+                "walk_speed_min_m_s", "walk_speed_max_m_s") if key not in walk],
+        })
         if problems:
             raise RuntimeError("walk policy contract refused: " + "; ".join(problems))
         return walk
@@ -1263,11 +1314,13 @@ class Trial:
                     "learned": True,
                     "tilt_trip_deg": self.args.learned_rise_tilt_trip_deg,
                 }
-            reply = self.request("/api/rl/stand", stand_body)
+            reviewed = reviewed_standup_payload(self.args, "up")
+            reply = self.request("/api/standup" if reviewed else "/api/rl/stand",
+                                 reviewed or stand_body)
             self.event("stand_start", reply)
             if not isinstance(reply, dict) or not reply.get("ok"):
                 raise RuntimeError(f"stand refused: {reply}")
-            result = self.wait_job("stand", 45.0)
+            result = self.wait_job("stand", self.args.job_timeout_s if reviewed else 45.0)
             if not result.get("ok"):
                 # The stand endpoint applies a strict <=5 deg *start-pose*
                 # check before running the learned stance policy.  A guarded
@@ -1279,7 +1332,7 @@ class Trial:
                 # motion/current/thermal/fault failure still stops here.
                 error = str(result.get("error") or "")
                 verification_only = (
-                    "walk-ready start failed verification" in error
+                    reviewed is None and "walk-ready start failed verification" in error
                 )
                 post = (self.request("/api/rl/preflight?mode=walk")
                         if verification_only else None)
@@ -1342,10 +1395,13 @@ class Trial:
         alpha = getattr(self.args, "velocity_filter_alpha", None)
         if alpha is not None:
             payload["velocity_filter_alpha"] = alpha
+        hold_mode = getattr(self.args, "drive_hold_mode", None)
+        if hold_mode is not None:
+            payload["hold_mode"] = hold_mode
         return payload
 
     def drive_leg(self, name: str) -> None:
-        """Run one cardinal leg through the 100 Hz combined-snapshot drive path."""
+        """Run one cardinal leg at the selected policy's declared cadence."""
         unit_x, unit_y = DIRECTIONS[name]
         vx = unit_x * self.args.speed_m_s
         vy = unit_y * self.args.speed_m_s
@@ -1533,7 +1589,7 @@ class Trial:
                 loop_error = error
         self.results.append({
             "phase": name,
-            "transport": "drive_100hz_combined_snapshot",
+            "transport": "drive_combined_snapshot",
             "request": {"vx": vx, "vy": vy},
             "command_samples": samples,
             **duration_details,
@@ -1757,7 +1813,7 @@ class Trial:
         logs = self.pull_policy_logs(started_unix_s, "rl_drive_")
         self.results.append({
             "phase": "joystick_response",
-            "transport": "drive_100hz_policy_50hz_bus",
+            "transport": "drive",
             "heartbeat_hz": 10.0,
             "segments": segment_results,
             "stop": stop,
@@ -1773,10 +1829,16 @@ class Trial:
     def planned_lower(self) -> None:
         self.phase = "planned_lower"
         learned_lower = self.args.learned_rise
-        lower_preflight = self.request("/api/rl/preflight?mode=lower")
-        self.event("lower_preflight", lower_preflight)
-        if (not isinstance(lower_preflight, dict)
-                or not lower_preflight.get("ok")):
+        reviewed = reviewed_standup_payload(self.args, "down")
+        # A reviewed STEP variant owns its entry checks in /api/standup. The
+        # generic lower-role envelope and full-speed re-settle belong only to
+        # the existing default route, not this explicitly selected transition.
+        lower_preflight = None
+        if reviewed is None:
+            lower_preflight = self.request("/api/rl/preflight?mode=lower")
+            self.event("lower_preflight", lower_preflight)
+        if reviewed is None and (not isinstance(lower_preflight, dict)
+                                 or not lower_preflight.get("ok")):
             if learned_lower:
                 raise RuntimeError(
                     f"learned lower preflight refused; no STEP re-settle: "
@@ -1821,11 +1883,13 @@ class Trial:
                     f"lower preflight still failed after re-settle: "
                     f"{lower_preflight}"
                 )
-        reply = self.request("/api/rl/lower", {"learned": True} if learned_lower else {})
+        reply = self.request(
+            "/api/standup" if reviewed else "/api/rl/lower",
+            reviewed or ({"learned": True} if learned_lower else {}))
         self.event("lower_start", reply)
         if not isinstance(reply, dict) or not reply.get("ok"):
             raise RuntimeError(f"lower refused: {reply}")
-        result = self.wait_job("lower", 45.0)
+        result = self.wait_job("lower", self.args.job_timeout_s if reviewed else 45.0)
         if not result.get("ok"):
             raise RuntimeError(f"lower failed: {result}")
         # A timed worker completing does not establish foot contact or a
@@ -1930,6 +1994,10 @@ def main() -> int:
         "--learned-rise-tilt-trip-deg", type=float, default=8.0,
         help="roll/pitch trip for --learned-rise (robot clamps to 5..30 deg)",
     )
+    parser.add_argument("--standup-mode",
+                        help="reviewed deployed STEP variant for both rise and lower; normal zero-start cycle only")
+    parser.add_argument("--standup-speed", type=float,
+                        help="tempo in [0.25, 1] for both transitions; requires --standup-mode (default 1)")
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--run-id", help="stable identity for this execution, not a resume command")
     parser.add_argument("--campaign-id")
@@ -1988,9 +2056,11 @@ def main() -> int:
     )
     parser.add_argument(
         "--walk-transport", choices=("timed", "drive"), default="timed",
-        help=("timed uses /api/rl/walk; drive uses the live 100 Hz policy "
+        help=("timed uses /api/rl/walk; drive uses the selected policy's live "
               "loop with a combined motor-command/snapshot transaction each tick"),
     )
+    parser.add_argument("--drive-hold-mode", choices=("policy", "freeze"),
+                        help="explicit drive hold behavior; requires --walk-transport drive (default: controller choice)")
     parser.add_argument(
         "--resume-walk-ready", action="store_true",
         help=("allow a non-zero starting pose only when the robot's "
@@ -2026,6 +2096,7 @@ def main() -> int:
     if not 0.5 <= args.job_current_a <= 3.0 or not 5.0 <= args.job_tilt_deg <= 30.0:
         parser.error("job guards require current [0.5, 3] A and tilt [5, 30] degrees")
     try:
+        reviewed_standup_payload(args, "up")
         single_job_request(args)
     except ValueError as issue:
         parser.error(str(issue))
@@ -2037,6 +2108,8 @@ def main() -> int:
             parser.error("--velocity-filter-alpha must be finite and in [0, 1]")
         if args.walk_transport != "drive":
             parser.error("--velocity-filter-alpha requires --walk-transport drive")
+    if args.drive_hold_mode is not None and (args.walk_transport != "drive" or args.job):
+        parser.error("--drive-hold-mode requires a normal cycle with --walk-transport drive")
     if not 0.0 < args.speed_m_s <= 0.08:
         parser.error("--speed-m-s must be in (0, 0.08]")
     if not 3.0 <= args.duration_s <= 20.0:

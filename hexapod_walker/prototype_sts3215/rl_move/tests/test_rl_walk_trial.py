@@ -1297,3 +1297,119 @@ def test_communication_same_part_uses_both_exact_bounds_without_full_session_cop
     assert trial.communication_capture["range"]["source_paths"] == [path]
     assert trial.communication_capture["downloads"][0]["bytes"] == len(b"bounded-source-evidence\n")
     assert trial.communication_capture["errors"] == []
+
+
+def _observe_trial(tmp_path, monkeypatch, *, hold_s=0., terminal_at=1., fault_at=None,
+                   camera_failure_at=None, initially_running=True):
+    clock = _TrialClock()
+    monkeypatch.setattr(walk_trial.time, "monotonic", clock.monotonic)
+    monkeypatch.setattr(walk_trial.time, "time", clock.time)
+    monkeypatch.setattr(walk_trial.time, "sleep", clock.sleep)
+    trial = walk_trial.Trial.__new__(walk_trial.Trial)
+    trial.args = _job_args("observe", observe_hold_s=hold_s, job_timeout_s=5.)
+    trial.output_dir, trial.base = tmp_path, "http://offline.invalid"
+    trial.motion_started, trial.completed = False, False
+    trial.results = []
+    calls, events = [], []
+    def camera():
+        if camera_failure_at is not None and clock.now >= camera_failure_at:
+            raise RuntimeError("camera failed while holding")
+    trial.recorder = SimpleNamespace(assert_live=camera)
+    trial.event = lambda name, detail="": events.append((name, detail))
+    def request(path, body=None):
+        calls.append((path, body))
+        assert body is None, "observer does not request motion"
+        if path == "/api/robot":
+            return {"armed": True, "demo": {"name": "qualified_stand", "status": "done",
+                    "running": initially_running and clock.now < terminal_at}}
+        if path == "/api/calibrate":
+            return {"result": {"ok": True}}
+        assert path == "/api/feedback"
+        feedback = _complete_job_feedback(clock.time())
+        if fault_at is not None and clock.now >= fault_at:
+            feedback["joints"][0]["cur_a"] = 2.5
+        return feedback
+    trial.request = request
+    monkeypatch.setattr(walk_trial, "_request", lambda base, path, **kwargs:
+                        calls.append((path, kwargs.get("text_body"))))
+    return trial, clock, calls, events
+
+
+def test_observer_confirms_hard_fault_while_armed_idle_and_sends_x(tmp_path, monkeypatch):
+    trial, clock, calls, _ = _observe_trial(tmp_path, monkeypatch,
+        initially_running=False, fault_at=0.)
+    with pytest.raises(walk_trial.ConfirmedHealthTrip, match="overcurrent"):
+        trial.single_job()
+    assert not trial.motion_started and not trial.completed
+    assert clock.now == pytest.approx(.4)  # three distinct source times, not duplicate reads
+    assert [item for item in calls if item[1] is not None] == [("/cmd", "X")]
+
+
+def test_observer_hard_fault_in_post_terminal_hold_sends_x(tmp_path, monkeypatch):
+    trial, _, calls, events = _observe_trial(tmp_path, monkeypatch,
+        hold_s=3., fault_at=1.4)
+    with pytest.raises(walk_trial.ConfirmedHealthTrip, match="overcurrent"):
+        trial.single_job()
+    assert any(name == "hold_observation_started" for name, _ in events)
+    assert [item for item in calls if item[1] is not None] == [("/cmd", "X")]
+    assert not trial.completed
+
+
+def test_observer_camera_failure_preserves_healthy_stationary_hold(tmp_path, monkeypatch):
+    trial, _, calls, events = _observe_trial(tmp_path, monkeypatch,
+        hold_s=3., camera_failure_at=1.4)
+    with pytest.raises(RuntimeError, match="camera failed"):
+        trial.single_job()
+    assert all(body is None for _, body in calls)
+    assert not trial.motion_started and not trial.completed
+    assert any(name == "failure_pause_holding_stationary_pose" for name, _ in events)
+
+
+@pytest.mark.parametrize("hold_s", [0., 2.])
+def test_observer_terminal_has_only_explicit_additional_hold_budget(tmp_path, monkeypatch, hold_s):
+    trial, clock, calls, events = _observe_trial(tmp_path, monkeypatch,
+        hold_s=hold_s, terminal_at=4.7)
+    trial.single_job()
+    assert trial.completed and not trial.motion_started
+    assert clock.now == pytest.approx(4.8 + hold_s)
+    assert sum(path == "/api/calibrate" for path, _ in calls) == 1
+    assert all(body is None for _, body in calls)
+    if hold_s:
+        hold = trial.results[-1]["hold_observation"]
+        assert hold["observed_s"] == pytest.approx(hold_s)
+        assert hold["armed"] and not hold["motion_requested"]
+    else:
+        assert "hold_observation" not in trial.results[-1]
+        assert not any(name == "hold_observation_started" for name, _ in events)
+
+
+def test_post_terminal_hold_budget_never_extends_active_job_timeout(tmp_path, monkeypatch):
+    trial, clock, _, events = _observe_trial(tmp_path, monkeypatch,
+        hold_s=30., terminal_at=20.)
+    stops = []
+    trial.stop_monitored_job = stops.append
+    with pytest.raises(RuntimeError, match="bounded job monitor timed out"):
+        trial.single_job()
+    assert clock.now == pytest.approx(5.) and len(stops) == 1
+    assert not any(name == "hold_observation_started" for name, _ in events)
+
+
+@pytest.mark.parametrize("job,hold_s", [("walk", 30.), ("observe", -1.),
+                                       ("observe", 121.), ("observe", float("nan"))])
+def test_hold_observation_option_requires_explicit_bounded_observer(job, hold_s):
+    with pytest.raises(ValueError, match="observe-hold-s"):
+        walk_trial.single_job_request(_job_args(job, observe_hold_s=hold_s))
+
+
+def test_observer_reports_lost_armed_hold_without_rearming(tmp_path, monkeypatch):
+    trial, clock, calls, _ = _observe_trial(tmp_path, monkeypatch, hold_s=3.)
+    request = trial.request
+    def lost_torque(path, body=None):
+        result = request(path, body)
+        if path == "/api/robot" and clock.now >= 1.4:
+            result["armed"] = False
+        return result
+    trial.request = lost_torque
+    with pytest.raises(RuntimeError, match="lost armed hold"):
+        trial.single_job()
+    assert all(body is None for _, body in calls) and not trial.completed

@@ -131,7 +131,10 @@ def review(events: list[dict], *, budgets: dict | None = None) -> dict:
             "budgets_per_run": budgets, "usage_per_run": usage,
             "backlog": sorted(backlog, key=lambda item: (item["rule"], item["id"])),
             "next_action": "Review one deduplicated item, then implement one isolated offline code or documentation change and replay its fixture.",
-            "auto_edits": False, "model_calls": 0, "motion_authority": False}
+            "auto_edits": False, "model_calls": 0,
+            "model_calls_scope": "offline_reviewer_only",
+            "usage_scope": "recorded_public_metadata_only; missing external campaign usage is unknown",
+            "campaign_model_calls": None, "motion_authority": False}
 
 
 def main() -> int:

@@ -197,6 +197,7 @@ def test_armed_idle_after_measurement_only_reads_without_rebasing_targets(monkey
         bus=SimpleNamespace(_telemetry_sink=object(), read_snapshot=lambda: reads.append(True)))
     drive._sample_hold_snapshot = lambda: controller.DriveController._sample_hold_snapshot(drive)
     drive._timed_walk_tick = lambda now: controller.DriveController._timed_walk_tick(drive, now)
+    drive._sample_timed_walk_health = lambda now: controller.DriveController._sample_timed_walk_health(drive, now)
     monkeypatch.setattr(controller, "SCRIPTED_SNAPSHOT_WRITES", True)
     monkeypatch.setattr(controller, "HOLD_SNAPSHOT_EVERY", 1)
     controller.DriveController._loop(drive)

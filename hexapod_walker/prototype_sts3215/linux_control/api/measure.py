@@ -278,6 +278,8 @@ class MeasureApi:
                     self._demo_status = f"error: {e}"
             finally:
                 self._bus_hot_end()
+                if generation is not None:
+                    d.release_timed_walk_observation(generation)
                 if gen == self._demo_gen:
                     with self._lock:
                         st = self._demo_status

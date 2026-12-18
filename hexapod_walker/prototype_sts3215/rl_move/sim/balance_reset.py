@@ -23,6 +23,46 @@ from rl_move.robot_state import DEG2RAD, N_JOINTS
 _QUAD_TUCK_ROBOT_RAD = (0.0, -1.10, 1.30)
 
 
+def reset_plant_contract(cfg, plant_deg, default_factory):
+    """Resolve an opt-in synthetic plant without changing legacy resets."""
+    section = cfg.get("reset", {})
+    configured = section.get("plant_deg")
+    preserve = section.get("preserve_plant_goal", False)
+    if type(preserve) not in (bool, int, float) or preserve not in (0, 1):
+        raise ValueError("reset.preserve_plant_goal must be boolean or 0/1")
+    if configured is not None:
+        q = np.asarray(configured, dtype=float)
+        if q.shape != (N_JOINTS,) or not np.isfinite(q).all():
+            raise ValueError("reset.plant_deg requires 18 finite robot_abs degrees")
+        if plant_deg is not None and not np.allclose(q, plant_deg, rtol=0, atol=1e-12):
+            raise ValueError("reset.plant_deg conflicts with explicit plant_deg")
+        from motor_setup.feetech_bus import robot_pose_to_raw_degrees
+        from hexapod_core.hardware_envelope import clip_robot_abs
+        robot_pose_to_raw_degrees(q)
+        safety = cfg.get("safety", {})
+        clipped = clip_robot_abs(q, float(safety.get("hip_min_deg", -80.)),
+                                 float(safety.get("knee_hinge_max_deg", 150.)))
+        if not np.allclose(q, clipped, rtol=0, atol=1e-12):
+            raise ValueError("reset.plant_deg exceeds the configured joint envelope")
+        plant_deg = q
+    if preserve and configured is None:
+        raise ValueError("reset.preserve_plant_goal requires explicit reset.plant_deg")
+    q = (np.asarray(plant_deg, dtype=float).reshape(N_JOINTS)
+         if plant_deg is not None else default_factory())
+    return q, bool(preserve)
+
+
+def settle_explicit_plant_hold(env):
+    """Settle nominal contacts under the fixed goal; never replace physical q."""
+    goal = env._plant_deg * DEG2RAD
+    env._profile.reset(env._logical_to_mujoco_q(goal))
+    env._cmd = goal.copy()
+    # Same total reset time as the legacy 0.4 + 0.5 + 0.3 s reset, but
+    # no limp/contact-friction override and no goal rebase to a sagged pose.
+    env._settle(1.2)
+    env._q_nom = env._mujoco_to_logical_q(env.data.qpos[env._qadr].copy())
+
+
 def spawn_pose_q_start(env, start_at):
     """Start-pose (spawn) selection by start kind; moved verbatim from
     SimHexapodBalanceEnv._reset_begin.

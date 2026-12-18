@@ -67,6 +67,7 @@ from .balance_helpers import (
 )
 from .balance_reset import (
     reset_gravity_ease, reset_mode_seq_and_goal, spawn_pose_q_start,
+    reset_plant_contract, settle_explicit_plant_hold,
 )
 from .balance_reward_hold import (
     hold_minload_shortfall_reward, hold_still_gate_reward,
@@ -712,8 +713,9 @@ class SimHexapodBalanceEnv(_GymBase):
         self._reset_start_offset_rad: np.ndarray | None = None
         self._reset_start_bad_joints: list[int] = []
 
-        self._plant_deg = (np.asarray(plant_deg, dtype=float).reshape(N_JOINTS)
-                           if plant_deg is not None else _default_plant_deg())
+        self._plant_deg, self._preserve_plant_goal = reset_plant_contract(
+            self.cfg, plant_deg, _default_plant_deg)
+        self._reset_preserved_plant_goal = False
 
         self.ik = FixedFootBodyIK(cfg=self.cfg)
         self.safety = SafetyLayer(self.cfg)
@@ -2106,28 +2108,23 @@ class SimHexapodBalanceEnv(_GymBase):
             self._backlash = None
         self._backlash_prev_force[:] = 0.0
         self._cmd = self._mujoco_to_logical_q(q_start)
-        # Settle with slippery feet AND limp servos first: when a
-        # human sets the robot down (torque off), feet micro-slip and
-        # joints sag until the structure reaches a passive
-        # equilibrium — otherwise randomized geometry + pinned
-        # contacts leave the legs isometrically preloaded at 2-3 A
-        # from step 0.
-        fr = self.model.geom_friction[:, 0].copy()
-        self.model.geom_friction[:, 0] = self.SLIP_MU
-        self._settle(0.4)      # stiff: reach the commanded pose
-        self._settle(0.5, limp=True)  # limp: bleed contact preload
-        self.model.geom_friction[:, 0] = fr
-
-        # Hold-current semantics, same as the hardware env: nominal is the
-        # pose the robot actually SETTLED at (however badly it was placed),
-        # not the ideal plant. Capturing the PASSIVE equilibrium means
-        # "hold this pose" needs ~zero torque — like hardware, where
-        # q_nom is read from encoders while the servos are unloaded.
-        q_nom_mujoco = self.data.qpos[self._qadr].copy()
-        self._q_nom = self._mujoco_to_logical_q(q_nom_mujoco)
-        self._profile.reset(q_nom_mujoco)
-        self._cmd = self._q_nom.copy()
-        self._settle(0.3)
+        self._reset_preserved_plant_goal = (
+            self._preserve_plant_goal
+            and getattr(self._goal_traj, "start_at", "plant") == "plant")
+        if self._reset_preserved_plant_goal:
+            settle_explicit_plant_hold(self)
+        else:
+            # Legacy passive-contact reset, unchanged unless opted in.
+            fr = self.model.geom_friction[:, 0].copy()
+            self.model.geom_friction[:, 0] = self.SLIP_MU
+            self._settle(0.4)
+            self._settle(0.5, limp=True)
+            self.model.geom_friction[:, 0] = fr
+            q_nom_mujoco = self.data.qpos[self._qadr].copy()
+            self._q_nom = self._mujoco_to_logical_q(q_nom_mujoco)
+            self._profile.reset(q_nom_mujoco)
+            self._cmd = self._q_nom.copy()
+            self._settle(0.3)
         self._apply_walk_reverse_handoff()
         obs, info = self._reset_finalize()
         probe_n = self._reset_history_probe_steps()
@@ -2153,7 +2150,8 @@ class SimHexapodBalanceEnv(_GymBase):
             self._q_nom,
             plant_q_rad=self._plant_deg * DEG2RAD,
         )
-        self.safety.set_nominal(self._q_nom)
+        self.safety.set_nominal(self._cmd if self._reset_preserved_plant_goal
+                                else self._q_nom)
         self._cur_filt = None
         self._height_vel_est = None
         self._height_vel_mps = 0.0
@@ -2486,6 +2484,11 @@ class SimHexapodBalanceEnv(_GymBase):
                              - self._tilt_ref0[0]) * RAD2DEG,
             "randomization": None if er is None else er.summary(),
         }
+        if self._reset_preserved_plant_goal:
+            info["reset_held_goal_deg"] = (self._cmd * RAD2DEG).tolist()
+            info["reset_encoder_deg"] = (
+                self._state.joint_position * RAD2DEG).tolist()
+            info["reset_goal_source"] = "explicit_nominal_plant"
         if self._reset_start_offset_rad is not None:
             info["reset_start_jitter"] = {
                 "bad_start_joints": list(self._reset_start_bad_joints),

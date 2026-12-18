@@ -648,27 +648,26 @@ def test_aborted_pose_does_not_apply_planned_limp_after(rig, monkeypatch):
     assert drive.armed and api._activity == 'armed' and api._demo_status == 'aborted'
 
 
-def test_midglide_abort_keeps_stop_hold_without_planned_release(rig, monkeypatch):
+def test_midglide_abort_retains_ack_goal_without_encoder_rebase_or_release(rig, monkeypatch):
     api, drive, bus, goal = rig
     stopped = [0., 9.5, 79.5] * 6
 
     def write(b, target, live, **kw):
         b.target(target)
+        bus.arm_state.joint_position = np.radians(stopped)
         api._demo_abort.set()  # abort after the requested target was sent
 
-    def hold(b, live):
-        b.target(stopped)
-        return stopped
-
     monkeypatch.setattr(inplace_demos, '_write_pose', write)
-    monkeypatch.setattr(inplace_demos, '_hold_here', hold)
+    monkeypatch.setattr(bus, 'write_all', lambda *a, **kw: pytest.fail('no abort rewrite'))
+    monkeypatch.setattr(inplace_demos, '_hold_here', lambda *a: pytest.fail('no legacy abort read'))
     for name in ('_live_robot_ids', '_enable_torque', '_read_pose'):
         monkeypatch.setattr(inplace_demos, name,
                             lambda *a: pytest.fail('no repeat arming or initial pose read'))
     result = api.command_pose(goal, limp_after=True)
-    assert not result['ok'] and not result['limped']
-    assert bus.calls == [('target', tuple(goal)), ('target', tuple(stopped))]
-    assert bus.hold['goal_deg'] == stopped
+    assert not result['ok'] and not result['limped'] and result['last_goal_preserved']
+    assert bus.calls == [('target', tuple(goal))]
+    assert bus.hold['goal_deg'] == goal
+    assert result['held_goal'] == bus.hold and result['motion_state'] == 'unverified'
     assert drive.armed and api._activity == 'armed' and api._bus_hot == 0
 
 
@@ -679,3 +678,128 @@ def test_failure_before_bus_hot_does_not_release_another_owner(rig, monkeypatch)
     result = api.command_pose(goal)
     assert result["ok"] is False and api._bus_hot == 2
     assert drive.armed is True and bus.calls == []
+
+
+def test_synchronous_pose_registers_owner_and_controlled_stop_waits_for_it(rig, monkeypatch):
+    from api.demos import DemosApi
+    from types import MethodType
+    api, drive, bus, goal = rig
+    monkeypatch.setattr(api, '_preempt_demo_thread',
+                        MethodType(DemosApi._preempt_demo_thread, api), raising=False)
+    entered = threading.Event()
+    release_http = threading.Event()
+    results = []
+    stopped = [0., 9.5, 79.5] * 6
+    def write(b, q, live, **kw):
+        b.target(q)
+        b.hold['goal_counts'] = list(range(2048, 2066))
+        bus.arm_state.joint_position = np.radians(stopped)
+        entered.set()
+        assert api._demo_abort.wait(1.), 'stop never signaled the pose owner'
+    monkeypatch.setattr(inplace_demos, '_write_pose', write)
+    monkeypatch.setattr(bus, 'write_all', lambda *a, **kw: pytest.fail('no abort rewrite'))
+    monkeypatch.setattr(inplace_demos, '_hold_here', lambda *a: pytest.fail('legacy abort path'))
+    def request_thread():
+        results.append(api.command_pose(goal, limp_after=True))
+        assert release_http.wait(1.), 'stop waited for HTTP keep-alive instead of motion ownership'
+    worker = threading.Thread(target=request_thread)
+    worker.start()
+    try:
+        assert entered.wait(1.)
+        assert api._demo_thread is worker
+        assert api.demo_state()['running'] and api.demo_state()['bus_hot']
+        stopped_reply = DemosApi.stop_demo(api)
+        assert not stopped_reply['ok'] and stopped_reply['worker_stopped']
+        assert stopped_reply['motion_state'] == 'unverified'
+        assert not stopped_reply['demo']['running']
+        assert worker.is_alive() and not release_http.is_set()
+        repeated = DemosApi.stop_demo(api)
+        assert not repeated['ok'] and repeated['worker_stopped']
+        assert repeated['motion_state'] == 'unverified'
+        assert repeated['held_goal'] == bus.hold
+    finally:
+        api._demo_abort.set()
+        release_http.set()
+        worker.join(1.)
+    assert not worker.is_alive() and api._demo_thread is None
+    assert results[0]['last_goal_preserved'] and not results[0]['limped']
+    assert results[0]['held_goal'] == bus.hold
+    assert results[0]['held_goal']['goal_counts'] == list(range(2048, 2066))
+    assert results[0]['torque_command_state'] == 'on' and results[0]['torque_state'] == 'unverified'
+    assert bus.calls == [('target', tuple(goal))]
+    assert drive.armed and drive.mode == 'idle' and api._bus_hot == 0
+
+
+def test_stop_never_claims_success_when_pose_owner_cannot_exit(rig, monkeypatch):
+    from api.demos import DemosApi
+    from types import MethodType
+    api, drive, bus, _ = rig
+    joins = []
+    now = [0.]
+    def join(timeout):
+        joins.append(timeout)
+        now[0] += timeout
+    monkeypatch.setattr('api.demos.time.monotonic', lambda: now[0])
+    api._demo_thread = SimpleNamespace(is_alive=lambda: True,
+                                      join=join)
+    api._demo_name = 'api_pose'
+    monkeypatch.setattr(api, '_preempt_demo_thread',
+                        MethodType(DemosApi._preempt_demo_thread, api), raising=False)
+    result = DemosApi.stop_demo(api)
+    assert not result['ok'] and not result['worker_stopped']
+    assert result['demo']['running'] and result['motion_state'] == 'unverified'
+    assert api._demo_abort.is_set() and sum(joins) == pytest.approx(4.)
+    assert max(joins) <= .05
+    assert bus.calls == [] and drive.armed
+
+
+def test_completed_pose_publishes_released_owner_and_bus(rig, monkeypatch):
+    api, _, _, goal = rig
+    monkeypatch.setattr(inplace_demos, 'ease_to_pose', lambda *a, **kw: True)
+    def robot_snapshot():
+        assert api._demo_thread is None and api._bus_hot == 0
+        return {'demo': api.demo_state()}
+    monkeypatch.setattr(api, 'robot_state', robot_snapshot)
+    result = api.command_pose(goal)
+    assert result['ok']
+    assert not result['demo']['running'] and not result['demo']['bus_hot']
+    assert not result['robot']['demo']['running']
+
+
+@pytest.mark.parametrize('failure', ['stale_abort', 'superseded'])
+def test_pose_abort_does_not_write_from_stale_data_or_after_supersession(rig, monkeypatch, failure):
+    api, drive, bus, goal = rig
+    newer = SimpleNamespace(is_alive=lambda: True)
+    def write(b, q, live, **kw):
+        b.target(q)
+        api._demo_abort.set()
+        if failure == 'stale_abort':
+            bus.arm_state.timing['pos_age_ms'] = 500.
+        else:
+            api._demo_gen += 1
+            api._demo_thread = newer
+    monkeypatch.setattr(inplace_demos, '_write_pose', write)
+    monkeypatch.setattr(inplace_demos, '_hold_here', lambda *a: pytest.fail('legacy abort path'))
+    result = api.command_pose(goal, limp_after=True)
+    assert not result['ok'] and bus.calls == [('target', tuple(goal))]
+    assert drive.armed and bus.hold['goal_deg'] == goal
+    if failure == 'stale_abort':
+        assert result['last_goal_preserved'] and result['held_goal'] == bus.hold
+        assert result['motion_state'] == 'unverified' and api._demo_thread is None
+    else:
+        assert result['aborted'] and api._demo_thread is newer
+
+
+def test_aborted_pose_with_unknown_ack_revokes_logical_permission_without_limp(rig, monkeypatch):
+    api, drive, bus, goal = rig
+    def write(b, q, live, **kw):
+        b.target(q)
+        b.hold = None
+        api._demo_abort.set()
+    monkeypatch.setattr(inplace_demos, '_write_pose', write)
+    monkeypatch.setattr(inplace_demos, '_hold_here', lambda *a: pytest.fail('no encoder rebase'))
+    result = api.command_pose(goal, limp_after=True)
+    assert not result['ok'] and not result['limped'] and not drive.armed
+    assert result['torque_command_state'] == result['motion_state'] == 'unverified'
+    assert bus.calls == [('target', tuple(goal))]
+    assert api._demo_thread is None and api._bus_hot == 0

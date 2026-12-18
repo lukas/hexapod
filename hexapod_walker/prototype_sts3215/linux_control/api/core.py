@@ -988,10 +988,17 @@ class CoreApi:
                     "worst_joint": worst_joint,
                     "robot": self.robot_state()}
 
-        self._demo_gen += 1
-        gen = self._demo_gen
-        self._demo_abort.clear()
+        owner = threading.current_thread()
+        tracker = CurrentPeakTracker()
         with self._lock:
+            # The HTTP handler is the synchronous motion worker. Register it
+            # with existing stop/join ownership before admitting any writes.
+            if self._demo_thread and self._demo_thread.is_alive():
+                return {"ok": False, "error": "another motion owner started during pose admission"}
+            self._demo_thread = owner
+            self._demo_gen += 1
+            gen = self._demo_gen
+            self._demo_abort.clear()
             self._demo_name = "api_pose"
             self._demo_status = f"{label} · {seconds:.1f}s · τ{torque}"
             self._demo_params = {
@@ -1001,15 +1008,14 @@ class CoreApi:
                 "worst_joint": worst_joint,
             }
             self._demo_telemetry = None
-        self._set_activity("demo", self._demo_status)
-
         d = self.drive
         live: set[int] = set()
-        tracker = CurrentPeakTracker()
         ok = False
         bus_hot = False
         limp_completed = False
+        aborted_hold = None
         try:
+            self._set_activity("demo", self._demo_status)
             self._bus_hot_begin()
             bus_hot = True
             check = lambda: self._demo_abort.is_set() or gen != self._demo_gen
@@ -1075,6 +1081,11 @@ class CoreApi:
             if gen != self._demo_gen:
                 return {"ok": False, "aborted": True,
                         "error": "superseded by another job"}
+            if not ok:
+                reader = getattr(d.bus, "acknowledged_hold", None)
+                aborted_hold = reader() if callable(reader) else None
+                if aborted_hold is None:
+                    raise RuntimeError("pose aborted; retained goal/torque proof unavailable, motion unverified")
             if ok and limp_after:
                 _limp_all(d.bus, live)
                 limp_completed = True
@@ -1093,8 +1104,20 @@ class CoreApi:
                     "peak_a": round(tracker.peak_a, 3),
                     "peak_joint": tracker.peak_joint,
                 }
+                if not ok:
+                    self._demo_telemetry.update(
+                        aborted=True, last_goal_preserved=True, held_goal=aborted_hold,
+                        torque_command_state="on", torque_state="unverified",
+                        motion_state="unverified")
             self._set_activity("armed" if d.armed else "limp",
                                self._demo_status)
+            # Motion and bus cleanup finish before publishing completion.
+            # The HTTP/1.1 request thread may remain alive for keep-alive.
+            self._bus_hot_end()
+            bus_hot = False
+            with self._lock:
+                if self._demo_thread is owner:
+                    self._demo_thread = None
             return {
                 "ok": bool(ok),
                 "label": label,
@@ -1109,6 +1132,10 @@ class CoreApi:
                 "live": sorted(live),
                 "demo": self.demo_state(),
                 "robot": self.robot_state(),
+                **({"aborted": True, "last_goal_preserved": True,
+                    "held_goal": aborted_hold, "torque_command_state": "on",
+                    "torque_state": "unverified", "motion_state": "unverified"}
+                   if not ok else {}),
             }
         except Exception as e:
             if gen != self._demo_gen:
@@ -1169,8 +1196,13 @@ class CoreApi:
                 pass
             return result
         finally:
-            if bus_hot:
-                self._bus_hot_end()
+            try:
+                if bus_hot:
+                    self._bus_hot_end()
+            finally:
+                with self._lock:
+                    if self._demo_thread is owner:
+                        self._demo_thread = None
 
     def _enter_stand_hold(self) -> None:
         """Keep re-holding the sim walk-ready stance after planted demos."""

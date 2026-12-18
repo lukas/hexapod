@@ -185,7 +185,16 @@ class DemosApi:
         with self._lock:
             self._demo_status = "stopping"
         self._set_activity("stopping", reason)
-        t.join(timeout=float(timeout))
+        if self._demo_name == "api_pose":
+            # Its HTTP/1.1 thread can outlive the synchronous motion owner.
+            deadline = time.monotonic() + float(timeout)
+            while self._demo_thread is t and t.is_alive():
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                t.join(timeout=min(0.05, remaining))
+        else:
+            t.join(timeout=float(timeout))
         still = bool(self._demo_thread and self._demo_thread.is_alive())
         if still:
             with self._lock:
@@ -228,6 +237,8 @@ class DemosApi:
         SyncWrite + HOLD was hanging the MCU bridge and leaving status at
         ``stopping`` forever."""
         prev = self._demo_name or ""
+        pose_active = (prev == "api_pose" and self._demo_thread is not None
+                       and self._demo_thread.is_alive())
         ok = self._preempt_demo_thread(reason=prev or "stop", timeout=4.0)
         try:
             from inplace_demos import QUAD_STREAM_DEMOS
@@ -246,7 +257,21 @@ class DemosApi:
                 self._activity_detail = (
                     "quad stop aborted; check robot"
                     if prev.startswith("quad_") else "aborted")
-        return {"ok": True, "demo": self.demo_state(), "robot": self.robot_state()}
+        result = {"ok": ok, "worker_stopped": ok,
+                  "demo": self.demo_state(), "robot": self.robot_state()}
+        if not ok:
+            result["error"] = "motion worker did not stop; motion remains unverified"
+        telemetry = result["demo"].get("telemetry") or {}
+        if pose_active or (prev == "api_pose" and telemetry.get("motion_state") == "unverified"):
+            # The servo owns its already-written trajectory. Stopping host
+            # polling cannot prove physical stop, and copying encoders would
+            # remove loaded holding offsets. Keep that distinction explicit.
+            result.update(ok=False, motion_state="unverified",
+                          error="pose owner stop requested; retained servo goal may still be moving")
+            for key in ("last_goal_preserved", "held_goal", "torque_command_state", "torque_state"):
+                if key in telemetry:
+                    result[key] = telemetry[key]
+        return result
 
     def estop(self) -> dict:
         """TRUE emergency stop: kill the demo/RL worker AND limp, in order.

@@ -972,6 +972,9 @@ def ease_to_pose(bus: FeetechBus, goal: list[float], *,
     ``_arrival_read`` opts that API path into verified arrival: it returns
     fresh complete robot_abs positions or None. Three distinct samples must
     reach the servo-relative tolerance; timeout raises without another write.
+    That API path retains its acknowledged goal on abort: rebasing all
+    joints to encoders can remove loaded preload and drop the body. Ending
+    polling does not prove that the retained servo-side profile stopped.
     """
     if _arrival_read is not None and (_admitted_start is None or contact_current_a is not None):
         raise ValueError("verified arrival requires an admitted start and no contact-stop shortcut")
@@ -1016,8 +1019,11 @@ def ease_to_pose(bus: FeetechBus, goal: list[float], *,
     tick = 0
     while time.monotonic() - t0 < timeout:
         if check():
-            _hold_here(bus, live)
-            print(f"    {label} aborted — holding here.")
+            if _arrival_read is None:
+                _hold_here(bus, live)
+                print(f"    {label} aborted — holding here.")
+            else:
+                print(f"    {label} aborted — last goal retained; motion unverified.")
             return False
         time.sleep(0.1)
         tick += 1

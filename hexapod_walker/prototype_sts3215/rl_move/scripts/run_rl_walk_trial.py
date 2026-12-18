@@ -1433,6 +1433,7 @@ class Trial:
         duration_details: dict[str, Any] = {}
         loop_error: Exception | None = None
         server_cap_candidate: dict[str, Any] | None = None
+        ready_for_command = False
         try:
             startup_deadline = command_started_s + 8.0
             self.event("walk_request", {
@@ -1448,7 +1449,11 @@ class Trial:
                 if activation_s is None and time.monotonic() >= startup_deadline:
                     raise RuntimeError("drive did not engage within 8 seconds")
                 response = self.request("/api/rl/drive/cmd", {
-                    "vx": vx, "vy": vy, "wz": 0.0, "dh": 0.0,
+                    # Loading/warmup can delay this reply beyond the command
+                    # lease. Keep it neutral until the live loop is waiting.
+                    "vx": vx if ready_for_command else 0.0,
+                    "vy": vy if ready_for_command else 0.0,
+                    "wz": 0.0, "dh": 0.0,
                     "command_owner": self._drive_command_owner,
                 })
                 now = time.monotonic()
@@ -1476,6 +1481,12 @@ class Trial:
                     self.event("drive_live", response["live"])
                 if live.get("stopping"):
                     raise RuntimeError(f"controller stopped during drive: {live}")
+                if (not ready_for_command
+                        and live.get("waiting_for_drive_command") is True
+                        and live.get("model") == "waiting"
+                        and live.get("walk_arming") is False):
+                    ready_for_command = True
+                    self.event("drive_ready_for_command", live)
                 try:
                     live_t = float(live.get("t_s"))
                 except (TypeError, ValueError):
@@ -1504,7 +1515,7 @@ class Trial:
                 except (KeyError, TypeError, ValueError):
                     command_matches = False
                 if activation_s is None:
-                    if advanced and engaged and command_matches:
+                    if ready_for_command and advanced and engaged and command_matches:
                         activation_s = now
                         activation_unix_s = time.time()
                         self.event("drive_walk_activated", {

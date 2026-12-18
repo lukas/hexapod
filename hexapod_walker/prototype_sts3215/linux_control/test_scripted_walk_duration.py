@@ -21,6 +21,7 @@ class Bus:
         self.pose = walk_start_pose_degrees()
         self.pose[1] += lag
     def scan(self, ids): return list(ids)
+    def read_all_feedback(self): return {j: {} for j in range(18)}
     def read_snapshot(self):
         return {"seq": 1, "pos_age_ms": 1, "imu_age_ms": 1, "imu": None,
                 "pos_deg": dict(enumerate(self.pose))}
@@ -92,7 +93,34 @@ def test_old_measurement_cannot_stop_later_timed_owner(monkeypatch):
     second = start(drive)
     assert second["ok"] and second["generation"] != first["generation"]
     drive.stop_timed_walk(first["generation"], reason="old telemetry error")
+    drive.release_timed_walk_observation(first["generation"])
     assert drive._vx == .03 and drive._settle_until is None
+    assert drive._timed_walk_observation_generation == second["generation"]
+
+
+def test_health_read_crossing_deadline_cannot_emit_nonzero_velocity(monkeypatch):
+    drive, clock, writes = setup(monkeypatch)
+    admitted = start(drive)
+    clock.now = 2.9
+    def delayed_health():
+        clock.now += .2
+        return {j: {} for j in range(18)}
+    drive.bus.read_all_feedback = delayed_health
+    run_loop(drive, clock, until=3.11)
+    assert writes and writes[0][0] >= 3.1 and writes[0][1] == 0.
+    assert drive.timed_walk_state(admitted["generation"])["stop_reason"] == "duration"
+
+
+def test_early_measurement_exit_keeps_health_reads_through_settle(monkeypatch):
+    drive, clock, _ = setup(monkeypatch)
+    admitted = start(drive)
+    clock.now = 1.
+    drive.stop_timed_walk(admitted["generation"], reason="measurement_error")
+    drive.release_timed_walk_observation(admitted["generation"])
+    run_loop(drive, clock, until=7.)
+    result = drive.timed_walk_state(admitted["generation"])
+    assert result["settled"] and result["health_reads"] >= 20
+    assert drive._timed_walk_health_due >= 6.25
 
 
 def test_timed_entry_keeps_existing_readiness_and_does_not_acquire(monkeypatch):
@@ -135,6 +163,7 @@ def test_measurement_reports_controller_duration_when_evidence_returns_late(monk
     api._meas_telemetry = delayed_telemetry
     assert not api.measure_walk(duration_s=3.)["ok"]
     response = api.measure_walk(vx_mm=30., duration_s=3., entry="armed_current_plant")
+    assert drive._timed_walk_observation_generation is None
     if tilt_alert:
         assert response["ok"] and not api._cal_result["ok"]
         record = api._cal_result["record"]

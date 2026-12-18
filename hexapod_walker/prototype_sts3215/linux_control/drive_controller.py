@@ -112,6 +112,7 @@ HOLD_SNAPSHOT_EVERY = 2
 # 10 ms period and every-tick snapshots raised deadline overruns to ~7 % of ticks.
 SNAPSHOT_EVERY = int(os.environ.get("HEXAPOD_SCRIPTED_SNAPSHOT_EVERY", "2"))
 LIVE_SCAN_PERIOD_S = 2.0
+TIMED_WALK_HEALTH_PERIOD_S = 0.25
 WALK_START_TOL_DEG = 30.0
 DEMO_TRIPOD_PERIOD_S = DEFAULT_DEMO_TRIPOD.period_s
 DEMO_TRIPOD_LIFT_M = DEFAULT_DEMO_TRIPOD.lift_m
@@ -156,6 +157,8 @@ class DriveController:
         self._settle_until: float | None = None
         self._timed_walk: dict | None = None
         self._timed_walk_generation = 0
+        self._timed_walk_observation_generation: int | None = None
+        self._timed_walk_health_due = 0.0
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._loop_overruns = 0
@@ -693,6 +696,9 @@ class DriveController:
                 (vx_mm, vy_mm, omega, duration_s)) or duration_s <= 0):
             return {"ok": False, "error": "timed walk requires finite commands and entry=armed_current_plant"}
         with self._lock:
+            if not all(callable(getattr(self.bus, method, None)) for method in
+                       ("read_all_feedback", "read_snapshot")):
+                return {"ok": False, "error": "timed walk requires controller health and snapshot reads; deploy the matching MCU bus module"}
             if not self.armed or self.mode not in ("idle", "stand"):
                 return {"ok": False, "error": "timed walk requires an already armed, stationary verified entry; no acquisition performed"}
             if self._timed_walk is not None and self._timed_walk.get("finished_mono") is None:
@@ -707,14 +713,47 @@ class DriveController:
                 return {"ok": False, "error": reply}
             now = time.monotonic()
             self._timed_walk_generation += 1
+            self._timed_walk_observation_generation = self._timed_walk_generation
+            self._timed_walk_health_due = now
             self._timed_walk = {"generation": self._timed_walk_generation,
                 "started_mono": now, "deadline_mono": now + duration_s,
                 "requested_s": duration_s, "settle_s": self.settle_duration_s(),
                 "velocity_stopped_mono": None,
                 "finished_mono": None, "settled": False, "stop_reason": None,
                 "vx_mm_s": self._vx * 1000., "vy_mm_s": self._vy * 1000.,
-                "omega_rad_s": self._omega, "entry": entry}
+                "omega_rad_s": self._omega, "entry": entry,
+                "health_reads": 0, "health_read_errors": 0, "health_error": None}
             return {"ok": True, **self._timed_walk}
+
+    def release_timed_walk_observation(self, generation: int) -> None:
+        with self._lock:
+            if self._timed_walk_observation_generation == generation:
+                self._timed_walk_observation_generation = None
+
+    def _sample_timed_walk_health(self, tick: float) -> None:
+        """Publish real sources from the drive owner, including evidence-tail holds.
+
+        Busy ServoWatch runs every five seconds; position/IMU snapshots alone
+        cannot refresh electrical health. Failed reads retain source timestamps
+        so the existing external guard still detects stale or missing health.
+        """
+        run = self._timed_walk
+        if (run is None or (run["finished_mono"] is not None
+                and self._timed_walk_observation_generation != run["generation"])
+                or not self.armed or self.mode not in ("walk", "idle", "stand")
+                or tick < self._timed_walk_health_due):
+            return
+        self._timed_walk_health_due = tick + TIMED_WALK_HEALTH_PERIOD_S
+        try:
+            if not self.bus.read_all_feedback():
+                raise RuntimeError("no timed walk health reply")
+            if self.bus.read_snapshot() is None:
+                raise RuntimeError("no timed walk snapshot reply")
+            run["health_reads"] += 1
+            run["health_error"] = None
+        except Exception as exc:
+            run["health_read_errors"] += 1
+            run["health_error"] = str(exc)
 
     def timed_walk_state(self, generation: int) -> dict:
         with self._lock:
@@ -1118,6 +1157,11 @@ class DriveController:
             self._loop_ticks += 1
             with self._lock:
                 self._timed_walk_tick(time.monotonic())
+                self._sample_timed_walk_health(time.monotonic())
+                # A health transaction can consume time: never emit another
+                # nonzero-velocity pose using the pre-read deadline decision.
+                tick = time.monotonic()
+                self._timed_walk_tick(tick)
                 mode = self.mode
                 armed = self.armed
                 if mode == "demo":

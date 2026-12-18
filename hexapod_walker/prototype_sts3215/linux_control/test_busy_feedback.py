@@ -119,3 +119,48 @@ def test_single_joint_read_does_not_replace_full_health_scan(monkeypatch):
     assert result["live"] == 1
     assert result["joints"][1] is None
     assert result["health_t_unix"] == 1001.0
+
+
+def test_timed_drive_publishes_health_through_settle_and_delayed_evidence(monkeypatch):
+    from drive_controller import DriveController
+    from rl_move.scripts.run_rl_walk_trial import JobHealthGuard, TelemetryLost
+
+    bus, clock, snapshot = _bus(monkeypatch)
+    bus.read_snapshot = lambda: bus._snapshot_from_parsed(snapshot, apply_calib=True)
+    drive = DriveController(dry_run=False)
+    drive.bus, drive.armed = bus, True
+    drive._walk_start_delta_vs_present = lambda: (0., 0)
+    drive._write_pose = lambda *_a, **_kw: bus.read_snapshot()
+    api = RlApi()
+    api.drive = drive
+    api._demo_thread = SimpleNamespace(is_alive=lambda: True)
+    api._bus_admission_error = lambda: None
+    admitted = drive.start_timed_walk(vx_mm=30., vy_mm=0., omega=0.,
+                                     duration_s=3., entry="armed_current_plant")
+    assert admitted["ok"]
+    guard = JobHealthGuard()
+    observations = []
+    def advance(seconds):
+        clock.mono += seconds
+        clock.unix += seconds
+        if not observations or clock.unix - observations[-1][0] >= .3:
+            before = bus._observed_feedback
+            feedback = api.rl_feedback()
+            assert bus._observed_feedback is before  # HTTP remains read-only.
+            observations.append((clock.unix, feedback["health_t_unix"]))
+            guard.observe(feedback, clock.unix)
+    end = clock.mono + 10.
+    drive._stop = SimpleNamespace(is_set=lambda: clock.mono >= end, wait=advance)
+    drive._loop()
+    timing = drive.timed_walk_state(admitted["generation"])
+    assert timing["settled"] and timing["actual_command_s"] == pytest.approx(3., abs=.011)
+    assert drive.mode == "idle" and timing["health_reads"] >= 35
+    assert len({stamp for _, stamp in observations}) >= 30
+    assert all(now - stamp < .4 for now, stamp in observations)
+    last_health = bus._observed_feedback
+    bus._bin_req = lambda *_a, **_kw: None
+    end = clock.mono + 3.
+    with pytest.raises(TelemetryLost, match="three invalid telemetry"):
+        drive._loop()
+    assert bus._observed_feedback is last_health
+    assert drive.timed_walk_state(admitted["generation"])["health_read_errors"] >= 3

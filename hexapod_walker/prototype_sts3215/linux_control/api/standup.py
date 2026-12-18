@@ -128,6 +128,16 @@ class StandupApi:
             keyframes = m["keyframes"]
         except (OSError, ValueError, KeyError, ImportError) as e:
             return {"ok": False, "error": f"unknown stand-up mode: {e}"}
+        # Fixed-feet bakes can opt out of automatic path/tempo changes.
+        # Validate before preemption, acquisition, or any motor writes;
+        # strings such as "false" must never enable a hidden replant.
+        replant = m.get("replant", True)
+        adaptive_timing = m.get("adaptive_timing", True)
+        for name, value in (("replant", replant),
+                            ("adaptive_timing", adaptive_timing)):
+            if not isinstance(value, bool):
+                return {"ok": False,
+                        "error": f"stand-up mode {mode!r}: {name} must be a boolean"}
         if sync_gen is None and self._drive_active():
             return {"ok": False,
                     "error": ("drive session active/stopping; use End "
@@ -164,6 +174,9 @@ class StandupApi:
                 # re-seat the feet by TRIPODS onto the stance, then play the
                 # sit-down keyframes (operator rule 2026-09-20: never ease six
                 # loaded legs at once).
+                if not replant:
+                    return {"ok": False,
+                            "error": "mode disables replant; lower requires a verified start pose"}
                 careful_down = True
             else:
                 # folded / kneeling / low / odd: never play keyframes into it.
@@ -347,7 +360,7 @@ class StandupApi:
                 q0 = kf_path[0][0]
                 aborted = False
                 t_run0 = time.monotonic()
-                if down and len(kf_path) >= 2:
+                if replant and down and len(kf_path) >= 2:
                     # Sit starts at the wide (tibia-vertical) stance;
                     # the feet must come back UNDER the body before
                     # the fold, and loaded feet can't slide inward —
@@ -519,10 +532,11 @@ class StandupApi:
                         err = max(
                             (abs(q_sched[fb["joint"]] - fb["deg"])
                              for fb in tracker.last_fb), default=0.0)
-                        if err < 16.0:
-                            rate = min(rate * 1.35, 2.8)
-                        elif err > 28.0:
-                            rate = max(rate * 0.6, 0.6)
+                        if adaptive_timing:
+                            if err < 16.0:
+                                rate = min(rate * 1.35, 2.8)
+                            elif err > 28.0:
+                                rate = max(rate * 0.6, 0.6)
                         # The adaptive speed-up is for air phases. On the
                         # six-leg loaded segments the servos track well
                         # (small err) precisely because they are slow,
@@ -592,7 +606,7 @@ class StandupApi:
                     with self.drive._lock:
                         worst, _ = (self.drive
                                     ._max_delta_vs_present(qs[-1]))
-                    if (verb == "stand-up" and worst > 1.5
+                    if (replant and verb == "stand-up" and worst > 1.5
                             and not aborted
                             and not self._demo_abort.is_set()):
                         # Stiction re-plant: re-commanding the same

@@ -5,6 +5,8 @@ import json
 import math
 
 import numpy as np
+import pytest
+from types import SimpleNamespace
 
 from hexapod_core.joint_frame import FRAME_ROBOT_ABS, JOINT_CONTRACT
 from rl_move.np_policy import ARCH_DUAL_GRU, MODE_ONEHOT_ORDER, pack_f32
@@ -13,6 +15,64 @@ from rl_move.action_decoder import joint_action_decoder_from_cfg
 
 import rl_policy
 from api.rl import RlApi
+
+
+@pytest.mark.parametrize("frames", [1, 3])
+def test_actor_timing_preserves_exact_input_history_output_and_reset(monkeypatch, frames):
+    wall_ticks = iter([0., .010, 1., 1.010, 2., 2.010])
+    cpu_ticks = iter([0., .004, 1., 1.004, 2., 2.004])
+    monkeypatch.setattr(rl_policy.time, "monotonic", lambda: next(wall_ticks))
+    monkeypatch.setattr(rl_policy.time, "thread_time", lambda: next(cpu_ticks))
+    seen, outputs, resets = [], [], []
+
+    def act(obs):
+        seen.append(obs.copy())
+        output = np.array([len(seen)], dtype=np.float32)
+        outputs.append(output)
+        return output
+
+    policy = rl_policy.NumpyPolicy.__new__(rl_policy.NumpyPolicy)
+    policy._model = SimpleNamespace(act=act, reset=lambda: resets.append(True))
+    policy._frame_width = 2
+    policy._hist = np.zeros((frames, 2), np.float32) if frames > 1 else None
+    policy._hist_empty = frames > 1
+    first, second = np.array([1., 2.]), np.array([3., 4.])
+    assert policy.act(first) is outputs[-1]
+    assert policy.act(second) is outputs[-1]
+    policy.reset()
+    assert policy.act(second) is outputs[-1]
+    expected = ([first, second, second] if frames == 1 else [
+        np.tile(first, frames), np.concatenate([second, first, first]),
+        np.tile(second, frames)])
+    np.testing.assert_array_equal(seen, expected)
+    assert len(outputs) == 3 and resets == [True]
+    assert policy.last_actor_wall_s == pytest.approx(.010)
+    assert policy.last_actor_thread_cpu_s == pytest.approx(.004)
+
+
+def test_policy_cpu_partition_aggregates_without_retaining_tick_samples():
+    policy = SimpleNamespace(last_actor_wall_s=.008, last_actor_thread_cpu_s=.003)
+    measured = rl_policy._policy_cpu_timing(policy, .012, .005)
+    assert measured == pytest.approx({
+        "policy_thread_cpu_s": .005, "actor_wall_s": .008,
+        "actor_thread_cpu_s": .003, "wrapper_thread_cpu_s": .002,
+        "policy_off_cpu_s": .007, "actor_off_cpu_s": .005})
+    stats = rl_policy._TimingStats(.02, policy_cpu=True)
+    stats.add({"policy_s": .012, **measured})
+    stats.add(rl_policy._policy_cpu_timing(None, 0., 0.))
+    summary = stats.summary()
+    assert summary["mean_actor_thread_cpu_ms"] == 1.5
+    assert summary["max_wrapper_thread_cpu_ms"] == 2.
+    assert summary["mean_policy_off_cpu_ms"] == 3.5
+    assert summary["mean_actor_off_cpu_ms"] == 2.5
+    assert summary["cpu_clock"] == "thread_time"
+    assert "does not distinguish" in summary["cpu_timing_scope"]
+    assert all(isinstance(value, float) for value in stats.totals.values())
+    # Independent clocks can differ at sub-resolution boundaries; diagnostics
+    # must not invent negative off-CPU or wrapper CPU time.
+    policy.last_actor_thread_cpu_s = .006
+    clipped = rl_policy._policy_cpu_timing(policy, .004, .005)
+    assert clipped["wrapper_thread_cpu_s"] == clipped["policy_off_cpu_s"] == 0.
 
 
 def _zeros(shape) -> dict:

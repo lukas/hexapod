@@ -474,6 +474,7 @@ def _run_drive_stop_harness(monkeypatch, *, fault, hold_result):
     }
 
     class _Policy:
+        last_actor_wall_s = last_actor_thread_cpu_s = 0.0
         action_decoder = JointActionDecoder.from_contract(joint_action_decoder_from_cfg({}))
         meta = {
             "name": "stop-ordering-drive-policy",

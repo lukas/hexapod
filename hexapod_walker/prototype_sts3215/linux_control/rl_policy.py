@@ -188,6 +188,10 @@ _TIMING_KEYS = (
     "service_s", "obs_s", "policy_s", "safety_s", "write_s", "read_s",
     "lag_s",
 )
+_POLICY_CPU_TIMING_KEYS = (
+    "policy_thread_cpu_s", "actor_wall_s", "actor_thread_cpu_s",
+    "wrapper_thread_cpu_s", "policy_off_cpu_s", "actor_off_cpu_s",
+)
 
 
 class AsyncReadinessFailure(str):
@@ -699,16 +703,17 @@ def _ms_stats(values: list[float]) -> dict:
 
 
 class _TimingStats:
-    def __init__(self, period_s: float = DT):
+    def __init__(self, period_s: float = DT, *, policy_cpu: bool = False):
         self.cadence = CadenceStats(
             period_s, grace_s=_timing_late_grace(period_s))
         self.count = 0
-        self.maxes = {k: 0.0 for k in _TIMING_KEYS}
-        self.totals = {k: 0.0 for k in _TIMING_KEYS}
+        self.keys = _TIMING_KEYS + (_POLICY_CPU_TIMING_KEYS if policy_cpu else ())
+        self.maxes = {k: 0.0 for k in self.keys}
+        self.totals = {k: 0.0 for k in self.keys}
 
     def add(self, timing: dict) -> None:
         self.count += 1
-        for k in _TIMING_KEYS:
+        for k in self.keys:
             v = float(timing.get(k) or 0.0)
             self.totals[k] += v
             self.maxes[k] = max(self.maxes[k], v)
@@ -717,12 +722,33 @@ class _TimingStats:
         if self.count <= 0:
             return {"ticks": 0, "cadence": self.cadence.summary()}
         out = {"ticks": self.count, "cadence": self.cadence.summary()}
-        for k in _TIMING_KEYS:
+        for k in self.keys:
             name = k[:-2] + "_ms"
             out["mean_" + name] = round(
                 self.totals[k] * 1000.0 / self.count, 3)
             out["max_" + name] = round(self.maxes[k] * 1000.0, 3)
+        if "policy_thread_cpu_s" in self.keys:
+            out["cpu_clock"] = "thread_time"
+            out["cpu_timing_scope"] = (
+                "Calling control thread only; excludes native worker CPU. "
+                "Off-CPU is wall minus thread CPU and does not distinguish "
+                "GIL, scheduling, I/O or native-worker waits. "
+                "Means include zero-cost ticks without a policy call.")
         return out
+
+
+def _policy_cpu_timing(policy, wall_s: float, thread_cpu_s: float) -> dict:
+    """Partition one policy stage without changing its action or phase clock."""
+    actor_wall_s = policy.last_actor_wall_s if policy is not None else 0.0
+    actor_cpu_s = policy.last_actor_thread_cpu_s if policy is not None else 0.0
+    return {
+        "policy_thread_cpu_s": thread_cpu_s,
+        "actor_wall_s": actor_wall_s,
+        "actor_thread_cpu_s": actor_cpu_s,
+        "wrapper_thread_cpu_s": max(0.0, thread_cpu_s - actor_cpu_s),
+        "policy_off_cpu_s": max(0.0, wall_s - thread_cpu_s),
+        "actor_off_cpu_s": max(0.0, actor_wall_s - actor_cpu_s),
+    }
 
 
 def _policy_bus_profile(policy: "NumpyPolicy", cfg: dict) -> tuple[int, int]:
@@ -2587,6 +2613,8 @@ class NumpyPolicy:
         # A frame stack is per-episode state the loop must reset exactly
         # like a recurrent hidden state.
         self.recurrent = bool(self._model.recurrent) or self._frames > 1
+        self.last_actor_wall_s = 0.0
+        self.last_actor_thread_cpu_s = 0.0
 
     @property
     def frames(self) -> int:
@@ -2594,25 +2622,31 @@ class NumpyPolicy:
         return self._frames
 
     def act(self, obs: np.ndarray) -> np.ndarray:
-        if self._hist is None:
+        if self._hist is not None:
+            tick = np.asarray(obs, dtype=np.float32).reshape(-1)
+            if tick.shape[0] != self._frame_width:
+                raise ValueError(
+                    f"observation width {tick.shape[0]} != policy frame width "
+                    f"{self._frame_width}")
+            if self._hist_empty:
+                # sim_env._final_obs at reset fills every history slot with a
+                # COPY of the first observation (not zeros); match it so the
+                # first K ticks after an episode start see the same input the
+                # policy trained on.
+                self._hist[:] = tick
+                self._hist_empty = False
+            else:
+                # Newest-first: shift every frame one slot older, drop the oldest.
+                self._hist[1:] = self._hist[:-1]
+                self._hist[0] = tick
+            obs = self._hist.reshape(-1)
+        wall_t = time.monotonic()
+        cpu_t = time.thread_time()
+        try:
             return self._model.act(obs)
-        tick = np.asarray(obs, dtype=np.float32).reshape(-1)
-        if tick.shape[0] != self._frame_width:
-            raise ValueError(
-                f"observation width {tick.shape[0]} != policy frame width "
-                f"{self._frame_width}")
-        if self._hist_empty:
-            # sim_env._final_obs at reset fills every history slot with a
-            # COPY of the first observation (not zeros); match it so the
-            # first K ticks after an episode start see the same input the
-            # policy trained on.
-            self._hist[:] = tick
-            self._hist_empty = False
-        else:
-            # Newest-first: shift every frame one slot older, drop the oldest.
-            self._hist[1:] = self._hist[:-1]
-            self._hist[0] = tick
-        return self._model.act(self._hist.reshape(-1))
+        finally:
+            self.last_actor_thread_cpu_s = time.thread_time() - cpu_t
+            self.last_actor_wall_s = time.monotonic() - wall_t
 
     def reset(self) -> None:
         """Reset recurrent state / frame stack at an actual episode boundary."""
@@ -5553,7 +5587,7 @@ def _run_drive_session_impl(drive, cmd: DriveCommand, *, on_progress=None,
     t = 0.0
     i = 0
     last_hold_refresh_t = -DRIVE_HOLD_REFRESH_S
-    timing_stats = _TimingStats(timing.policy_dt)
+    timing_stats = _TimingStats(timing.policy_dt, policy_cpu=True)
     consecutive_late = 0
     progress_every = max(1, int(round(timing.policy_hz / 5.0)))
     result: dict = {"ok": True, "mode": "drive",
@@ -5849,6 +5883,7 @@ def _run_drive_session_impl(drive, cmd: DriveCommand, *, on_progress=None,
         obs = None
         action = None
         policy_s = 0.0
+        policy_thread_cpu_s = 0.0
         uses_policy = _drive_should_run_learned_policy(
             active, hold_policy, walk_has_engaged=walk_has_engaged)
         if hold_mode == "freeze" and active != "walk":
@@ -5867,6 +5902,8 @@ def _run_drive_session_impl(drive, cmd: DriveCommand, *, on_progress=None,
                 obs = base_obs
             obs_s = time.monotonic() - stage_t
             stage_t = time.monotonic()
+            policy_cpu_t = time.thread_time()
+            active_policy = walk_policy if active == "walk" else hold_policy
             if need_obs in WALK_OBS_DIMS:
                 if active == "walk":
                     raw_act, _ = (canon.predict(obs) if canon is not None
@@ -5884,6 +5921,7 @@ def _run_drive_session_impl(drive, cmd: DriveCommand, *, on_progress=None,
                 phase = (phase + 2.0 * math.pi * phase_hz
                          * timing.policy_dt) \
                     % (2.0 * math.pi)
+            policy_thread_cpu_s = time.thread_time() - policy_cpu_t
             policy_s = time.monotonic() - stage_t
             stage_t = time.monotonic()
             action, bad = safety.validate_action(raw_act, n_act=N_JOINTS)
@@ -5894,7 +5932,6 @@ def _run_drive_session_impl(drive, cmd: DriveCommand, *, on_progress=None,
                             state=_state_debug(state))
                 result.update(ok=False, error=f"bad action: {bad}", ticks=i)
                 break
-            active_policy = walk_policy if active == "walk" else hold_policy
             q_prop = active_policy.action_decoder.decode(action)
             if (active == "walk" and walk_active_since is not None
                     and DRIVE_WALK_ACTION_RAMP_S > 0.0):
@@ -6128,6 +6165,8 @@ def _run_drive_session_impl(drive, cmd: DriveCommand, *, on_progress=None,
             "read_s": float(stream_timing.get("read_s") or 0.0),
             "lag_s": lag_s,
         }
+        runner_timing.update(_policy_cpu_timing(
+            active_policy if uses_policy else None, policy_s, policy_thread_cpu_s))
         timing_stats.add(runner_timing)
         timing_error = _drive_timing_trip_reason(
             active, hold_policy, i, timing, late_s, consecutive_late,

@@ -347,3 +347,12 @@ def test_request_timeout_preserves_command_uncertainty(tmp_path, monkeypatch):
     assert journal.state["last_http_request"]["actual_s"] == 3.
     journal.request_timing("/api/robot", 1., write=False, succeeded=False)
     assert not journal.state["last_http_request"]["command_outcome_unknown"]
+
+
+def test_usage_zero_is_scoped_to_reviewer_and_external_campaign_remains_unknown():
+    report = review_module.review([event(1, "usage", decision_calls=7, context_tokens=42000)])
+    assert report["model_calls"] == 0
+    assert report["model_calls_scope"] == "offline_reviewer_only"
+    assert report["campaign_model_calls"] is None
+    assert report["usage_per_run"]["r1"]["decision_calls"] == 7
+    assert report["usage_per_run"]["r1"]["context_tokens"] == 42000

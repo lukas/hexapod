@@ -64,6 +64,10 @@ JOYSTICK_RESPONSE_SEQUENCE = (
 
 def single_job_request(args: argparse.Namespace) -> tuple[str, dict] | None:
     """Build an explicit job request without reads, motion, or start fallbacks."""
+    hold_s = getattr(args, "observe_hold_s", 0.)
+    if (not math.isfinite(hold_s) or not 0 <= hold_s <= 120
+            or (hold_s and args.job != "observe")):
+        raise ValueError("--observe-hold-s requires --job observe and a finite duration in [0, 120]")
     measured = args.recover_from_present
     version = getattr(args, "measured_walk_entry_version", 1)
     if version not in (1, 2):
@@ -608,6 +612,10 @@ class Trial:
         observed_running = False
         state_failures = 0
         active_started: float | None = None
+        hold_s = getattr(self.args, "observe_hold_s", 0.)
+        hold_started: float | None = None
+        hold_deadline: float | None = None
+        last_valid_observation: dict | None = None
         raw_file = (self.output_dir / "feedback.jsonl").open("w")
         try:
             if getattr(self.args, "measured_walk_entry_version", 1) == 2:
@@ -620,9 +628,10 @@ class Trial:
                 self.motion_started = active
             first = self.request("/api/feedback")
             initial = self.observe_feedback(guard, first)
+            last_valid_observation = initial
             raw_file.write(json.dumps({"received": time.time(), "feedback": first}) + "\n")
             raw_file.flush()
-            if initial is None or not initial["healthy"]:
+            if self.args.job != "observe" and (initial is None or not initial["healthy"]):
                 raise RuntimeError("initial feedback is incomplete or unhealthy; no job started")
             if self.args.job != "observe":
                 if active:
@@ -643,7 +652,7 @@ class Trial:
                     self.timing_phase("controller_active", expected_s=getattr(self.args, "expected_active_s", None))
             print("MONITOR_READY", flush=True)
             deadline = time.monotonic() + self.args.job_timeout_s
-            while time.monotonic() < deadline:
+            while time.monotonic() < (hold_deadline if hold_deadline is not None else deadline):
                 self.recorder.assert_live()
                 try:
                     feedback = self.request("/api/feedback")
@@ -652,6 +661,8 @@ class Trial:
                 raw_file.write(json.dumps({"received": time.time(), "feedback": feedback}) + "\n")
                 raw_file.flush()
                 observation = self.observe_feedback(guard, feedback)
+                if observation is not None:
+                    last_valid_observation = observation
                 try:
                     robot = self.request("/api/robot")
                     if not isinstance(robot, dict) or not isinstance(robot.get("demo"), dict):
@@ -675,7 +686,12 @@ class Trial:
                         or (self.args.duration_s if self.args.job == "walk" else None)))
                 observed_running = observed_running or running
                 self.motion_started = self.motion_started or running
-                if (not running and observation is not None and observation["healthy"]
+                if hold_deadline is not None:
+                    if running:
+                        raise RuntimeError("a new job started during bounded hold observation")
+                    if robot.get("armed") is not True:
+                        raise RuntimeError("robot lost armed hold during observation; no re-arm requested")
+                if (hold_deadline is None and not running and observation is not None and observation["healthy"]
                         and (observed_running or self.args.job != "observe")):
                     terminal = self.request("/api/calibrate")
                     result = terminal.get("result") or {}
@@ -693,13 +709,41 @@ class Trial:
                     self.motion_started = False
                     if self.args.job != "observe" and not learned_complete:
                         raise RuntimeError(f"job ended: {result.get('error') or demo.get('status')}")
-                    self.completed = True
-                    return
-                time.sleep(0.2)
+                    if hold_s:
+                        if robot.get("armed") is not True:
+                            raise RuntimeError("post-terminal hold requires an armed robot; no command sent")
+                        hold_started = time.monotonic()
+                        hold_deadline = hold_started + hold_s
+                        self.phase = "job_observe_hold"
+                        self.timing_phase("planned_dwell", expected_s=hold_s)
+                        self.event("hold_observation_started", {"requested_s": hold_s,
+                            "motion_timeout_s": self.args.job_timeout_s,
+                            "additional_hold_budget_s": hold_s})
+                    else:
+                        self.completed = True
+                        return
+                time.sleep(min(0.2, max(0., (hold_deadline if hold_deadline is not None else deadline)
+                                         - time.monotonic())))
+            if hold_deadline is not None:
+                observation = last_valid_observation
+                if (observation is None or not observation["healthy"]
+                        or time.time() - observation["t_unix"] > 2.):
+                    raise RuntimeError("hold observation ended without fresh healthy feedback")
+                hold = {"requested_s": hold_s, "observed_s": time.monotonic() - hold_started,
+                        "armed": last_robot.get("armed"), "fresh_health_at": observation["t_unix"],
+                        "motion_requested": False}
+                self.results[-1]["hold_observation"] = hold
+                self.event("hold_observation_complete", hold)
+                self.timing_phase("camera_evidence")
+                self.completed = True
+                return
             raise RuntimeError("bounded job monitor timed out")
         except BaseException as issue:
-            if self.motion_started:
+            if self.motion_started or (isinstance(issue, ConfirmedHealthTrip)
+                                       and last_robot.get("armed") is True):
                 self.stop_monitored_job(issue)
+            elif last_robot.get("armed") is True:
+                self.event("failure_pause_holding_stationary_pose", str(issue))
             raise
         finally:
             raw_file.close()
@@ -1884,6 +1928,8 @@ def main() -> int:
               "selected v2 artifact; requires --job walk --recover-from-present. "
               "This is command intent, not policy or hardware certification"),
     )
+    parser.add_argument("--observe-hold-s", type=float, default=0.,
+                        help="with --job observe, explicitly add 0..120 s of guarded armed hold after job terminal")
     parser.add_argument("--expected-active-s", type=float,
                         help="diagnostic expected controller-active duration; does not change motion or timeout")
     parser.add_argument("--job-timeout-s", type=float, default=60.0)

@@ -1463,9 +1463,6 @@ class Trial:
                     raise RuntimeError(f"drive command refused or session ended: {response}")
                 if activation_s is None and now >= startup_deadline:
                     raise RuntimeError("drive did not engage within 8 seconds")
-                if (activation_s is not None and last_live_advanced_s is not None
-                        and now - last_live_advanced_s > 0.6):
-                    raise RuntimeError("drive live progress stopped advancing")
                 live = response.get("live") or {}
                 if isinstance(response.get("live"), dict):
                     self.event("drive_live", response["live"])
@@ -1480,6 +1477,11 @@ class Trial:
                 if advanced:
                     last_live_t = live_t
                     last_live_advanced_s = now
+                # Judge progress using this reply, including a delayed reply
+                # whose controller clock has advanced since the previous one.
+                if (activation_s is not None and last_live_advanced_s is not None
+                        and now - last_live_advanced_s > 0.6):
+                    raise RuntimeError("drive live progress stopped advancing")
                 # live.t_s is a rounded policy clock, used only as a progress
                 # marker. The duration itself uses this host's monotonic clock.
                 engaged = (live.get("model") == "walk"

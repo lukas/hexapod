@@ -1242,6 +1242,31 @@ def test_drive_stops_early_when_live_control_ends_or_changes(monkeypatch, failur
     assert trial.results[0]["trial_error"]
 
 
+@pytest.mark.parametrize("advancing", [True, False])
+def test_delayed_drive_reply_is_checked_for_current_progress(monkeypatch, advancing):
+    calls = 0
+    def response(t):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            clock.sleep(.7)  # Longer than the unchanged 0.6 s progress limit.
+        return _drive_live(clock.now if advancing else 0.)
+    trial, clock, requests, events = _drive_trial(monkeypatch, response)
+
+    if advancing:
+        trial.drive_leg("forward")
+        assert trial.results[0]["trial_error"] is None
+        assert trial.results[0]["actual_engaged_duration_s"] == 3.
+        assert calls > 2
+    else:
+        with pytest.raises(RuntimeError, match="drive live progress stopped advancing"):
+            trial.drive_leg("forward")
+        assert clock.now == pytest.approx(.75)
+        assert calls == 2
+    assert requests[0][1]["active_duration_s"] == 3.
+    assert requests[-1][0] == "/api/rl/drive/stop"
+
+
 def test_drive_startup_has_a_separate_bound_and_stops(monkeypatch):
     trial, clock, requests, events = _drive_trial(
         monkeypatch, lambda t: _drive_live(t, arming=True))

@@ -15,6 +15,9 @@ HTTP counts, measured response bytes, and up to three deterministic improvement
 recommendations. `stdout_bytes` counts event messages, excluding readiness and
 result-path markers. Missing observations and external model usage stay unknown.
 The recorded last observation is historical, not a fresh claim about the robot.
+Health-sample counters cover the instrumented host job/assessment observer only.
+The normal cycle's legacy health checks and onboard guards remain active but
+are not included in these counters; uninstrumented totals are reported as unknown.
 Walking trials automatically reuse `hardware_walk_benchmark.analyze_trial` after
 recording ends. `walk_metrics.json` retains full bound-trace analysis; `result.json`
 includes cadence, current and body-motion measurements for up to eight episodes.

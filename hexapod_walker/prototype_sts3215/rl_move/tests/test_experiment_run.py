@@ -184,6 +184,7 @@ def test_live_stdout_dedup_keeps_full_recorded_evidence_and_bounded_transitions(
     trial.journal = journal_module.RunJournal(tmp_path, run_id="run")
     detail = "recorded evidence " * 100
     trial.event("drive_live", detail)
+    assert trial.journal.state["phase"] == "walk"
     assert capsys.readouterr().out == ""
     assert detail in trial.events_file.getvalue()
     trial.event("transition", detail)
@@ -396,6 +397,8 @@ def test_compact_final_result_preserves_unknowns_and_finalizes_once(tmp_path, ok
     assert journal.usage["summary_calls"] == journal.usage["lifecycle_events"] == 1
     assert len(list((tmp_path / "outbox").glob("*.json"))) == 1
     assert first["execution"]["status"] == status
+    assert first["metrics"]["safety_samples"] is None
+    assert first["metrics"]["fresh_safety_samples"] is None
     assert first["hardware"] == {"status": "evidence_incomplete", "success": None,
         "support_verified": None, "torque_release_authorized": False,
         "last_observation_at": None, "last_observation_healthy": None,

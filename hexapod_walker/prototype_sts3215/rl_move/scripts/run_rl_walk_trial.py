@@ -817,6 +817,8 @@ class Trial:
     def event(self, name: str, detail: Any = "") -> None:
         elapsed = time.monotonic() - self.started
         clean = detail if isinstance(detail, str) else json.dumps(detail, sort_keys=True)
+        if getattr(self, "journal", None):
+            self.journal.state["phase"] = self.phase
         try:
             self.events.writerow([
                 round(time.time(), 6), round(elapsed, 3), self.phase, name, clean,

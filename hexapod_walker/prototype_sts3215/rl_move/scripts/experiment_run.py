@@ -379,8 +379,10 @@ class RunJournal:
             "metrics": {
                 "elapsed_s": round(snapshot["elapsed_s"], 3),
                 "actual_engaged_duration_s": summary.get("actual_engaged_duration_s"),
-                **{key: self.usage[key] for key in ("safety_samples", "fresh_safety_samples",
-                    "http_reads", "http_writes", "http_request_errors", "http_response_bytes",
+                **{key: self.usage.get(key) for key in ("safety_samples", "fresh_safety_samples")},
+                "safety_sample_scope": "Instrumented host JobHealthGuard observations only; "
+                    "onboard guards and legacy normal-cycle checks are not counted. Missing counters are unknown.",
+                **{key: self.usage[key] for key in ("http_reads", "http_writes", "http_request_errors", "http_response_bytes",
                     "stdout_bytes", "summary_calls", "suppressed_live_summaries")},
             },
             "model_usage": {"runner_model_calls": 0, "campaign_model_calls": None,
@@ -410,8 +412,8 @@ class RunJournal:
             atomic_json(output / "result.json", result)
             brief = (f"Run {self.identity['run_id']}: execution {status}.\n"
                      f"Hardware: {hardware['status']}; physical success and support remain unverified.\n"
-                     f"Elapsed {result['metrics']['elapsed_s']} s; fresh health samples "
-                     f"{self.usage['fresh_safety_samples']}/{self.usage['safety_samples']}; "
+                     f"Elapsed {result['metrics']['elapsed_s']} s; instrumented host health samples "
+                     f"{self.usage.get('safety_samples', 'unknown')} (not total controller guard reads); "
                      f"offline runner model calls 0; external usage unknown.\n"
                      f"{result['next_action']}\n"
                      f"[Result](result.json) · [Full evidence](summary.json) · "

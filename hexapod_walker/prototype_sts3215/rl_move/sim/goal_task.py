@@ -87,6 +87,8 @@ class GoalTrajectory:
 class GoalGenerator:
     """Samples one episode's goal trajectory."""
 
+    MODES = ("hold", "lean", "track", "unload", "raise", "rise", "lower", "quad")
+
     def __init__(self, cfg: dict):
         g = cfg.get("goal", {}) if isinstance(cfg, dict) else {}
         self.p_hold = float(g.get("p_hold", 0.10))
@@ -519,13 +521,17 @@ class GoalGenerator:
             # callers never pass this, so the draw below (and every rng
             # stream) is bit-exact unchanged when unused.
             mode = str(force_mode)
+            if mode not in self.MODES:
+                raise ValueError(f"unsupported goal mode {mode!r}; supported: {self.MODES}")
         else:
-            probs = np.array([self.p_hold, self.p_lean, self.p_track,
-                              self.p_unload, self.p_raise, self.p_rise,
-                              self.p_lower, self.p_quad])
+            probs = np.array([getattr(self, f"p_{mode}") for mode in self.MODES])
+            if (not np.all(np.isfinite(probs)) or np.any(probs < 0)
+                    or not np.isfinite(probs.sum()) or probs.sum() <= 0):
+                raise ValueError(
+                    "goal probabilities must be finite, nonnegative, and have "
+                    f"positive total weight across supported modes {self.MODES}")
             mode = str(rng.choice(
-                ["hold", "lean", "track", "unload", "raise", "rise",
-                 "lower", "quad"],
+                self.MODES,
                 p=probs / probs.sum()))
         roll = np.zeros(n_steps)
         pitch = np.zeros(n_steps)
@@ -698,6 +704,8 @@ class GoalGenerator:
 
 class SimHexapodGoalEnv(SimHexapodBalanceEnv):
     """Goal-conditioned twin: 56-dim obs (47 + 9 goal), same 6-dim action."""
+
+    GOAL_MODES = GoalGenerator.MODES
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -917,7 +925,14 @@ class SimHexapodGoalEnv(SimHexapodBalanceEnv):
         env's env objects live in worker processes, where in-process
         attribute pokes can't reach (train_ppo_mjx --goal-mix)."""
         for mode, p in mix.items():
-            setattr(self._goal_gen, f"p_{mode}", float(p))
+            p = float(p)
+            if not math.isfinite(p) or p < 0:
+                raise ValueError(f"goal probability for {mode!r} must be finite and nonnegative")
+            if mode not in self.GOAL_MODES:
+                if p == 0:
+                    continue
+                raise ValueError(f"unsupported goal mode {mode!r}; supported: {self.GOAL_MODES}")
+            setattr(self._goal_gen, f"p_{mode}", p)
 
 
 def make_goal_env(**kwargs):

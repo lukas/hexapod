@@ -145,9 +145,7 @@ def _build_env(env_cls, params, args, **extra):
     env = env_cls(**kw)
     gen = getattr(env, "_goal_gen", None)
     if gen is not None:
-        for mode, p in _parse_goal_mix(
-                getattr(args, "goal_mix", None)).items():
-            setattr(gen, f"p_{mode}", p)
+        env.set_goal_mix(_parse_goal_mix(getattr(args, "goal_mix", None)))
     return env
 
 POLICY_DIR = Path(__file__).resolve().parent / "policies"
@@ -869,7 +867,7 @@ def _run_periodic_eval(env, act, args, env_cls, step,
     # via --goal-mix get it evaluated too.
     modes = list(getattr(env_cls, "EVAL_MODES", EVAL_MODES))
     for m in _parse_goal_mix(getattr(args, "goal_mix", None)):
-        if m not in modes and m != "lean":
+        if gen is not None and m in env.GOAL_MODES and m not in modes and m != "lean":
             modes.append(m)
     if gen is None:
         modes = ["balance"]
@@ -1576,8 +1574,8 @@ CANARY_CASES: tuple[tuple[str, str, str | None, int], ...] = (
     # return improved — the directive requires hold and gait canaries
     # alongside the rise set so no capability can vanish unseen. Safe
     # by construction for existing lineages: only groups the PARENT
-    # passes 2/2 become protected, and stance/rise tasks without a
-    # p_walk generator skip the walk cases entirely.
+    # passes 2/2 become protected, and stance/rise tasks whose sampler
+    # does not support walk skip the walk cases entirely.
     ("hold_a", "hold", None, 5001),
     ("hold_b", "hold", None, 5002),
     ("walk_fwd_a", "walk", None, 6001),
@@ -1617,7 +1615,7 @@ def _run_canaries(env, act_fn) -> dict[str, bool]:
         return {}
     results: dict[str, bool] = {}
     for case, mode, force, seed in CANARY_CASES:
-        if not hasattr(gen, f"p_{mode}"):
+        if mode not in env.GOAL_MODES:
             continue
         for attr in [a for a in vars(gen) if a.startswith("p_")]:
             setattr(gen, attr, 0.0)

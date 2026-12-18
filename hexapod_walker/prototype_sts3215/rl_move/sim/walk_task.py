@@ -755,6 +755,9 @@ from . import walk_env_init  # noqa: E402
 class SimHexapodJointWalkEnv(SimHexapodJointGoalEnv):
     """Joint-action goal env + walk mode (obs 59 + 11 + 2 vel feedback)."""
 
+    GOAL_MODES = (*SimHexapodJointGoalEnv.GOAL_MODES,
+                  "walk", "getup", "quadwalk", "recover")
+
     def _observation_q_nom(self) -> np.ndarray:
         if str(cfg_get(self.cfg, "obs", "joint_reference",
                        default="settled")) == "walk_start":
@@ -3028,8 +3031,13 @@ class SimHexapodJointWalkEnv(SimHexapodJointGoalEnv):
                   + gen.p_raise + gen.p_rise + gen.p_lower
                   + getattr(gen, "p_quad", 0.0))
         tot = p_walk + p_getup + p_qw + p_rec + p_base
-        if tot <= 0:
-            return self._sample_walk()
+        weights = [float(getattr(gen, f"p_{mode}", 0.0))
+                   for mode in self.GOAL_MODES]
+        if (not all(math.isfinite(p) and p >= 0 for p in weights)
+                or not math.isfinite(tot) or tot <= 0):
+            raise ValueError(
+                "goal probabilities must be finite, nonnegative, and have "
+                f"positive total weight across supported modes {self.GOAL_MODES}")
         # Single draw, walk-first cdf: with p_getup == p_quadwalk ==
         # p_recover == 0 (default) the draw and its use are
         # bit-identical to the legacy two-way split, so every existing

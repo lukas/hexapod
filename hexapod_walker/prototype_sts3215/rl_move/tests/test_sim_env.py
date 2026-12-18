@@ -636,14 +636,14 @@ def test_canary_runner_and_protected_groups():
     # episode length in production).
     env = SimHexapodGoalEnv(seed=9)
     res = _run_canaries(env, lambda obs: np.zeros(env.n_act))
-    # Cases whose mode the env's generator lacks are skipped (the walk
+    # Cases whose mode the env's sampler lacks are skipped (the walk
     # cases on a stance-only goal env — RISE_WALK_NEXT_48H retention
     # set, 08-13); everything the generator supports must run.
     expected = {c[0] for c in CANARY_CASES
-                if hasattr(env._goal_gen, f"p_{c[1]}")}
+                if c[1] in env.GOAL_MODES}
     assert set(res) == expected
     assert {"hold_a", "hold_b"} <= set(res)       # hold runs on goal env
-    assert "walk_fwd_a" not in res                # no p_walk -> skipped
+    assert "walk_fwd_a" not in res                # no walk sampler -> skipped
     assert all(isinstance(v, bool) for v in res.values())
     assert env._goal_gen.force_rise_start is None  # hook disarmed after
     env.close()

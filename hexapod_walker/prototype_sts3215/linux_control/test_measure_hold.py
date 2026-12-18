@@ -192,9 +192,11 @@ def test_armed_idle_after_measurement_only_reads_without_rebasing_targets(monkey
     drive = SimpleNamespace(
         mode="idle", armed=True, _lock=threading.Lock(), _stop=OneTick(),
         _loop_ticks=0, _loop_overruns=0, _settle_until=None, _hold_snapshots=0,
+        _timed_walk=None,
         _last_pose=[30.] * 18, _write_pose=forbidden, _hold_here=forbidden,
         bus=SimpleNamespace(_telemetry_sink=object(), read_snapshot=lambda: reads.append(True)))
     drive._sample_hold_snapshot = lambda: controller.DriveController._sample_hold_snapshot(drive)
+    drive._timed_walk_tick = lambda now: controller.DriveController._timed_walk_tick(drive, now)
     monkeypatch.setattr(controller, "SCRIPTED_SNAPSHOT_WRITES", True)
     monkeypatch.setattr(controller, "HOLD_SNAPSHOT_EVERY", 1)
     controller.DriveController._loop(drive)

@@ -3891,15 +3891,15 @@ async function muStart(path, body, _confirmText){
 $('mu-walkgo').onclick = ()=>{
   const v = parseFloat($('mu-walkspeed').value);
   const s = parseFloat($('mu-walkdur').value);
-  muStart('/api/measure/walk', {vx_mm: v, duration_s: s},
+  muStart('/api/measure/walk', {vx_mm: v, duration_s: s, entry: "armed_current_plant"},
     `Robot will WALK forward ${s}s at ${v} mm/s (scripted gait). `
     + 'Tape in place, robot ARMED + standing, you watching?');
 };
 $('mu-turnpos').onclick = ()=> muStart('/api/measure/walk',
-  {vx_mm: 0, omega: 0.3, duration_s: 6},
+  {vx_mm: 0, omega: 0.3, duration_s: 6, entry: "armed_current_plant"},
   'Robot will TURN IN PLACE 6s at +0.3 rad/s. Watching?');
 $('mu-turnneg').onclick = ()=> muStart('/api/measure/walk',
-  {vx_mm: 0, omega: -0.3, duration_s: 6},
+  {vx_mm: 0, omega: -0.3, duration_s: 6, entry: "armed_current_plant"},
   'Robot will TURN IN PLACE 6s at -0.3 rad/s. Watching?');
 $('mu-holdgo').onclick = ()=>{
   const label = $('mu-holdlabel').value;

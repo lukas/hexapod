@@ -48,6 +48,7 @@ firmware enough that the web UI can stay familiar:
 from __future__ import annotations
 
 import os
+import math
 import sys
 import threading
 import time
@@ -153,6 +154,8 @@ class DriveController:
         # A walk that was told to stop keeps ticking the gait at zero velocity until this monotonic
         # deadline, so both leg groups re-pin at the neutral stance before the hold (see handle "J 0").
         self._settle_until: float | None = None
+        self._timed_walk: dict | None = None
+        self._timed_walk_generation = 0
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._loop_overruns = 0
@@ -558,7 +561,7 @@ class DriveController:
 
     def scripted_contract_state(self) -> dict:
         """Operator-visible hardware/sim contract and missed deadlines."""
-        return {
+        state = {
             "control_hz": SCRIPTED_WALK_CONTROL_HZ,
             "servo_speed_counts_s": SCRIPTED_WALK_SPEED_COUNTS_S,
             "servo_acc_units": SCRIPTED_WALK_ACC_UNITS,
@@ -567,6 +570,9 @@ class DriveController:
             "snapshot_misses": self._snapshot_misses,
             "hold_snapshots": self._hold_snapshots,
         }
+        if self._timed_walk is not None:
+            state["timed_walk"] = dict(self._timed_walk)
+        return state
 
     def _apply_demo_tripod_tune(self, updates: dict[str, float]) -> str:
         if self._moving():
@@ -680,6 +686,61 @@ class DriveController:
         return f"gait {self._gait_desc()}"
 
     # -- command API ---------------------------------------------------------
+    def start_timed_walk(self, *, vx_mm: float, vy_mm: float, omega: float,
+                         duration_s: float, entry: str) -> dict:
+        """Atomically admit one existing J command and bind its deadline to _loop."""
+        if (entry != "armed_current_plant" or not all(math.isfinite(value) for value in
+                (vx_mm, vy_mm, omega, duration_s)) or duration_s <= 0):
+            return {"ok": False, "error": "timed walk requires finite commands and entry=armed_current_plant"}
+        with self._lock:
+            if not self.armed or self.mode not in ("idle", "stand"):
+                return {"ok": False, "error": "timed walk requires an already armed, stationary verified entry; no acquisition performed"}
+            if self._timed_walk is not None and self._timed_walk.get("finished_mono") is None:
+                return {"ok": False, "error": "previous timed walk still owns the controller"}
+            if abs(vx_mm) + abs(vy_mm) + abs(omega) <= 1e-4:
+                return {"ok": False, "error": "timed walk requires a nonzero velocity"}
+            # The normal J admission remains authoritative, including its
+            # existing readiness tolerance and configured PLANT. No re-arm,
+            # stance acquisition or stricter encoder agreement is introduced.
+            reply = self._handle_locked(f"J {vx_mm:.8g} {vy_mm:.8g} {omega:.8g}")
+            if reply != "J":
+                return {"ok": False, "error": reply}
+            now = time.monotonic()
+            self._timed_walk_generation += 1
+            self._timed_walk = {"generation": self._timed_walk_generation,
+                "started_mono": now, "deadline_mono": now + duration_s,
+                "requested_s": duration_s, "settle_s": self.settle_duration_s(),
+                "velocity_stopped_mono": None,
+                "finished_mono": None, "settled": False, "stop_reason": None,
+                "vx_mm_s": self._vx * 1000., "vy_mm_s": self._vy * 1000.,
+                "omega_rad_s": self._omega, "entry": entry}
+            return {"ok": True, **self._timed_walk}
+
+    def timed_walk_state(self, generation: int) -> dict:
+        with self._lock:
+            if self._timed_walk is None or self._timed_walk["generation"] != generation:
+                raise RuntimeError("timed walk controller ownership changed")
+            return dict(self._timed_walk)
+
+    def stop_timed_walk(self, generation: int, *, reason: str) -> None:
+        """A stale measurement worker must never stop a later controller owner."""
+        with self._lock:
+            run = self._timed_walk
+            if run is not None and run["generation"] == generation and run["finished_mono"] is None:
+                if self.armed and self.mode == "walk" and self._settle_until is None:
+                    self._begin_settle(reason=reason)
+
+    def _timed_walk_tick(self, tick: float) -> None:
+        """Runs only under the normal drive-loop lock, before producing a pose."""
+        run = self._timed_walk
+        if run is None or run["finished_mono"] is not None:
+            return
+        if not self.armed or self.mode != "walk":
+            run.update(finished_mono=tick, stop_reason="controller_stopped", settled=False)
+            return
+        if run["velocity_stopped_mono"] is None and tick >= run["deadline_mono"]:
+            self._begin_settle(reason="duration", now=tick)
+
     def handle(self, line: str) -> str:
         line = (line or "").strip()
         if not line:
@@ -690,6 +751,16 @@ class DriveController:
     def _handle_locked(self, line: str) -> str:
         parts = line.split()
         cmd = parts[0].upper()
+        owned = self._timed_walk is not None and self._timed_walk["finished_mono"] is None
+        if owned:
+            neutral_j = False
+            if cmd == "J" and len(parts) >= 4:
+                try:
+                    neutral_j = all(float(value) == 0. for value in parts[1:4])
+                except ValueError:
+                    pass
+            if cmd not in ("X", "DISARM", "RELAX", "GAITSTOP", "HOLD") and not neutral_j:
+                return "refused: timed walk owns the controller; use J 0 0 0 or X to stop"
 
         if cmd in ("ARM",):
             self._torque_all(True)
@@ -1003,14 +1074,22 @@ class DriveController:
             time.sleep(0.45)
 
     # -- background loop -----------------------------------------------------
-    def _begin_settle(self) -> float:
+    def settle_duration_s(self) -> float:
+        return 1.5 * max(0.4, float(getattr(self.gait, "period", 3.2))) + 0.5
+
+    def _begin_settle(self, *, reason: str = "requested_stop", now: float | None = None) -> float:
         """Stop commanding velocity but keep the gait loop alive for one
         phase-aware settle interval; returns the interval in seconds."""
+        now = time.monotonic() if now is None else now
         self.gait.stop()
         self._vx = self._vy = self._omega = 0.0
-        period = max(0.4, float(getattr(self.gait, "period", 3.2)))
-        settle_s = 1.5 * period + 0.5
-        self._settle_until = time.monotonic() + settle_s
+        run = self._timed_walk
+        if run is not None and run["finished_mono"] is None and run["velocity_stopped_mono"] is None:
+            run.update(velocity_stopped_mono=now, stop_reason=reason,
+                       actual_command_s=now - run["started_mono"],
+                       deadline_overrun_s=max(0., now - run["deadline_mono"]))
+        settle_s = self.settle_duration_s()
+        self._settle_until = now + settle_s
         self.status = (f"walk stopping[{self._gait_desc()}]: settling gait "
                        f"to neutral ({settle_s:.2f}s)")
         return settle_s
@@ -1026,6 +1105,8 @@ class DriveController:
         self._last_pose = list(pose)
         self.mode = "idle"
         self.status = f"walk stopped[{self._gait_desc()}] quiet hold"
+        if self._timed_walk is not None and self._timed_walk["finished_mono"] is None:
+            self._timed_walk.update(finished_mono=tick, settled=True)
         return True
 
     def _loop(self) -> None:
@@ -1036,6 +1117,7 @@ class DriveController:
             tick = time.monotonic()
             self._loop_ticks += 1
             with self._lock:
+                self._timed_walk_tick(time.monotonic())
                 mode = self.mode
                 armed = self.armed
                 if mode == "demo":

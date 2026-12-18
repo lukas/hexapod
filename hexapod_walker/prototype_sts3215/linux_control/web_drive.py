@@ -1343,7 +1343,8 @@ class Handler(BaseHTTPRequestHandler):
                     vx_mm=float(data.get("vx_mm", 30.0)),
                     vy_mm=float(data.get("vy_mm", 0.0)),
                     omega=float(data.get("omega", 0.0)),
-                    duration_s=float(data.get("duration_s", 20.0))))
+                    duration_s=float(data.get("duration_s", 20.0)),
+                    entry=data.get("entry")))
             elif path == "/api/measure/hold":
                 self._json(200, BENCH.measure_hold(
                     label=str(data.get("label", "planted")),

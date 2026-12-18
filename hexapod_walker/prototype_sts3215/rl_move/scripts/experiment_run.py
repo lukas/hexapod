@@ -309,6 +309,8 @@ class RunJournal:
             self.state["policy_id"] = policy_id
         self.usage["lifecycle_events"] += 1
         self.checkpoint(force=True)
+        if self.outbox is None:
+            return
         event_id = "runner-" + hashlib.sha256(
             f"{self.identity['run_id']}:{self.sequence}:{title}:{occurred_unix_s}".encode()).hexdigest()[:24]
         event = {"id": event_id, "occurred_at": utc_stamp(occurred_unix_s),
@@ -326,8 +328,7 @@ class RunJournal:
                                       "tokens" if key.endswith("tokens") else "count"}
                              for key, value in sorted(self.usage.items())]
                             + [{"name": "elapsed_s", "value": self.snapshot()["elapsed_s"], "unit": "s"}]}
-        if self.outbox is not None:
-            try:
-                atomic_json(self.outbox / f"{event_id}.json", event)
-            except Exception as error:
-                self.error(error)
+        try:
+            atomic_json(self.outbox / f"{event_id}.json", event)
+        except Exception as error:
+            self.error(error)

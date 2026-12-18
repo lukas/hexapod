@@ -1,7 +1,7 @@
 """Hold/track-mode prices of the balance env's _step_finish: the
 reward_hold_barrier schema key, the HOLD/TRACK stillness + feet-load
 pricing (reward.hold_still_gate), the hold min-foot-load shortfall price
-and the transition foot-drag metric; moved verbatim out of sim_env.py.
+and the transition foot-drag metric and optional price.
 """
 from __future__ import annotations
 
@@ -198,10 +198,24 @@ def hold_minload_shortfall_reward(env, minload_floor_n, minload_in_hold, minload
     return reward
 
 
-def transition_foot_drag_metric(env, parts):
-    """Transition foot-drag metric (parts trans_drag_mm); moved verbatim
-    from SimHexapodBalanceEnv._step_finish.
-    """
+def transition_drag_config(cfg):
+    """Validated reward/metre weight and m/s deadband; neither is a slip gate."""
+    values = []
+    for key, default in (("k_drag_trans", 0.0), ("drag_trans_deadband_mps", 0.0125)):
+        raw = cfg_get(cfg, "reward", key, default=default)
+        try:
+            value = float(raw)
+        except (TypeError, ValueError):
+            raise ValueError(f"reward.{key} must be finite and nonnegative") from None
+        if isinstance(raw, bool) or not math.isfinite(value) or value < 0.0:
+            raise ValueError(f"reward.{key} must be finite and nonnegative")
+        values.append(value)
+    return tuple(values)
+
+
+def transition_foot_drag_reward(env, parts, reward):
+    """Measure non-walk loaded travel once and apply its opt-in per-metre price."""
+    weight, deadband_mps = transition_drag_config(env.cfg)
     # Transition foot-drag metric (operator 08-11 night: stand/sit
     # scrape their feet across the floor and nothing outside walk
     # mode measured it). trans_drag_mm = loaded foot-XY translation
@@ -212,6 +226,14 @@ def transition_foot_drag_metric(env, parts):
     # measured so evals and W&B can watch the dragging.
     mode_td = (getattr(env._goal_traj, "mode", "")
                if env._goal_traj is not None else "")
+    if weight > 0.0:
+        if any(adr < 0 for adr in env._touch_adr) or any(bid < 0 for bid in env._pad_bids):
+            raise ValueError("reward.k_drag_trans requires touch sensors and pad bodies for all six feet")
+        if not mode_td or mode_td == "walk":
+            # Do not price an entire intervening walk when a sequence next
+            # enters lower/hold. Its first non-walk tick establishes contact.
+            env._tdrag_prev_xy = [None] * 6
+            env._tdrag_prev_on = [False] * 6
     if mode_td and mode_td != "walk":
         drag_td = 0.0
         # Deadband was a bare 0.5mm/tick literal calibrated at the
@@ -226,7 +248,11 @@ def transition_foot_drag_metric(env, parts):
         # (scale=1.0) and hz=100 correctly shrinks to the same
         # real-velocity floor -- mirrors how safety.max_delta_q_deg
         # is already hz-scaled by convention.
-        tdrag_deadband_m = 0.0005 * (env.dt / 0.04)
+        # Preserve the default metric's arithmetic. An explicit zero prices
+        # slow persistent sliding too; the independent substep slip gate
+        # still decides acceptance, not this control-tick reward.
+        tdrag_deadband_m = (0.0005 * (env.dt / 0.04)
+                           if deadband_mps == 0.0125 else deadband_mps * env.dt)
         for f_td in range(6):
             adr_td = env._touch_adr[f_td]
             on_td = (adr_td >= 0 and
@@ -241,3 +267,9 @@ def transition_foot_drag_metric(env, parts):
             env._tdrag_prev_xy[f_td] = xy_td.copy()
             env._tdrag_prev_on[f_td] = on_td
         parts["trans_drag_mm"] = drag_td * 1000.0
+        if weight > 0.0:
+            # Displacement already integrates the tick duration. Multiplying
+            # by dt again would make the same slide cheaper at higher Hz.
+            parts["reward_drag_trans"] = -weight * drag_td
+            reward += parts["reward_drag_trans"]
+    return reward

@@ -96,6 +96,16 @@ finish bonus, post-ramp kernel; progress and penalties never scaled):
 
 ## 3) Stance-quality terms (global or stance-routed)
 
+`balance_reward_hold.transition_foot_drag_reward` prices the existing
+non-walk `trans_drag_mm` measurement when `reward.k_drag_trans` is positive.
+Its units are reward per metre, summed across feet; `reward_drag_trans`
+reports the deducted term. The coefficient defaults to zero.
+`reward.drag_trans_deadband_mps` defaults to 0.0125, preserving the metric's
+existing deadband; explicitly set it to zero to price slow persistent slide.
+Both settings must be finite and nonnegative. This control-tick measurement
+is separate from the every-substep loaded-slip acceptance gate and does not
+certify that a trajectory stays within 3 mm.
+
 `sim_env.py`, all default OFF:
 
 | cfg key (reward.) | default | routing | what it does |

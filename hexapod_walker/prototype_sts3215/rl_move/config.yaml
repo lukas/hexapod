@@ -158,6 +158,12 @@ reward:
   # without redefining success.
   k_rise_progress: 100.0
   k_rise_milestone: 2.0
+  # Optional non-walk loaded-foot slip price, reward units per metre summed
+  # across feet. Uses trans_drag_mm's >0.5 N sustained contact; unloaded
+  # swings are free. Zero weight preserves existing rewards. Set deadband 0
+  # to price slow persistent slide; this reward is not the 3 mm acceptance gate.
+  k_drag_trans: 0.0
+  drag_trans_deadband_mps: 0.0125
   # Feet-under-body ("curl") scores for rise episodes. The curl phase is
   # the one step of standing with NO height change (belly stays on the
   # ground), so none of the height terms pay it — measured: warm-started

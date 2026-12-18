@@ -70,7 +70,7 @@ from .balance_reset import (
 )
 from .balance_reward_hold import (
     hold_minload_shortfall_reward, hold_still_gate_reward,
-    transition_foot_drag_metric,
+    transition_drag_config, transition_foot_drag_reward,
 )
 from .balance_terminations import (
     collapse_terminations, hold_minload_termination,
@@ -251,6 +251,7 @@ class SimHexapodBalanceEnv(_GymBase):
         self._mujoco = mujoco
         self.cfg = cfg if cfg is not None else load_config()
         rest_weight(self.cfg)  # validate the opt-in objective before rollout
+        transition_drag_config(self.cfg)
         self._leg_mount_flex = leg_mount_flex_from_cfg(self.cfg)
         self._joint_series_flex = joint_series_flex_from_cfg(self.cfg)
         self._struct_comp = StructCompliance.from_cfg(self.cfg)
@@ -3726,7 +3727,7 @@ class SimHexapodBalanceEnv(_GymBase):
         reward = hold_still_gate_reward(self, goal, parts, ref_quiet, reward)
         reward = hold_minload_shortfall_reward(self, minload_floor_n,
             minload_in_hold, minload_short_k, parts, reward)
-        transition_foot_drag_metric(self, parts)
+        reward = transition_foot_drag_reward(self, parts, reward)
         lower_score_mode, depth_frac, reward = rise_scored_steps_reward(self,
             goal, h_err, h_rel, parts, reward)
         reward = rise_curl_reward(self, goal, h_rel, parts, reward)

@@ -662,6 +662,7 @@ def rise_curl_only_pretrain_reward(env, parts, reward):
             "reward_current_rate",
             "reward_rise_decouple",
             "reward_support_margin", "reward_load_even",
+            "reward_drag_trans",
             "reward_torque_headroom", "reward_action_rate",
             "reward_stance", "reward_clearance", "reward_flag_leg",
             "reward_termination", "reward_task", "reward_still",

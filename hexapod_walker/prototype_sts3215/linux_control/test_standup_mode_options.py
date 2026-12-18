@@ -197,3 +197,101 @@ def test_direct_servo_bus_keeps_existing_health_path(playback):
     assert result["ok"], result
     assert trace.snapshots == []
     assert trace.health
+
+
+def held_entry(bench):
+    """Independent wire goals, including trims, not measured encoder angles."""
+    from feetech_bus import robot_pose_to_raw_degrees, raw_degree_to_count
+    bench.drive.bus.trims = [0.17578125, -0.087890625, 0.263671875] * 6
+    q0 = stand._standup_frames(bench.mode["keyframes"])[0][0]
+    raw = robot_pose_to_raw_degrees(q0, bench.drive.bus.trims)
+    proof = {"source": "mcu_acknowledged_commands", "revision": 1723,
+             "goal_counts": [raw_degree_to_count(j, v) for j, v in enumerate(raw)]}
+    bench.drive.bus.acknowledged_hold = lambda: proof
+    return q0, proof
+
+
+def test_continue_held_preserves_goal_seed_despite_encoder_lag(playback, monkeypatch):
+    Bench, trace, _ = playback
+    bench = Bench({"replant": False, "adaptive_timing": False})
+    bench.mode["keyframes"][0]["q_deg"] = [-0.17578125, 11.162109375, 69.873046875] * 6
+    q0, proof = held_entry(bench)
+    bench.drive._max_delta_vs_present = lambda q: (6.2866, 2)
+    # Torque enable can advance provenance without changing any held goal.
+    monkeypatch.setattr(demos, "_enable_torque",
+                        lambda *a: proof.update(revision=1741))
+    result = bench.standup(mode="test", force=True, continue_held=True,
+                           torque=1000, sync_gen=1)
+    assert result["ok"], result
+    assert result["continued_hold_revision"] == 1741
+    assert trace.starts == [q0]
+    assert trace.guards > 0 and trace.snapshots == trace.health
+    assert trace.writes[-1][1] == {"speed": 300, "acc": 40}
+    assert trace.torques == [1000, 1000, 1000]
+
+
+def test_encoder_lag_still_aligns_without_explicit_continuation(playback, monkeypatch):
+    Bench, trace, _ = playback
+    bench = Bench({"replant": False})
+    q0, _ = held_entry(bench)
+    bench.drive._max_delta_vs_present = lambda q: (6.2866, 2)
+    aligned = []
+    monkeypatch.setattr(demos, "ease_to_pose",
+                        lambda bus, q, **kw: aligned.append(list(q)) or True)
+    assert bench.standup(mode="test", force=True, sync_gen=1)["ok"]
+    assert aligned == [q0]
+
+
+@pytest.mark.parametrize("fault", ["wrong_goal", "no_proof", "measured", "disarmed"])
+def test_continue_held_refuses_without_independent_matching_hold(playback, fault):
+    Bench, trace, _ = playback
+    bench = Bench({"replant": False})
+    _, proof = held_entry(bench)
+    if fault == "wrong_goal":
+        proof["goal_counts"][2] += 1
+    elif fault == "no_proof":
+        bench.drive.bus.acknowledged_hold = lambda: None
+    elif fault == "measured":
+        proof["source"] = "measured_preload"
+    else:
+        bench.drive.armed = False
+    bench._drive_active = lambda: pytest.fail("refusal must precede preemption")
+    result = bench.standup(mode="test", force=True, continue_held=True)
+    assert not result["ok"] and "continue_held" in result["error"]
+    assert trace.writes == trace.stream == trace.torques == []
+
+
+def test_continue_held_rechecks_proof_in_worker(playback):
+    Bench, trace, _ = playback
+    bench = Bench({"replant": False})
+    _, proof = held_entry(bench)
+    proofs = iter([proof, None])
+    bench.drive.bus.acknowledged_hold = lambda: next(proofs)
+    result = bench.standup(mode="test", force=True, continue_held=True, sync_gen=1)
+    assert not result["ok"] and "continue_held" in result["error"]
+    assert trace.writes == trace.stream == trace.torques == []
+
+
+def test_continue_held_rechecks_after_torque_setup(playback, monkeypatch):
+    Bench, trace, _ = playback
+    bench = Bench({"replant": False})
+    _, proof = held_entry(bench)
+    monkeypatch.setattr(demos, "_enable_torque",
+                        lambda *a: proof["goal_counts"].__setitem__(
+                            2, proof["goal_counts"][2] + 1))
+    result = bench.standup(mode="test", force=True, continue_held=True, sync_gen=1)
+    assert not result["ok"] and "held goals" in result["error"]
+    assert trace.writes == trace.stream == []
+
+
+@pytest.mark.parametrize("options", [{"continue_held": "true", "force": True},
+                                     {"continue_held": True, "force": False},
+                                     {"continue_held": True, "force": True,
+                                      "direction": "down"}])
+def test_continue_held_is_explicit_and_cannot_acquire_or_rewrite_entry(playback, options):
+    Bench, trace, _ = playback
+    bench = Bench({})
+    held_entry(bench)
+    result = bench.standup(mode="test", **options)
+    assert not result["ok"] and "continue_held" in result["error"]
+    assert trace.writes == trace.stream == trace.torques == []

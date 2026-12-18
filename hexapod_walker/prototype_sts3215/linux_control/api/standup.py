@@ -25,6 +25,43 @@ from .common import *  # noqa: F401,F403
 from hexapod_core.joint_frame import servo_relative_to_robot_abs  # noqa: E402
 
 
+def _standup_frames(keyframes):
+    """Apply the existing hinge caps before crossing the robot_abs boundary."""
+    frames = [([min(float(v), KNEE_FOLD_CAP_DEG) if (i % 3 == 2) else
+                (max(float(v), HIP_FOLD_CAP_DEG) if (i % 3 == 1) else float(v))
+                for i, v in enumerate(kf["q_deg"])], float(kf["s"]))
+              for kf in keyframes]
+    return [(servo_relative_to_robot_abs(q), seconds) for q, seconds in frames]
+
+
+def _continued_hold(drive, first):
+    """Read independent command provenance under the caller's drive lock.
+
+    Count equality uses the same trim/conversion boundary as a motor write;
+    encoder lag never supplies or relaxes the held-goal proof. No bus I/O.
+    """
+    if not drive.armed:
+        return None, "continue_held requires an already armed robot"
+    read_hold = getattr(drive.bus, "acknowledged_hold", None)
+    if not callable(read_hold):
+        return None, "continue_held requires independent acknowledged held goals"
+    try:
+        proof = read_hold()
+        if (not isinstance(proof, dict)
+                or proof.get("source") not in (
+                    "mcu_acknowledged_commands", "servo_register_readback")
+                or type(proof.get("revision")) is not int):
+            return None, "continue_held requires complete acknowledged held goals and torque"
+        from feetech_bus import robot_pose_to_raw_degrees, raw_degree_to_count
+        raw = robot_pose_to_raw_degrees(first, drive.bus.trims)
+        expected = [raw_degree_to_count(j, value) for j, value in enumerate(raw)]
+        if proof.get("goal_counts") != expected:
+            return None, "continue_held first frame differs from acknowledged held goals"
+    except Exception as exc:
+        return None, f"continue_held cannot verify held goals: {exc}"
+    return proof, None
+
+
 class StandupApi:
     # -- stand-up lab ---------------------------------------------------------
     # Sim-validated stand-up strategies (rl_move/sim/compare_standup.py):
@@ -75,7 +112,7 @@ class StandupApi:
     def standup(self, *, mode: str = "step", speed: float = 1.0,
                 direction: str = "up", force: bool = False, start_keyframe: int = 0,
                 torque: int = 700, abort_current_a: float = 3.0,
-                sync_gen: int | None = None) -> dict:
+                sync_gen: int | None = None, continue_held: bool = False) -> dict:
         """Play one baked stand-up strategy (async).
 
         ``direction="up"`` normally starts from the ZERO pose (belly down,
@@ -95,6 +132,12 @@ class StandupApi:
         calling worker thread under the caller's demo generation —
         used by ``_acquire_start`` to chain safe-zero → stand-up. No
         job-slot claim, no preempt, returns the final result dict.
+
+        ``continue_held`` explicitly continues an already armed, independently
+        acknowledged first goal despite encoder lag. It requires ``force``
+        (no acquisition), refuses a DOWN path that rewrites its first frame,
+        and skips only the redundant initial alignment. Torque, health,
+        streaming and final-replant behavior otherwise remain unchanged.
 
         Hardware truth 08-10: tuck stood at 2.48 A peak, step at
         2.97 A; blend stalled short at only 0.57 A (the servos give up
@@ -138,6 +181,24 @@ class StandupApi:
             if not isinstance(value, bool):
                 return {"ok": False,
                         "error": f"stand-up mode {mode!r}: {name} must be a boolean"}
+        if not isinstance(continue_held, bool):
+            return {"ok": False, "error": "continue_held must be a boolean"}
+        try:
+            frames = _standup_frames(keyframes)
+        except (KeyError, TypeError, ValueError) as exc:
+            return {"ok": False, "error": f"invalid stand-up keyframes: {exc}"}
+        if continue_held:
+            if not force or (down and replant):
+                return {"ok": False, "error": (
+                    "continue_held requires force=true and no DOWN entry replant")}
+            if (not frames or (start_keyframe and not
+                    0 < int(start_keyframe) < len(frames))):
+                return {"ok": False, "error": "continue_held has no valid first frame"}
+            first_held = frames[-1 if down else int(start_keyframe)][0]
+            with self.drive._lock:
+                _, error = _continued_hold(self.drive, first_held)
+            if error:
+                return {"ok": False, "error": error}
         if sync_gen is None and self._drive_active():
             return {"ok": False,
                     "error": ("drive session active/stopping; use End "
@@ -201,15 +262,12 @@ class StandupApi:
         # (zero re-set that morning); commanding past it drove six knee servos
         # into the stop -- current with nothing moving, the guard tripped, the
         # robot parked tall on its knee stops.  Cap every commanded knee.
-        frames = [([min(float(v), KNEE_FOLD_CAP_DEG) if (i % 3 == 2) else
-                    (max(float(v), HIP_FOLD_CAP_DEG) if (i % 3 == 1) else float(v))
-                    for i, v in enumerate(kf["q_deg"])], float(kf["s"]))
-                  for kf in keyframes]
         # standup_modes.json is authored in the set_zero / servo hinge frame
         # (MuJoCo qpos, compare_standup.py --export); the caps above are hinge
         # limits (mechanical knee stop). Convert to robot_abs AFTER capping so
         # the bus boundary writes exactly the servo angles that were baked.
-        frames = [(servo_relative_to_robot_abs(q), s_) for q, s_ in frames]
+        # _standup_frames already capped and converted these before any
+        # preemption, so continue_held checks the actual command endpoint.
         if start_keyframe:
             # resume a stand-up from a later keyframe (e.g. the STEP push from the tucked pose the
             # reversed sit-down parks in on hexapod2): align onto that frame from the present pose
@@ -246,7 +304,8 @@ class StandupApi:
                 self._demo_status = f"{verb} · {mode} (x{speed:.2f})"
                 self._demo_params = {"mode": mode, "speed": speed,
                                      "direction": direction,
-                                     "torque": torque}
+                                     "torque": torque,
+                                     "continue_held": continue_held}
                 self._cal_result = None
                 self._cal_progress = {"msg": self._demo_status}
             self._set_activity("demo", self._demo_status)
@@ -258,16 +317,26 @@ class StandupApi:
 
         def _worker():
             d = self.drive
-            with d._lock:
-                d.mode = "demo"
-                d.gait.stop()
-                if not d.armed:
-                    d._torque_all(True)
-                    d.armed = True
-            live = _live_robot_ids(d.bus)
-            tracker = CurrentPeakTracker()
             result: dict = {"ok": False, "mode": mode,
                             "direction": direction}
+            with d._lock:
+                _, error = _continued_hold(d, first) if continue_held else (None, None)
+                if not error:
+                    d.mode = "demo"
+                    d.gait.stop()
+                    if not d.armed:
+                        d._torque_all(True)
+                        d.armed = True
+            if error:
+                result["error"] = error
+                if gen == self._demo_gen:
+                    with self._lock:
+                        self._cal_result = result
+                        self._demo_status = error
+                        self._cal_progress = {"msg": error}
+                return result
+            live = _live_robot_ids(d.bus)
+            tracker = CurrentPeakTracker()
             # Worker-local copy: the down path drops the wide frame
             # (kf_path = kf_path[1:]); assigning to the closure name
             # `frames` would make it worker-local and blow up every
@@ -304,8 +373,16 @@ class StandupApi:
                                 "msg": self._demo_status}
                         return result
 
-                _set_torque_limit(d.bus, live, torque)
-                _enable_torque(d.bus, live)
+                if continue_held:
+                    with d._lock:
+                        _, error = _continued_hold(d, first)
+                        if error or gen != self._demo_gen or self._demo_abort.is_set():
+                            raise RuntimeError(error or "continue_held was cancelled before setup")
+                        _set_torque_limit(d.bus, live, torque)
+                        _enable_torque(d.bus, live)
+                else:
+                    _set_torque_limit(d.bus, live, torque)
+                    _enable_torque(d.bus, live)
                 n = len(kf_path)
 
                 # ONE guard for every scripted loop (inplace_demos.MotionGuard):
@@ -400,8 +477,13 @@ class StandupApi:
                             kf_path = kf_path[1:]
                             q0 = kf_path[0][0]
                 with self.drive._lock:
+                    if continue_held:
+                        proof, error = _continued_hold(d, q0)
+                        if error:
+                            raise RuntimeError(error)
+                        result["continued_hold_revision"] = proof["revision"]
                     worst0, _ = self.drive._max_delta_vs_present(q0)
-                if worst0 > 5.0 and not aborted:
+                if worst0 > 5.0 and not aborted and not continue_held:
                     with self._lock:
                         self._cal_progress = {
                             "msg": f"{mode} {verb}: aligning"}
@@ -519,11 +601,17 @@ class StandupApi:
                     # undershoot AND commands ~1.2x the carrot rate so
                     # accumulated lag drains — at exactly 1.0x a lag
                     # persists forever and pins the adaptive rate.
-                    streamer.write(
-                        d.bus, q, live,
-                        dt=min(max(wall - t0 - t_prev, 0.03), 0.25)
-                        * 0.75,
-                        deadband=0.3, max_speed=3000, max_acc=200)
+                    profile = dict(dt=min(max(wall - t0 - t_prev, 0.03), 0.25) * 0.75,
+                                   deadband=0.3, max_speed=3000, max_acc=200)
+                    if continue_held and nticks == 0:
+                        with d._lock:
+                            _, error = _continued_hold(d, q0)
+                            if (error or gen != self._demo_gen
+                                    or self._demo_abort.is_set()):
+                                raise RuntimeError(error or "continue_held was cancelled before streaming")
+                            streamer.write(d.bus, q, live, **profile)
+                    else:
+                        streamer.write(d.bus, q, live, **profile)
                     write_s += time.monotonic() - w0
                     nticks += 1
                     t_prev = wall - t0
@@ -701,8 +789,8 @@ class StandupApi:
                     return
                 with self._lock:
                     self._demo_status = f"error: {e}"
-                    self._cal_result = {"ok": False, "error": str(e),
-                                        "mode": mode}
+                    result.update(ok=False, error=str(e))
+                    self._cal_result = result
             finally:
                 self._bus_hot_end()
                 if gen != self._demo_gen:

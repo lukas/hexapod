@@ -1404,7 +1404,8 @@ class Handler(BaseHTTPRequestHandler):
                     direction=str(data.get("direction", "up")),
                     force=bool(data.get("force", False)),
                     start_keyframe=int(data.get("start_keyframe", 0)),
-                    torque=int(data.get("torque", 700))))
+                    torque=int(data.get("torque", 700)),
+                    continue_held=data.get("continue_held", False)))
         elif path == "/api/standup/stop":
             self._json(200, BENCH.stop_demo() if BENCH
                        else {"ok": False, "error": "no bench"})

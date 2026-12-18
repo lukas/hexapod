@@ -484,13 +484,12 @@ class CoreApi:
         return {"ok": True, "addr": addr, "size": size, "servos": out}
 
     def static_strain_release(self, reason: str, info: dict) -> None:
-        """The watchdog found the robot armed, idle, still and drawing
-        current (2026-09-22): 18 servos pulling toward an unreachable target
-        after a stopped lower.  A static hold must be ~free; this one is a
-        fight.  Release GENTLY: step the torque limit down so the robot
-        settles under its own weight over a few seconds, then torque off.
-        Runs on the watchdog thread; never raises.  No job is running by
-        definition, so nothing else is driving the servos."""
+        """Release only for confirmed hard idle current or the one-hour idle rule.
+
+        Low static-load warnings retain the supported pose in ServoWatch and
+        never call this action. Active job current/thermal/tip guards keep
+        their own ownership and stop paths.
+        """
         d = self.drive
         bus = d.bus
         try:

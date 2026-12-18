@@ -21,6 +21,8 @@ from .walk_task import (
 
 
 def init_reward_bookkeeping(env):
+    from .walk_reward_charges import init_stop_target
+    init_stop_target(env)
     # Optional physical lift qualification for the existing gap charge.
     # Zero defaults preserve its historical two-tick/XY-stride contract.
     for name in ("walk_leg_swing_gap_min_air_s",

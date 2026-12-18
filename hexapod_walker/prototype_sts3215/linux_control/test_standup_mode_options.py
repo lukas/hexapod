@@ -3,6 +3,7 @@ from threading import Event, RLock
 from types import SimpleNamespace
 
 import pytest
+import numpy as np
 
 import api.standup as stand
 import inplace_demos as demos
@@ -20,7 +21,8 @@ def playback(monkeypatch):
     monkeypatch.setattr(stand, "_emit_servo_fb", lambda *a, **kw: None)
     monkeypatch.setattr("event_log.emit", lambda *a, **kw: None)
     trace = SimpleNamespace(writes=[], stream=[], starts=[], torques=[], guards=0,
-                            feedback_deg=None, snapshots=[], health=[])
+                            feedback_deg=None, snapshots=[], health=[],
+                            glide=demos.ease_to_pose)
     def read_snapshot():
         trace.snapshots.append(clock.now)
         return {"seq": len(trace.snapshots)}
@@ -91,6 +93,121 @@ def playback(monkeypatch):
             pass
 
     return Bench, trace, clock
+
+
+@pytest.fixture
+def lower_alignment(playback, monkeypatch):
+    from api import core
+    from rl_move import robot_state
+
+    Bench, trace, clock = playback
+    monkeypatch.setattr(demos, "time", stand.time)
+    monkeypatch.setattr(core, "time", stand.time)
+    monkeypatch.setattr(demos, "ease_to_pose", trace.glide)
+    bench = Bench({"adaptive_timing": False})
+    bench.mode["keyframes"] = [
+        {"q_deg": [0., 0., 0.] * 6, "s": .1},
+        {"q_deg": [0., 20.04, 83.23] * 6, "s": .1},
+        {"q_deg": [0., 20.87, 82.17] * 6, "s": 2.16},
+    ]
+    goal = servo_relative_to_robot_abs(bench.mode["keyframes"][1]["q_deg"])
+    bench.drive._max_delta_vs_present = lambda q: (0. if trace.stream else 8.2, 1)
+    trace.arrival = list(goal)
+    trace.reads = []
+    trace.fault = None
+
+    def update(*, want_full_feedback):
+        assert not want_full_feedback  # replace position acquisition, no new audit
+        index = len(trace.reads)
+        positions = list(trace.arrival if index else goal)
+        if not index:
+            positions[1] -= 8.2
+        state = SimpleNamespace(
+            bus_ok=True, timestamp=clock.now, joint_position=np.deg2rad(positions),
+            timing={"snapshot_seq": index + 1, "pos_age_ms": 0.})
+        if index and trace.fault:
+            trace.fault(state, index)
+        trace.reads.append(clock.now)
+        return state
+
+    monkeypatch.setattr(robot_state, "RobotStateEstimator", lambda bus:
+                        SimpleNamespace(update=update))
+    for name in ("_read_pose", "_hold_here", "_limp_all"):
+        monkeypatch.setattr(demos, name, lambda *a, **kw:
+                            pytest.fail("verified lower must not rebase or release"))
+    monkeypatch.setattr(demos.MotionGuard, "stop_hold", lambda *a, **kw:
+                        pytest.fail("alignment failure must retain the commanded goal"),
+                        raising=False)
+    return bench, trace, clock, goal
+
+
+@pytest.mark.parametrize("captured", [
+    [0.17578125, 17.9296875, 101.513671875],   # backward-progress-fixed
+    [-0.17578125, 18.28125, 100.634765625],    # neutral-startup-cycle
+])
+def test_lower_alignment_accepts_captured_servo_errors_without_timeout(lower_alignment, captured):
+    bench, trace, _, goal = lower_alignment
+    # The neutral absolute tibia is 2.635deg short, but its two physical
+    # servos are only 1.759deg (hip) and 0.876deg (hinge) from their goals.
+    trace.arrival[:3] = captured
+    result = bench.standup(mode="test", direction="down", speed=.25,
+                           force=True, sync_gen=1)
+    assert result["ok"], result
+    assert trace.writes[0] == (goal, {"speed": 40, "acc": 8})
+    assert trace.stream[0][0] == pytest.approx(5.0)  # unchanged 8.64s profile floor
+    assert len(trace.reads) == 51  # admission, then three arrivals after 4.752s
+    assert "align 5.00s" in result["timing"]
+
+
+@pytest.mark.parametrize("fault", ["hinge", "repeated", "stale", "partial", "abort"])
+@pytest.mark.parametrize("final_read_failure", [False, True])
+def test_lower_alignment_failure_keeps_goal_without_stream_rewrite_or_limp(
+        lower_alignment, fault, final_read_failure):
+    bench, trace, _, goal = lower_alignment
+
+    def corrupt(state, index):
+        if fault == "hinge":
+            state.joint_position[1] += np.deg2rad(2.)
+            state.joint_position[2] -= np.deg2rad(2.)  # abs2deg, hinge4deg
+        elif fault == "repeated":
+            state.timing["snapshot_seq"] = 1
+        elif fault == "stale":
+            state.timing["pos_age_ms"] = 200.
+        elif fault == "partial":
+            state.bus_ok = False
+        else:
+            bench._demo_abort.set()
+    trace.fault = corrupt
+    if final_read_failure:
+        def unavailable():
+            raise OSError("final snapshot unavailable")
+        bench.drive.bus.read_snapshot = unavailable
+    result = bench.standup(mode="test", direction="down", speed=.25,
+                           force=True, sync_gen=1)
+    assert not result["ok"] and not result["limped"]
+    assert not result["alignment_verified"] and result["motion_state"] == "unverified"
+    assert ("alignment aborted" if fault == "abort" else "arrival unverified") in result["error"]
+    if final_read_failure:
+        assert result["final_feedback_error"] == "final snapshot unavailable"
+    assert trace.writes == [(goal, {"speed": 40, "acc": 8})]
+    assert trace.stream == [] and bench.drive.armed and bench.drive.mode == "idle"
+
+
+@pytest.mark.parametrize("fault", ["repeated", "stale"])
+def test_lower_alignment_interruption_restarts_three_fresh_confirmations(lower_alignment, fault):
+    bench, trace, _, _ = lower_alignment
+    def interrupt(state, index):
+        if index == 49:  # second possible confirmation after the duration floor
+            if fault == "repeated":
+                state.timing["snapshot_seq"] -= 1
+            else:
+                state.timing["pos_age_ms"] = 200.
+    trace.fault = interrupt
+    result = bench.standup(mode="test", direction="down", speed=.25,
+                           force=True, sync_gen=1)
+    assert result["ok"], result
+    assert trace.stream[0][0] == pytest.approx(5.2)
+    assert len(trace.reads) == 53
 
 
 @pytest.mark.parametrize("name", ["replant", "adaptive_timing"])

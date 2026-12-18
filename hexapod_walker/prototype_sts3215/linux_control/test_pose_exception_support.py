@@ -373,6 +373,12 @@ def test_admitted_glide_uses_physical_start_without_scan_enable_or_hold(monkeypa
     assert calls == [(goal, 123, 45)]
 
 
+def test_stage_arrival_cannot_use_legacy_unverified_reads():
+    with pytest.raises(ValueError, match='requires verified fresh arrival reads'):
+        inplace_demos.ease_to_pose(object(), [0., 20., 100.] * 6,
+                                  _arrival_check=lambda goal, present: True)
+
+
 def test_glide_profile_sizes_relative_hinge_travel():
     start = [0., 0., 80.] * 6
     goal = [0., 0., 80.] * 6

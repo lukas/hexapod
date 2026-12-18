@@ -94,8 +94,6 @@ files = [
     "linux_control/apriltag_vision.py",
     "linux_control/foot_tip_tracking.py",
     "linux_control/track_apriltags.py",
-    "linux_control/safe_zero.py",
-    "linux_control/pinned_tip.py",
     "linux_control/test_calibration_checkup.py",
     "linux_control/plant_calibrate.py",
     "linux_control/geometry_plant.py",

@@ -552,37 +552,51 @@ class Trial:
         self.events_file.close()
         self.telemetry_file.close()
 
-    def stop_monitored_job(self, issue: BaseException) -> None:
-        # External telemetry loss/format failure is not a physical motor
-        # fault. First stop the worker and preserve support; only an
-        # unverified stop or a confirmed physical fault warrants torque off.
+    def stop_monitored_job(self, issue: BaseException) -> dict:
+        # Owner exit and physical stop differ for a one-shot servo profile.
+        # Preserve that distinction; ordinary software failure is not a motor fault.
         hard = isinstance(issue, ConfirmedHealthTrip)
         event = "EMERGENCY_STOP"
+        outcome = {}
         if not hard:
             try:
                 stopped = self.request("/api/demo/stop", {})
                 robot = stopped.get("robot") or self.request("/api/robot")
                 if (robot.get("demo") or {}).get("running") is not False:
                     raise RuntimeError("worker stop could not be verified")
-                if isinstance(issue, TelemetryLost):
-                    # A separate successful read verifies the controller is
-                    # still stopped, even when the external feedback schema
-                    # is broken. Hold for evidence repair; never blind-lower.
-                    robot = self.request("/api/robot")
-                    if (robot.get("demo") or {}).get("running") is not False:
-                        raise RuntimeError("fresh stopped controller state unavailable")
-                    if (robot.get("servo") or {}).get("tripped"):
-                        raise ConfirmedHealthTrip("controller thermal latch")
-                event = "failure_pause_holding_stationary_pose"
+                if stopped.get("motion_state") == "unverified":
+                    if stopped.get("worker_stopped") is not True:
+                        raise RuntimeError("pose ownership remains unverified")
+                    if isinstance(issue, TelemetryLost):
+                        raise RuntimeError("health lost while retained servo profile may still move")
+                    event = "failure_pause_retained_goal_motion_unverified"
+                    outcome = {"motion_state": "unverified", "worker_stopped": True,
+                               "stop_response": stopped}
+                else:
+                    if stopped.get("ok") is False:
+                        raise RuntimeError("controller refused stop")
+                    if isinstance(issue, TelemetryLost):
+                        # Existing stationary-worker path: verify it remains
+                        # stopped even when the external feedback schema broke.
+                        robot = self.request("/api/robot")
+                        if (robot.get("demo") or {}).get("running") is not False:
+                            raise RuntimeError("fresh stopped controller state unavailable")
+                        if (robot.get("servo") or {}).get("tripped"):
+                            raise ConfirmedHealthTrip("controller thermal latch")
+                    event = "failure_pause_holding_stationary_pose"
             except Exception:
                 hard = True
         if hard:
             _request(self.base, "/cmd", text_body="X", timeout=5.0)
-        # A broken recorder/disk must never turn a verified hold into a limp.
+            event = "EMERGENCY_STOP"
+            outcome = {"motion_state": "emergency_stop_requested"}
+        outcome["event"] = event
+        # A broken recorder/disk must never turn retained support into a limp.
         try:
-            self.event(event, str(issue))
+            self.event(event, {"error": str(issue), **outcome} if "stop_response" in outcome else str(issue))
         except Exception:
             pass
+        return outcome
 
     def single_job(self) -> None:
         """One explicit learned job, or attach-only recovery supervision.
@@ -767,7 +781,8 @@ class Trial:
                 print(f"EVENT_LOG_ERROR: {error}", flush=True)
         lifecycle = {"run_started", "job_request", "job_start", "job_terminal",
                      "assessment_started", "assessment_complete", "trial_complete",
-                     "trial_error", "failure_pause_holding_stationary_pose", "EMERGENCY_STOP"}
+                     "trial_error", "failure_pause_holding_stationary_pose",
+                     "failure_pause_retained_goal_motion_unverified", "EMERGENCY_STOP"}
         if name in lifecycle and getattr(self, "journal", None):
             policies = actual_policies(self.results, self.output_dir)
             policy_id = (policies[-1]["name"] or policies[-1]["file"]) if policies else None

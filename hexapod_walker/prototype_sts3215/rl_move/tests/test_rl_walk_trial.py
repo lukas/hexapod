@@ -1497,3 +1497,33 @@ def test_observer_reports_lost_armed_hold_without_rearming(tmp_path, monkeypatch
     with pytest.raises(RuntimeError, match="lost armed hold"):
         trial.single_job()
     assert all(body is None for _, body in calls) and not trial.completed
+
+
+@pytest.mark.parametrize("issue_kind", ["software", "health_lost", "hard_fault"])
+def test_pose_stop_keeps_unverified_motion_distinct_from_stationary_hold(monkeypatch, issue_kind):
+    trial = walk_trial.Trial.__new__(walk_trial.Trial)
+    trial.base = "http://example.invalid"
+    requests, events = [], []
+    proof = {"source": "mcu_acknowledged_commands", "revision": 8,
+             "goal_counts": [2048] * 18}
+    reply = {"ok": False, "worker_stopped": True, "motion_state": "unverified",
+             "last_goal_preserved": True, "held_goal": proof, "torque_command_state": "on",
+             "robot": {"demo": {"running": False}}}
+    trial.request = lambda path, body=None: requests.append(path) or reply
+    trial.event = lambda *args: events.append(args)
+    monkeypatch.setattr(walk_trial, "_request", lambda base, path, **kw:
+                        requests.append((path, kw.get("text_body"))))
+    issue = {"software": RuntimeError("recording failed"),
+             "health_lost": walk_trial.TelemetryLost("no fresh health"),
+             "hard_fault": walk_trial.ConfirmedHealthTrip("hot motor")}[issue_kind]
+    result = trial.stop_monitored_job(issue)
+    assert not any(name == "failure_pause_holding_stationary_pose" for name, _ in events)
+    if issue_kind == "software":
+        assert requests == ["/api/demo/stop"]
+        assert result["motion_state"] == "unverified" and result["worker_stopped"]
+        assert result["stop_response"]["held_goal"] == proof
+        assert events[0][0] == "failure_pause_retained_goal_motion_unverified"
+        assert events[0][1]["stop_response"]["last_goal_preserved"]
+    else:
+        assert requests[-1] == ("/cmd", "X")
+        assert result["event"] == "EMERGENCY_STOP"

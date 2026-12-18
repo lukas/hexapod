@@ -11,6 +11,60 @@ from .common import *  # noqa: F401,F403
 from async_bus_guard import bus_quarantine_status, recover_bus_quarantine
 
 
+def _pose_arrival_reader(estimator, initial_state=None):
+    """Fresh complete positions with one shared arrival identity/age contract.
+
+    Without an admitted state, the first validated read supplies the physical
+    start for an already enabled demo. It also seeds the identity baseline;
+    subsequent arrival confirmations must advance beyond that sample.
+    """
+    from rl_policy import DRIVE_ASYNC_STATE_MAX_AGE_S, _u16_seq_advanced
+    from rl_move.robot_state import RAD2DEG
+
+    admit_first = initial_state is None
+    previous_seq = (None if admit_first else
+                    (initial_state.timing or {}).get("snapshot_seq"))
+    previous_timestamp = None if admit_first else initial_state.timestamp
+
+    def arrival_read():
+        # Reuse the coherent position acquisition, without another
+        # full-health scan. Cached, partial, or malformed samples
+        # reset the glide's three-sample arrival confirmation.
+        nonlocal previous_seq, previous_timestamp
+        state = estimator.update(want_full_feedback=False)
+        if state is None or not state.bus_ok:
+            return None
+        try:
+            timing = state.timing or {}
+            raw_seq = timing["snapshot_seq"]
+            seq = float(raw_seq)
+            if (isinstance(raw_seq, bool) or not math.isfinite(seq)
+                    or not seq.is_integer() or not 0 <= seq <= 65535):
+                return None
+            timestamp = float(state.timestamp)
+            host_age = time.monotonic() - timestamp
+            source_age = float(timing["pos_age_ms"]) / 1000.0
+            positions = [float(q) * RAD2DEG for q in state.joint_position]
+            if (not math.isfinite(host_age) or not math.isfinite(source_age)
+                    or host_age < 0 or source_age < 0
+                    or host_age + source_age > DRIVE_ASYNC_STATE_MAX_AGE_S
+                    or len(positions) != N_JOINTS
+                    or not all(math.isfinite(q) for q in positions)):
+                return None
+        except (KeyError, TypeError, ValueError, AttributeError):
+            return None
+        if previous_seq is None:
+            previous_seq, previous_timestamp = int(seq), timestamp
+            return positions if admit_first else None
+        if (timestamp <= previous_timestamp
+                or not _u16_seq_advanced(int(seq), previous_seq)):
+            return None
+        previous_seq, previous_timestamp = int(seq), timestamp
+        return positions
+
+    return arrival_read
+
+
 class CoreApi:
     def __init__(self, drive: "DriveController"):
         self.drive = drive
@@ -940,9 +994,7 @@ class CoreApi:
                 DEFAULT_ACC, DEFAULT_SPEED, robot_pose_to_raw_degrees,
             )
             from hexapod_core.hardware_envelope import clip_robot_abs, stops_for
-            from rl_policy import (
-                DRIVE_ASYNC_STATE_MAX_AGE_S, _arm_present_pose, _u16_seq_advanced,
-            )
+            from rl_policy import _arm_present_pose
             from rl_move.robot_state import RAD2DEG, RobotStateEstimator
         except ImportError as e:
             return {"ok": False, "error": str(e)}
@@ -1030,44 +1082,7 @@ class CoreApi:
                 require_held_if_armed=True)
             live = set(SERVO_IDS)
             start = (armed_state.joint_position * RAD2DEG).tolist()
-            previous_seq = (armed_state.timing or {}).get("snapshot_seq")
-            previous_timestamp = armed_state.timestamp
-
-            def arrival_read():
-                # Reuse the coherent position acquisition, without another
-                # full-health scan. Cached, partial, or malformed samples
-                # reset the glide's three-sample arrival confirmation.
-                nonlocal previous_seq, previous_timestamp
-                state = estimator.update(want_full_feedback=False)
-                if state is None or not state.bus_ok:
-                    return None
-                try:
-                    timing = state.timing or {}
-                    raw_seq = timing["snapshot_seq"]
-                    seq = float(raw_seq)
-                    if (isinstance(raw_seq, bool) or not math.isfinite(seq)
-                            or not seq.is_integer() or not 0 <= seq <= 65535):
-                        return None
-                    timestamp = float(state.timestamp)
-                    host_age = time.monotonic() - timestamp
-                    source_age = float(timing["pos_age_ms"]) / 1000.0
-                    positions = [float(q) * RAD2DEG for q in state.joint_position]
-                    if (not math.isfinite(host_age) or not math.isfinite(source_age)
-                            or host_age < 0 or source_age < 0
-                            or host_age + source_age > DRIVE_ASYNC_STATE_MAX_AGE_S
-                            or len(positions) != N_JOINTS
-                            or not all(math.isfinite(q) for q in positions)):
-                        return None
-                except (KeyError, TypeError, ValueError, AttributeError):
-                    return None
-                if previous_seq is None:
-                    previous_seq, previous_timestamp = int(seq), timestamp
-                    return None  # establish an identity baseline, not arrival
-                if (timestamp <= previous_timestamp
-                        or not _u16_seq_advanced(int(seq), previous_seq)):
-                    return None
-                previous_seq, previous_timestamp = int(seq), timestamp
-                return positions
+            arrival_read = _pose_arrival_reader(estimator, armed_state)
 
             ok = ease_to_pose(
                 d.bus, goal,

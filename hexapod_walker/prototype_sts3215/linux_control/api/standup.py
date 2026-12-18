@@ -318,6 +318,7 @@ class StandupApi:
         def _worker():
             d = self.drive
             continued_stream_started = False
+            alignment_unverified = False
             result: dict = {"ok": False, "mode": mode,
                             "direction": direction}
             with d._lock:
@@ -499,12 +500,36 @@ class StandupApi:
                         ok = _replant(q0)
                         result["careful_replant"] = True
                     else:
+                        arrival = {}
+                        if down:
+                            from .core import _pose_arrival_reader
+                            from rl_move.robot_state import RobotStateEstimator
+                            # Replace the legacy position read with the same
+                            # coherent, fresh admission/arrival used by pose.
+                            # No additional health audit or loaded-goal rebase.
+                            alignment_unverified = True
+                            arrival_read = _pose_arrival_reader(RobotStateEstimator(d.bus))
+                            start = arrival_read()
+                            if start is None:
+                                raise RuntimeError(
+                                    "lower alignment requires fresh complete positions; "
+                                    "last goal retained, motion unverified")
+                            arrival = {"_admitted_start": start,
+                                       "_arrival_read": arrival_read}
                         ok = ease_to_pose(
                             d.bus, q0,
                             abort_check=self._demo_abort.is_set,
                             seconds=max(0.6, kf_path[0][1] / speed),
                             label=f"{mode} align",
-                            current_tracker=tracker)
+                            current_tracker=tracker,
+                            **arrival)
+                        if down:
+                            if not ok:
+                                result["aborted"] = True
+                                raise RuntimeError(
+                                    "lower alignment aborted; last goal retained, "
+                                    "motion unverified")
+                            alignment_unverified = False
                     aborted = not ok
                 # Schedule: each segment gets max(authored/tempo,
                 # travel-at-90deg/s). PER-SEGMENT, not a uniform
@@ -800,6 +825,9 @@ class StandupApi:
                 with self._lock:
                     self._demo_status = f"error: {e}"
                     result.update(ok=False, error=str(e))
+                    if alignment_unverified:
+                        result.update(alignment_verified=False, limped=False,
+                                      motion_state="unverified")
                     self._cal_result = result
             finally:
                 try:
@@ -818,7 +846,8 @@ class StandupApi:
                         except Exception as error:
                             # Keep the existing hold; a failed final read
                             # must not inherit the earlier successful result.
-                            result.update(ok=False, error=f"final feedback: {error}")
+                            result.update(ok=False, final_feedback_error=str(error))
+                            result.setdefault("error", f"final feedback: {error}")
                             with self._lock:
                                 self._cal_result = result
                                 self._demo_status = result["error"]

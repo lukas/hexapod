@@ -317,6 +317,7 @@ class StandupApi:
 
         def _worker():
             d = self.drive
+            continued_stream_started = False
             result: dict = {"ok": False, "mode": mode,
                             "direction": direction}
             with d._lock:
@@ -610,6 +611,7 @@ class StandupApi:
                                     or self._demo_abort.is_set()):
                                 raise RuntimeError(error or "continue_held was cancelled before streaming")
                             streamer.write(d.bus, q, live, **profile)
+                            continued_stream_started = True
                     else:
                         streamer.write(d.bus, q, live, **profile)
                     write_s += time.monotonic() - w0
@@ -795,10 +797,11 @@ class StandupApi:
                 self._bus_hot_end()
                 if gen != self._demo_gen:
                     return
-                try:
-                    _set_torque_limit(d.bus, live, 1000)
-                except Exception:
-                    pass
+                if not continue_held or continued_stream_started:
+                    try:
+                        _set_torque_limit(d.bus, live, 1000)
+                    except Exception:
+                        pass
                 with d._lock:
                     if d.mode == "demo":
                         d.mode = "idle"

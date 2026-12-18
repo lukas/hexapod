@@ -282,6 +282,18 @@ def test_continue_held_rechecks_after_torque_setup(playback, monkeypatch):
     result = bench.standup(mode="test", force=True, continue_held=True, sync_gen=1)
     assert not result["ok"] and "held goals" in result["error"]
     assert trace.writes == trace.stream == []
+    assert trace.torques == [700]  # failed proof cannot increase torque in cleanup
+
+
+def test_continue_held_lost_before_setup_cannot_change_torque(playback):
+    Bench, trace, _ = playback
+    bench = Bench({"replant": False})
+    _, proof = held_entry(bench)
+    proofs = iter([proof, proof, None])
+    bench.drive.bus.acknowledged_hold = lambda: next(proofs)
+    result = bench.standup(mode="test", force=True, continue_held=True, sync_gen=1)
+    assert not result["ok"] and "continue_held" in result["error"]
+    assert trace.writes == trace.stream == trace.torques == []
 
 
 @pytest.mark.parametrize("options", [{"continue_held": "true", "force": True},

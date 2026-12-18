@@ -4,6 +4,15 @@ This runs only simulation. It distinguishes privileged velocity, true joint
 velocity, and the robot's reference-copy / filtered encoder observations.
 Reports include plateau travel and joint motion, not just survival/height.
 Sensor mounting, contact, and actuator calibration remain sim-to-real limits.
+
+``--duration-s 3 --gait-metrics --emit-measured-entry NEW_POLICY`` adds the
+bounded admission path: three held warmup intervals, exactly 150 actor ticks,
+then 50 held-target ticks. It requires ``--attitude-calibrated`` and an explicit
+``--grounding-module /path/to/reviewed/grounding_probe.py``; that existing
+module owns contact/slip measurements. Input files and evaluator code are
+hashed into the report. A failed evaluation leaves its report and emits no
+policy. Source weights/lineage are preserved; no upload or hardware action
+occurs. A caller's attestation is not a new physical calibration measurement.
 """
 from __future__ import annotations
 
@@ -11,7 +20,11 @@ import argparse
 import copy
 import hashlib
 import json
+import importlib.util
+from contextlib import contextmanager, nullcontext
+from dataclasses import replace
 from pathlib import Path
+import tempfile
 from types import SimpleNamespace
 
 import numpy as np
@@ -137,17 +150,21 @@ class _FiniteWalkActor:
     def __init__(self, actor, env, duration_s):
         self.actor, self.env, self.duration_s = actor, env, duration_s
         self.held_goal = None
+        self.actor_ticks = self.hold_ticks = 0
 
     def reset(self):
         self.held_goal = None
+        self.actor_ticks = self.hold_ticks = 0
         if hasattr(self.actor, "reset"):
             self.actor.reset()
 
     def predict(self, obs, deterministic=True):
         if self.env._step_i * self.env.dt >= self.duration_s - 1e-9:
+            self.hold_ticks += 1
             if self.held_goal is None:
                 self.held_goal = self.env._cmd.copy()
             return self.env._prev_action.copy(), None
+        self.actor_ticks += 1
         return self.actor.predict(obs, deterministic=deterministic)
 
 
@@ -238,13 +255,242 @@ def place_encoder_hold(env, q_encoder: np.ndarray, q_goal: np.ndarray) -> dict:
             "equilibrium_claimed": False}
 
 
+def source_record(path: Path) -> dict:
+    return {"path": str(path.resolve()),
+            "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
+
+
+def load_grounding_metrics(path: Path):
+    """Use the reviewed offline grounding implementation, never a new slip metric."""
+    spec = importlib.util.spec_from_file_location("rl_move.sim._entry_grounding", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    if not callable(getattr(module, "LoadedFootMetrics", None)) or not callable(getattr(module, "contacts", None)):
+        raise ValueError("grounding module must provide LoadedFootMetrics and contacts")
+    return module
+
+
+def install_measured_imu_mount(env, feedback: dict) -> dict:
+    """Match saved sensor tilt to the explicitly calibrated model attitude.
+
+    This is the same gravity-aligned mount reconstruction used by the S5
+    runtime replay. Gravity cannot identify sensor yaw; zero relative yaw is
+    an explicit remaining assumption, not a claim of measured calibration.
+    """
+    from .domain_rand import _rot_rpy
+    sensor = np.deg2rad([feedback["roll_deg"], feedback["pitch_deg"]])
+    if not np.isfinite(sensor).all() or np.max(np.abs(sensor)) > np.deg2rad(8.):
+        raise ValueError("measured entry requires finite sensor tilt within eight degrees")
+    mount = env.data.xmat[env._chassis_bid].reshape(3, 3).T @ _rot_rpy(*sensor, 0.)
+    acquire = env._deployed_transport.acquire
+    def mounted(raw, *, accel_tilt=None):
+        return acquire(replace(raw, imu_accel=mount.T @ raw.imu_accel,
+                               imu_gyro=mount.T @ raw.imu_gyro), accel_tilt=None)
+    env._deployed_transport.acquire = mounted
+    return {"body_to_sensor_rotation": mount.T.tolist(),
+            "source_sensor_tilt_deg": np.rad2deg(sensor).tolist(),
+            "sensor_yaw_alignment": "assumed zero; gravity alone cannot identify yaw"}
+
+
+def measured_warmup(env, anchor_deg, radius_deg: float) -> dict:
+    """Replay three 50Hz held intervals without rebasing encoder or goal."""
+    from linux_control.rl_policy import _measured_walk_geometry
+    held = env._cmd.copy()
+    samples = []
+    for _ in range(3):
+        env._advance()
+        env._state = env._read_state()
+        state = env._state
+        q = np.rad2deg(state.joint_position)
+        tilt = np.rad2deg([state.imu_roll, state.imu_pitch])
+        gyro = np.rad2deg(state.imu_gyro)
+        _measured_walk_geometry(q, env.safety)
+        samples.append({"simulation_time_s": float(env.data.time), "q_deg": q.tolist(),
+                        "tilt_deg": tilt.tolist(), "gyro_dps": gyro.tolist(),
+                        "pose_error_deg": float(np.max(np.abs(q - anchor_deg)))})
+    passed = all(np.isfinite(np.r_[s["q_deg"], s["tilt_deg"], s["gyro_dps"]]).all()
+                 and s["pose_error_deg"] <= radius_deg
+                 and max(abs(v) for v in s["tilt_deg"]) <= 8.
+                 and max(abs(v) for v in s["gyro_dps"]) <= 30. for s in samples)
+    passed &= np.array_equal(env._cmd, held)
+    # Runtime captures both references AFTER its three held samples.
+    env._tilt_ref0 = (env._state.imu_roll, env._state.imu_pitch)
+    env.safety.set_tilt_reference(*env._tilt_ref0)
+    return {"passed": bool(passed), "samples": samples, "held_goal_unchanged": bool(np.array_equal(env._cmd, held)),
+            "scope": "three modeled held intervals; real bus freshness is checked independently by runtime"}
+
+
+@contextmanager
+def observe_measured_substeps(env, shared):
+    """Observe the existing rollout at every physics step without changing it."""
+    import mujoco
+    from unittest.mock import patch
+    from hexapod_core.hardware_envelope import clip_robot_abs, stops_for
+    from hexapod_core.joint_frame import mujoco_rel_rad_to_robot_abs_rad
+    from rl_move.robot_state import over_current_reading
+    from collections import deque
+    metric = shared.LoadedFootMetrics()
+    stats = {"physics_substeps": 0, "control_ticks": 0,
+             "warmup_ticks": 0,
+             "self_contact_substeps": 0, "envelope_ok": True,
+             "max_body_tilt_deg": 0., "max_runtime_trip_current_a": 0.}
+    tail = deque(maxlen=max(1, round(.5 / env.model.opt.timestep)))
+    real_step, control_step = mujoco.mj_step, env.step
+    def physics(model, data, *args, **kwargs):
+        real_step(model, data, *args, **kwargs)
+        if model is not env.model:
+            return
+        feet, body, collisions = shared.contacts(env)
+        metric.add(data.xpos[env._pad_bids], feet, body)
+        tail.append((data.xpos[env._pad_bids].copy(), feet.copy(), float(body)))
+        q = mujoco_rel_rad_to_robot_abs_rad(data.qpos[env._qadr])
+        stats["physics_substeps"] += 1
+        stats["self_contact_substeps"] += int(collisions > 0)
+        stats["envelope_ok"] &= bool(np.allclose(q, clip_robot_abs(
+            q, *stops_for("hexapod2"), radians=True), rtol=0, atol=1e-8))
+        tilt = float(np.max(np.abs(np.rad2deg(env._true_roll_pitch()))))
+        if not np.isfinite(tilt):
+            raise ValueError("non-finite physics tilt")
+        stats["max_body_tilt_deg"] = max(stats["max_body_tilt_deg"], tilt)
+    def tick(action):
+        result = control_step(action)
+        stats["control_ticks"] += 1
+        current = float(np.max(np.abs(over_current_reading(env._state))))
+        if not np.isfinite(current):
+            raise ValueError("non-finite runtime trip current")
+        stats["max_runtime_trip_current_a"] = max(stats["max_runtime_trip_current_a"], current)
+        return result
+    with patch.object(mujoco, "mj_step", physics), patch.object(env, "step", tick):
+        yield stats
+    stats.update(metric.report())
+    stats["expected_substeps"] = (stats["control_ticks"] + stats["warmup_ticks"]) * env._substeps
+    stats["current_scope"] = "unchanged runtime control-tick current trip; not a calibrated hardware current bound"
+    if tail:
+        from .balance_helpers import valid_plant
+        from .compare_standup import CONTACT_N
+        pads = np.asarray([row[0] for row in tail])
+        body = float(np.mean([row[2] for row in tail]))
+        valid, detail = valid_plant(
+            pad_clear_m=pads[:, :, 2].mean(axis=0) - env._pad_z_ref,
+            feet_xy=pads[-1, :, :2], com_xy=env.data.subtree_com[0, :2],
+            roll_rad=env._state.imu_roll, pitch_rad=env._state.imu_pitch,
+            height_err_m=float(env.data.xpos[env._chassis_bid, 2] - env._z0),
+            footprint_err_m=env._curl_dist(),
+            max_current_a=float(np.max(np.abs(env._state.servo_current))))
+        stats["endpoint"] = {"valid_plant": bool(valid and body <= CONTACT_N),
+                             "plant_checks": {k: v.item() if isinstance(v, np.generic) else v
+                                              for k, v in detail.items()},
+                             "mean_body_floor_force_n": body,
+                             "mean_foot_force_n": np.mean([row[1] for row in tail], axis=0).tolist()}
+
+
+def measured_entry_failures(report: dict) -> list[str]:
+    """Keep bounded admission separate from plateau locomotion certification."""
+    from .lower_sim import SLIP_GATE_MM
+    from .train_ppo_sim import CANARY_WALK_PROG_MIN
+    from linux_control.rl_policy import WALK_MAX_TILT_DEG
+    failures = []
+    if report.get("command", {}).get("duration_s") != 3.:
+        failures.append("admission requires an actually evaluated three-second command")
+    if report.get("tail_mode") != "hold_last_target":
+        failures.append("admission requires the one-second held-goal tail")
+    if report.get("calibrated_attitude_attested") is not True:
+        failures.append("explicit calibrated model-attitude attestation is required")
+    cases = report.get("cases", [])
+    if len(cases) != 1 or not cases[0].get("deployed_observation_pipeline"):
+        return failures + ["admission requires exactly one deployed-observation case"]
+    case = cases[0]
+    if case.get("warmup", {}).get("passed") is not True:
+        failures.append("held-source warmup left the measured admission domain")
+    if case.get("terminated") or case.get("reason") or case.get("execution") != {"actor_ticks": 150, "hold_ticks": 50}:
+        failures.append("incomplete or terminated 150-actor/50-hold-tick evaluation")
+    gait = case.get("gait", {})
+    progress = gait.get("progress_ratio")
+    if (gait.get("success") is not True or gait.get("gait_valid") is not True
+            or gait.get("sacrificed_legs") != [] or not isinstance(progress, (int, float))
+            or not np.isfinite(progress) or progress < CANARY_WALK_PROG_MIN):
+        failures.append("existing gait/progress gates failed")
+    sub = case.get("substeps", {})
+    slip = sub.get("worst_loaded_slip_mm", float("inf"))
+    tilt = sub.get("max_body_tilt_deg", float("inf"))
+    if (sub.get("control_ticks") != 200 or sub.get("warmup_ticks") != 3 or not sub.get("physics_substeps")
+            or sub.get("physics_substeps") != sub.get("expected_substeps")
+            or sub.get("envelope_ok") is not True or sub.get("self_contact_substeps") != 0
+            or not np.isfinite(slip) or slip > SLIP_GATE_MM
+            or not np.isfinite(tilt) or tilt > WALK_MAX_TILT_DEG):
+        failures.append("full-substep contact, slip, envelope or tilt gate failed")
+    if sub.get("endpoint", {}).get("valid_plant") is not True:
+        failures.append("held endpoint is not a supported valid plant")
+    return failures
+
+
+def export_measured_entry(policy_path: Path, report_path: Path, output: Path,
+                          *, radius_deg: float = .5) -> dict:
+    """Bind the completed evidence and validate with the hardware contract."""
+    from linux_control.rl_policy import (
+        measured_walk_entry, _policy_timing, _policy_bus_profile,
+        _policy_safety_max_delta_q_deg)
+    report = json.loads(report_path.read_text())
+    failures = measured_entry_failures(report)
+    if failures:
+        raise ValueError("measured entry refused: " + "; ".join(failures))
+    if radius_deg != report.get("entry_radius_deg"):
+        raise ValueError("entry radius differs from the evaluated warmup tolerance")
+    if source_record(policy_path)["sha256"] != report["policy_sha256"]:
+        raise ValueError("source policy changed after evaluation")
+    sources = report["sources"]
+    if not {"feedback", "initial_hold", "training_config", "runtime_config", "grounding_module"} <= sources.keys():
+        raise ValueError("evaluation is missing required input provenance")
+    for name, record in sources.items():
+        if source_record(Path(record["path"])) != record:
+            raise ValueError(f"{name} source changed after evaluation")
+    feedback = json.loads(Path(sources["feedback"]["path"]).read_text())
+    hold = json.loads(Path(sources["initial_hold"]["path"]).read_text())
+    hold = hold.get("initial_hold", hold)
+    if feedback != report["initial_feedback"] or hold != report["initial_hold"]:
+        raise ValueError("evaluated encoder/held-goal sources do not match the recorded inputs")
+    artifact = json.loads(policy_path.read_text())
+    meta = artifact["meta"]
+    policy = SimpleNamespace(meta=meta)
+    hz = _policy_timing(policy).policy_hz
+    speed, acc = _policy_bus_profile(policy, {})
+    dq, _ = _policy_safety_max_delta_q_deg(policy, {}, hz)
+    entry = {"version": 2, "mode": "walk",
+             "q_anchor_deg": [j["deg"] for j in feedback["joints"]],
+             "q_radius_deg": radius_deg, "max_tilt_deg": 8.,
+             "initial_hold": {"source": hold["source"],
+                              "q_anchor_deg": hold["goal_deg"], "q_radius_deg": radius_deg},
+             "command": report["command"],
+             "policy_contract": {"obs_dim": meta["obs_dim"], "training_hz": hz,
+                 "write_speed": speed, "write_acc": acc, "max_delta_q_deg": dq,
+                 "action_decoder": JointActionDecoder.from_meta(meta).contract},
+             "source_policy_sha256": report["policy_sha256"],
+             "evaluation_sha256": source_record(report_path)["sha256"],
+             "evaluation_path": str(report_path.resolve()), "sources": sources,
+             "calibrated_attitude_attested": True,
+             "hardware_ready": False,
+             "coverage": "nominal measured encoder/held-goal pair; tolerance box is not exhaustively certified"}
+    meta["measured_walk_entry"] = entry
+    output.parent.mkdir(parents=True, exist_ok=True)
+    if output.exists():
+        raise FileExistsError("preserve existing admission artifact; choose a new output")
+    with tempfile.TemporaryDirectory(dir=output.parent) as scratch:
+        candidate = Path(scratch) / "candidate.json"
+        candidate.write_text(json.dumps(artifact, indent=2, allow_nan=False) + "\n")
+        measured_walk_entry(candidate)  # one canonical admission contract
+        candidate.rename(output)
+    return entry
+
+
 def run_probe(policy_path: Path, training: dict, runtime: dict, feedback: dict,
               *, write_hz: float, snapshot_hz: float, duration_s: float,
               vx: float, vy: float, rot60: bool, compare: bool, out: Path,
               body_roll_deg: float, body_pitch_deg: float,
               attitude_source: str, initial_hold: dict,
               gait_metrics: bool = False, video: bool = False,
-              tail_mode: str = "hold_last_target") -> dict:
+              tail_mode: str = "hold_last_target", measured_entry: bool = False,
+              calibrated_attitude: bool = False, sources: dict | None = None,
+              grounding_module: Path | None = None, entry_radius_deg: float = .5) -> dict:
     import mujoco
     from linux_control.rl_policy import _walk_vel_ref
     from rl_move.np_policy import load_np_policy
@@ -252,8 +498,18 @@ def run_probe(policy_path: Path, training: dict, runtime: dict, feedback: dict,
     from .servo_model import SimServoParams, lowest_collidable_z
     from .walk_task import SimHexapodJointWalkEnv
 
-    if not np.isfinite(duration_s) or duration_s < 5:
-        raise ValueError("use at least five seconds to measure a two-second command plateau")
+    if not np.isfinite(duration_s) or duration_s < 3:
+        raise ValueError("use at least three seconds for the bounded start/stop command")
+    if measured_entry and (duration_s != 3. or write_hz != 50. or snapshot_hz != 50.
+            or rot60 or compare or not gait_metrics or tail_mode != "hold_last_target"
+            or not calibrated_attitude or grounding_module is None or not sources):
+        raise ValueError("measured admission requires exact 3s, 50Hz, no rot60/compare, "
+                         "gait metrics + held tail, calibrated-attitude attestation and recorded sources")
+    if measured_entry and initial_hold.get("source") not in ("mcu_acknowledged_commands", "servo_register_readback"):
+        raise ValueError("measured admission requires independently recorded held goals")
+    if measured_entry and not 0 < entry_radius_deg <= .5:
+        raise ValueError("entry radius must be in (0,.5] degrees")
+    shared = load_grounding_metrics(grounding_module) if measured_entry else None
     if video and not gait_metrics:
         raise ValueError("video requires gait_metrics so rendered rollouts retain all gait measurements")
     if tail_mode not in ("hold_last_target", "continue_actor_zero_reference"):
@@ -273,6 +529,9 @@ def run_probe(policy_path: Path, training: dict, runtime: dict, feedback: dict,
               "config": cfg, "initial_feedback": feedback,
               "initial_model_attitude": attitude,
               "initial_hold": initial_hold,
+              "sources": sources or {},
+              "calibrated_attitude_attested": bool(calibrated_attitude),
+              "entry_radius_deg": entry_radius_deg if measured_entry else None,
               "observation_joint_reference": {
                   "mode": "walk_start",
                   "source": "hexapod_core.joint_frame.walk_start_pose_degrees",
@@ -284,7 +543,9 @@ def run_probe(policy_path: Path, training: dict, runtime: dict, feedback: dict,
               "hardware_equivalence_claimed": False,
               "limitations": ["Initial height inferred from lowest collision geometry.",
                               "IMU mounting and real contact/actuator parameters are not established by this probe.",
-                              "Simulation current is an uncalibrated proxy; simulation is not hardware completion."],
+                              "Simulation current is an uncalibrated proxy; simulation is not hardware completion.",
+                              "A three-second command has no sustained plateau; it is a bounded start/stop trial.",
+                              "A nominal measured replay does not exhaustively certify a tolerance box."],
               "cases": []}
     for velocity_mode, filtered in modes:
         case = copy.deepcopy(cfg)
@@ -308,6 +569,7 @@ def run_probe(policy_path: Path, training: dict, runtime: dict, feedback: dict,
             env.data.qpos[3:7] = [np.cos(r/2)*np.cos(p/2), np.sin(r/2)*np.cos(p/2),
                                   np.cos(r/2)*np.sin(p/2), -np.sin(r/2)*np.sin(p/2)]
             mujoco.mj_forward(env.model, env.data)
+            mount = install_measured_imu_mount(env, feedback) if measured_entry else None
             env.data.qpos[2] += .0005 - lowest_collidable_z(env.model, env.data)
             env.data.qvel[:] = 0.
             mujoco.mj_forward(env.model, env.data)
@@ -336,10 +598,20 @@ def run_probe(policy_path: Path, training: dict, runtime: dict, feedback: dict,
                 from .frame_annotate import _annotate_frame
                 raw_trace = []
                 timing = {}
-                episode_metrics, frames = run_episode(
-                    _PreparedEpisode(env, obs, reset_info), actor,
-                    deterministic=True, video=video, annotate=_annotate_frame,
-                    trace_sink=raw_trace, video_fps=15., video_timing=timing)
+                observer = observe_measured_substeps(env, shared) if measured_entry else nullcontext()
+                with observer as substeps:
+                    if measured_entry:
+                        from rl_move.env import build_obs
+                        warmup = measured_warmup(env, np.rad2deg(q), entry_radius_deg)
+                        substeps["warmup_ticks"] = 3
+                        obs = env._final_obs(build_obs(
+                            env.cfg, env._state, env._observation_q_nom(), env._prev_action,
+                            goal=env._current_goal(), tilt_ref=env._tilt_ref0,
+                            height_vel_mps=env._height_vel_mps), reset=True)
+                    episode_metrics, frames = run_episode(
+                        _PreparedEpisode(env, obs, reset_info), actor,
+                        deterministic=True, video=video, annotate=_annotate_frame,
+                        trace_sink=raw_trace, video_fps=15., video_timing=timing)
                 if video:
                     _save_video(frames, out / name, timing=timing)
                 for row in raw_trace:
@@ -370,11 +642,19 @@ def run_probe(policy_path: Path, training: dict, runtime: dict, feedback: dict,
             if episode_metrics is not None:
                 result.update(gait=episode_metrics,
                               windows=episode_window_metrics(trace, duration_s, vx, vy))
+            if measured_entry:
+                result.update(substeps=substeps, imu_mount=mount,
+                              warmup=warmup,
+                              counterfactual_after_warmup_refusal=not warmup["passed"],
+                              execution={"actor_ticks": actor.actor_ticks,
+                                         "hold_ticks": actor.hold_ticks})
             report["cases"].append(result)
             (out / f"{name}.json").write_text(json.dumps(trace))
         finally:
             env.close()
-    (out / "report.json").write_text(json.dumps(report, indent=2))
+    if measured_entry:
+        report["admission_failures"] = measured_entry_failures(report)
+    (out / "report.json").write_text(json.dumps(report, indent=2, allow_nan=False))
     return report
 
 
@@ -398,9 +678,25 @@ def main() -> None:
                         help="render the gait-metrics rollout at15fps (no physics ticks skipped)")
     parser.add_argument("--tail-mode", choices=("hold_last_target", "continue_actor_zero_reference"),
                         default="hold_last_target")
+    parser.add_argument("--emit-measured-entry", type=Path,
+                        help="emit a v2 policy artifact only after an exact3s +1s held-tail evaluation passes")
+    parser.add_argument("--attitude-calibrated", action="store_true",
+                        help="explicitly attest that supplied model attitude is calibrated, not a level-body hypothesis")
+    parser.add_argument("--grounding-module", type=Path,
+                        help="reviewed grounding_probe.py providing shared every-substep loaded-foot metrics")
+    parser.add_argument("--entry-radius-deg", type=float, default=.5)
     args = parser.parse_args()
     hold_record = json.loads(args.initial_hold.read_text())
     hold_record = hold_record.get("initial_hold", hold_record)
+    paths = {key: getattr(args, key) for key in
+             ("feedback", "initial_hold", "training_config", "runtime_config")}
+    if args.grounding_module is not None:
+        paths["grounding_module"] = args.grounding_module
+    sources = {key: source_record(path) for key, path in paths.items()}
+    sources["evaluator"] = source_record(Path(__file__))
+    if args.emit_measured_entry and ((args.out / "report.json").exists()
+                                    or args.emit_measured_entry.exists()):
+        parser.error("preserve existing evaluation/artifact; choose new outputs")
     report = run_probe(args.policy, json.loads(args.training_config.read_text()),
                        json.loads(args.runtime_config.read_text()), json.loads(args.feedback.read_text()),
                        write_hz=args.write_hz, snapshot_hz=args.snapshot_hz,
@@ -408,7 +704,13 @@ def main() -> None:
                        rot60=args.rot60, compare=args.compare, out=args.out,
                        body_roll_deg=args.body_roll_deg, body_pitch_deg=args.body_pitch_deg,
                        attitude_source=args.attitude_source, initial_hold=hold_record,
-                       gait_metrics=args.gait_metrics, video=args.video, tail_mode=args.tail_mode)
+                       gait_metrics=args.gait_metrics, video=args.video, tail_mode=args.tail_mode,
+                       measured_entry=args.emit_measured_entry is not None,
+                       calibrated_attitude=args.attitude_calibrated, sources=sources,
+                       grounding_module=args.grounding_module, entry_radius_deg=args.entry_radius_deg)
+    if args.emit_measured_entry:
+        export_measured_entry(args.policy, args.out / "report.json",
+                              args.emit_measured_entry, radius_deg=args.entry_radius_deg)
     print(json.dumps(report["cases"], indent=2))
 
 

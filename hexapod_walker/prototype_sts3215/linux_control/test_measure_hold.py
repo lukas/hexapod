@@ -12,23 +12,45 @@ import rl_policy
 
 
 def _run(monkeypatch, *, loaded=False, stale=False, fail_write=False,
-         sample_fault="", armed=False, completed=True):
+         sample_fault="", armed=False, completed=True, profile=False,
+         profile_fault="", profile_args=None, idle=True):
     events, writes, enables = [], [], []
     measured = np.radians([0., 10., 80.] * 6)
     loaded_goal = np.radians([0., 12., 82.] * 6)
+    from motor_setup.feetech_bus import robot_pose_to_raw_degrees, raw_degree_to_count
+    trims = [0.125, -0.25, 0.375] * 6 if profile else [0.] * 18
+    held_counts = [raw_degree_to_count(j, q) for j, q in enumerate(
+        robot_pose_to_raw_degrees(np.degrees(loaded_goal), trims))]
+    # Obtain the exact inverse through the authoritative bus conversion.
+    from motor_setup.feetech_bus import count_to_deg, raw_positions_to_robot_degrees
+    held_degrees = raw_positions_to_robot_degrees(
+        {j: count_to_deg(j, q) for j, q in enumerate(held_counts)}, trims)
     proof = {"source": "mcu_acknowledged_commands", "revision": 5,
-             "goal_deg": np.degrees(loaded_goal).tolist(), "goal_counts": [2100] * 18}
+             "goal_deg": [held_degrees[j] for j in range(18)], "goal_counts": held_counts}
 
     class Bus:
-        trims = [0.] * 18
         def write_all(self, q, *, speed, acc):
             events.append("write")
             if fail_write:
                 raise RuntimeError("hold write rejected")
-            assert (speed, acc) == (250, 30)
+            assert (speed, acc) == ((600, 40) if profile else (250, 30))
             writes.append(np.asarray(q).copy())
+            if profile:
+                actual = [raw_degree_to_count(j, v) for j, v in enumerate(
+                    robot_pose_to_raw_degrees(q, self.trims))]
+                assert actual == held_counts
+                if profile_fault == "partial_write":
+                    raise RuntimeError("profile write ACK lost after partial send")
+                if profile_fault != "missing_ack":
+                    proof["revision"] += 1
+                if profile_fault == "post_mismatch":
+                    proof["goal_counts"] = [q + 1 for q in held_counts]
         def acknowledged_hold(self):
-            return dict(proof) if loaded else None
+            if profile_fault == "expired": return None
+            out = dict(proof) if loaded else None
+            if out and profile_fault == "malformed": out["revision"] = True
+            if out and profile_fault == "wrong_frame": out["goal_deg"] = [0.] * 18
+            return out
 
     class Estimator:
         def __init__(self, bus, cfg):
@@ -40,13 +62,15 @@ def _run(monkeypatch, *, loaded=False, stale=False, fail_write=False,
             self.samples += 1
             events.append("sample")
             complete = not stale
+            if profile and profile_fault == "changed_during_read": proof["revision"] += 1
             return SimpleNamespace(
                 timestamp=time.monotonic(), joint_position=measured.copy(),
                 bus_ok=not (sample_fault == "bus" and self.samples > 1), imu_ok=True,
                 servo_current=np.full(18, .1), servo_load=np.full(18, 5.),
                 servo_temperature=np.full(18, 29.),
                 timing={"source": "read_snapshot",
-                        "pos_age_ms": 2000. if sample_fault == "age" and self.samples > 1 else 1.,
+                        "pos_age_ms": 2000. if (profile_fault == "stale_age" or
+                            (sample_fault == "age" and self.samples > 1)) else 1.,
                         "imu_age_ms": float("nan") if sample_fault == "imu_nan" and self.samples > 1 else 1.,
                         "snapshot_seq": 1 if sample_fault == "sequence" else self.samples,
                         "feedback_sample_seq": self.samples,
@@ -73,9 +97,10 @@ def _run(monkeypatch, *, loaded=False, stale=False, fail_write=False,
 
     api = MeasureApi()
     api.drive = SimpleNamespace(
-        bus=Bus(), dry_run=False, armed=armed, mode="idle", status="",
+        bus=Bus(), dry_run=False, armed=armed, mode="idle" if idle else "walk", status="",
         _lock=threading.Lock(), gait=SimpleNamespace(stop=lambda: events.append("gait_stop")),
         _torque_all=torque, _hold_here=old_hold)
+    api.drive.bus.trims = trims
     api._lock = threading.Lock()
     api._demo_abort = threading.Event()
     api._demo_gen = 0
@@ -98,7 +123,12 @@ def _run(monkeypatch, *, loaded=False, stale=False, fail_write=False,
     monkeypatch.setattr(rl_policy, "load_config", lambda: {})
     monkeypatch.setattr(measure.threading, "Thread", ImmediateThread)
     monkeypatch.setattr(measure.time, "sleep", lambda seconds: None)
-    response = api.measure_hold(duration_s=5.)
+    kwargs = {}
+    if profile:
+        kwargs = dict(entry="armed_current_hold", profile_speed=600, profile_acc=40,
+                      expected_goal_counts=list(held_counts))
+        kwargs.update(profile_args or {})
+    response = api.measure_hold(duration_s=5., **kwargs)
     return api, response, events, writes, enables, proof
 
 
@@ -203,3 +233,59 @@ def test_armed_idle_after_measurement_only_reads_without_rebasing_targets(monkey
     controller.DriveController._loop(drive)
     assert reads == [True]
     assert drive._last_pose == [30.] * 18
+
+
+def test_profile_write_preserves_exact_trimmed_wire_counts_without_torque(monkeypatch):
+    api, response, events, writes, enables, proof = _run(
+        monkeypatch, profile=True, loaded=True, armed=True)
+    assert response["ok"] and api._cal_result["ok"], api._cal_result
+    rec = api._cal_result["record"]["profile_comparison"]
+    assert rec["before"]["goal_counts"] == rec["after"]["goal_counts"] == proof["goal_counts"]
+    assert rec["before"]["revision"] == 5 and rec["after"]["revision"] == 6
+    assert rec["acknowledged"] and rec["write_attempted"]
+    assert len(writes) == 1 and enables == [] and "gait_stop" not in events
+    assert events.index("sample") < events.index("write")
+    assert api.drive.armed and api.drive.mode == "idle"
+
+
+@pytest.mark.parametrize("kwargs", [
+    {"armed": False}, {"idle": False}, {"loaded": False},
+    {"profile_fault": "expired"}, {"profile_fault": "malformed"},
+    {"profile_fault": "wrong_frame"},
+    {"profile_args": {"entry": "automatic"}},
+    {"profile_args": {"expected_goal_counts": [2048] * 18}},
+    {"profile_args": {"expected_goal_counts": [True] * 18}},
+    {"profile_args": {"profile_speed": 0}},
+    {"profile_args": {"profile_speed": 65536}},
+    {"profile_args": {"profile_speed": True}},
+    {"profile_args": {"profile_acc": None}},
+    {"profile_args": {"profile_acc": 255}},
+])
+def test_profile_refuses_bad_entry_or_proof_before_worker_or_mutation(monkeypatch, kwargs):
+    options = dict(profile=True, loaded=True, armed=True)
+    options.update(kwargs)
+    api, response, events, writes, enables, _ = _run(monkeypatch, **options)
+    assert not response["ok"]
+    assert events == writes == enables == []
+
+
+@pytest.mark.parametrize("failure", ["stale", "stale_age", "changed_during_read"])
+def test_profile_freshness_and_provenance_race_refuse_before_write(monkeypatch, failure):
+    api, response, events, writes, enables, _ = _run(
+        monkeypatch, profile=True, loaded=True, armed=True,
+        stale=failure == "stale", profile_fault=failure)
+    assert response["ok"] and not api._cal_result["ok"]
+    assert writes == enables == [] and "gait_stop" not in events
+    assert api.drive.armed and api.drive.mode == "idle"
+
+
+@pytest.mark.parametrize("failure", ["partial_write", "missing_ack", "post_mismatch"])
+def test_profile_write_failure_preserves_support_without_retry_or_limp(monkeypatch, failure):
+    api, response, events, writes, enables, _ = _run(
+        monkeypatch, profile=True, loaded=True, armed=True, profile_fault=failure)
+    assert response["ok"] and not api._cal_result["ok"]
+    assert len(writes) == 1 and enables == []
+    rec = api._cal_result["record"]["profile_comparison"]
+    assert rec["write_attempted"] and not rec["acknowledged"]
+    assert "feedback" not in events
+    assert api.drive.armed and api.drive.mode == "idle"

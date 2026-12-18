@@ -1348,7 +1348,10 @@ class Handler(BaseHTTPRequestHandler):
             elif path == "/api/measure/hold":
                 self._json(200, BENCH.measure_hold(
                     label=str(data.get("label", "planted")),
-                    duration_s=float(data.get("duration_s", 30.0))))
+                    duration_s=float(data.get("duration_s", 30.0)),
+                    entry=data.get("entry"), profile_speed=data.get("profile_speed"),
+                    profile_acc=data.get("profile_acc"),
+                    expected_goal_counts=data.get("expected_goal_counts")))
             elif path == "/api/measure/quad_pitch":
                 self._json(200, BENCH.measure_quad_pitch(
                     pitches=data.get("pitches"),

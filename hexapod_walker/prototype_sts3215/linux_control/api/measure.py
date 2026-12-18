@@ -8,6 +8,25 @@ from __future__ import annotations
 from .common import *  # noqa: F401,F403
 
 
+def _held_profile_proof(bus, expected_counts):
+    """Validate independent held goals at the shared servo/count boundary."""
+    from motor_setup.feetech_bus import robot_pose_to_raw_degrees, raw_degree_to_count
+    from mcu_feetech_bus import validate_hold_goal_counts
+
+    reader = getattr(bus, "acknowledged_hold", None)
+    proof = reader() if callable(reader) else None
+    if (not isinstance(proof, dict) or proof.get("source") not in
+            ("mcu_acknowledged_commands", "servo_register_readback")
+            or type(proof.get("revision")) is not int or proof["revision"] < 0):
+        raise RuntimeError("profile comparison requires current acknowledged held goals and torque")
+    counts = validate_hold_goal_counts(proof.get("goal_counts"))
+    raw = robot_pose_to_raw_degrees(proof.get("goal_deg", []), bus.trims)
+    if (counts != expected_counts or
+            [raw_degree_to_count(j, q) for j, q in enumerate(raw)] != counts):
+        raise RuntimeError("profile comparison held goals differ from expected_goal_counts")
+    return proof
+
+
 class MeasureApi:
     def _meas_dir(self) -> Path:
         from event_log import log_dir
@@ -291,7 +310,9 @@ class MeasureApi:
         return {"ok": True, "stamp": stamp, "duration_s": secs}
 
     def measure_hold(self, *, label: str = "planted",
-                     duration_s: float = 30.0) -> dict:
+                     duration_s: float = 30.0, entry: str | None = None,
+                     profile_speed: int | None = None, profile_acc: int | None = None,
+                     expected_goal_counts: list[int] | None = None) -> dict:
         """Static holding-current measurement at the current posture.
 
         Preloads the measured pose before enabling, or preserves verified
@@ -299,13 +320,36 @@ class MeasureApi:
         immediately. Run once with the feet planted ("planted") and
         once with the robot propped so the feet hang free ("hover") —
         the delta is the load-dependent current the sim's effort
-        pricing is missing.
+        pricing is missing. Optional profile comparison requires explicit
+        entry="armed_current_hold", speed/acc and exact expected wire counts;
+        it writes those unchanged goals once without acquiring a pose or torque.
         """
         d = self.drive
         if d.dry_run or not d.bus:
             return {"ok": False, "error": "no bus"}
         if self._demo_thread and self._demo_thread.is_alive():
             return {"ok": False, "error": "stop the running job first"}
+        profile = any(value is not None for value in
+                      (entry, profile_speed, profile_acc, expected_goal_counts))
+        if profile:
+            from mcu_feetech_bus import validate_hold_goal_counts
+            from motor_setup.feetech_bus import normalize_acc
+            try:
+                if entry != "armed_current_hold":
+                    raise ValueError("profile comparison requires entry=armed_current_hold")
+                # Positive finite register values only; no zero/max-speed aliases or clamping.
+                if type(profile_speed) is not int or not 1 <= profile_speed <= 65535:
+                    raise ValueError("profile_speed must be an integer in 1..65535")
+                if (type(profile_acc) is not int or profile_acc <= 0
+                        or normalize_acc(profile_acc) != profile_acc):
+                    raise ValueError("profile_acc must be an integer in 1..254")
+                expected_goal_counts = validate_hold_goal_counts(expected_goal_counts)
+                with d._lock:
+                    if not d.armed or d.mode != "idle":
+                        raise ValueError("profile comparison requires already armed idle entry")
+                    _held_profile_proof(d.bus, expected_goal_counts)
+            except Exception as exc:
+                return {"ok": False, "error": str(exc)}
         label = str(label or "planted").strip().lower()
         if label not in ("planted", "hover"):
             return {"ok": False,
@@ -321,6 +365,10 @@ class MeasureApi:
             self._demo_name = "measure_hold"
             self._demo_status = title
             self._demo_params = {"label": label, "duration_s": secs}
+            if profile:
+                self._demo_params.update(entry=entry, profile_speed=profile_speed,
+                                         profile_acc=profile_acc,
+                                         expected_goal_counts=expected_goal_counts)
             self._cal_result = None
             self._cal_progress = {"msg": title}
         self._set_activity("measure", title)
@@ -334,10 +382,39 @@ class MeasureApi:
                                        RobotStateEstimator, load_config, RAD2DEG,
                                        DRIVE_ASYNC_STATE_MAX_AGE_S)
                 est = RobotStateEstimator(d.bus, load_config())
-                state = _arm_present_pose(
-                    d.bus, d, est, write_speed=250, write_acc=30,
-                    abort_check=lambda: self._demo_abort.is_set() or gen != self._demo_gen,
-                    status=title)
+                if profile:
+                    from rl_policy import _fresh_hold_state
+                    with d._lock:
+                        if not d.armed or d.mode != "idle":
+                            raise RuntimeError("profile comparison lost armed idle entry")
+                        before = _held_profile_proof(d.bus, expected_goal_counts)
+                        state, source_age_s = _fresh_hold_state(d.bus, est)
+                        if _held_profile_proof(d.bus, expected_goal_counts) != before:
+                            raise RuntimeError("held command provenance changed during profile admission")
+                        if self._demo_abort.is_set() or gen != self._demo_gen:
+                            raise RuntimeError("profile comparison canceled before write")
+                        if (time.monotonic() - state.timestamp + source_age_s
+                                > DRIVE_ASYNC_STATE_MAX_AGE_S):
+                            raise RuntimeError("profile comparison telemetry expired before write")
+                        rec["profile_comparison"] = {
+                            "speed": profile_speed, "acc": profile_acc,
+                            "before": before, "write_attempted": True, "acknowledged": False}
+                        d.mode, d.status = "demo", title
+                        d.bus.write_all(before["goal_deg"], speed=profile_speed, acc=profile_acc)
+                        after = _held_profile_proof(d.bus, expected_goal_counts)
+                        if after["revision"] <= before["revision"]:
+                            raise RuntimeError("profile write lacks a new acknowledged held-goal revision")
+                        rec["profile_comparison"].update(after=after, acknowledged=True)
+                        commanded = state.joint_position.copy()
+                        commanded[:] = [q / RAD2DEG for q in after["goal_deg"]]
+                        est.set_commanded(commanded)
+                        state.commanded_position = commanded
+                        state.timing = {**state.timing, "arm_hold": after}
+                else:
+                    state = _arm_present_pose(
+                        d.bus, d, est, write_speed=250, write_acc=30,
+                        abort_check=lambda: self._demo_abort.is_set() or gen != self._demo_gen,
+                        status=title)
                 rec["initial_hold"] = (state.timing.get("arm_hold") or {
                     "source": "measured_preload",
                     "goal_deg": (state.joint_position * RAD2DEG).tolist()})
@@ -387,7 +464,7 @@ class MeasureApi:
                 if gen != self._demo_gen:
                     return
                 with self._lock:
-                    self._cal_result = {"ok": False, "error": str(e)}
+                    self._cal_result = {"ok": False, "error": str(e), "record": rec}
                     self._demo_status = f"error: {e}"
             finally:
                 self._bus_hot_end()

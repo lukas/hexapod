@@ -297,6 +297,22 @@ def test_job_guard_accepts_honest_busy_cache_and_rejects_retimestamped_cache():
     assert guard.failures == 1
 
 
+def test_job_guard_fresh_health_cannot_hide_a_starved_snapshot():
+    guard = walk_trial.JobHealthGuard()
+    feedback = _complete_job_feedback()
+    feedback.update(cached=True, busy=True, source="controller_snapshot",
+                    position_t_unix=100.0, imu_t_unix=100.001)
+    # The continuous stand failure: electrical health advances while the
+    # oldest real acquisition remains frozen. Three stale observations stop.
+    for index, age in enumerate((2.65, 4.25, 4.52)):
+        feedback.update(health_t_unix=100.0 + age, age_s=age)
+        if index < 2:
+            assert guard.observe(feedback, 100.0 + age) is None
+        else:
+            with pytest.raises(walk_trial.TelemetryLost, match="stale or future"):
+                guard.observe(feedback, 100.0 + age)
+
+
 def test_job_guard_requires_three_distinct_confirming_joint_samples():
     guard = walk_trial.JobHealthGuard()
     feedback = _complete_job_feedback()

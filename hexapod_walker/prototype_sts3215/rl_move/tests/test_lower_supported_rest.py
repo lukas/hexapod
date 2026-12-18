@@ -146,6 +146,57 @@ def test_support_measurement_uses_randomized_gravity_frame():
     assert measured["vertical_mps"] < .001
 
 
+@pytest.mark.parametrize("reverse_geoms", [False, True])
+def test_light_foot_support_is_independent_of_loaded_slip(monkeypatch, reverse_geoms):
+    import mujoco
+    from rl_move.sim.compare_standup import CONTACT_N
+    from rl_move.sim.grounding_probe import LoadedFootMetrics
+    from hexapod_core.joint_frame import N_LEGS
+
+    model, data, chassis = _contact_fixture(articulated=True)
+    assert data.ncon == 4
+    if reverse_geoms:
+        for contact in data.contact:
+            contact.geom[:] = contact.geom[::-1]
+    loads = [.43468, 1., 1., 1.]
+
+    def force(_model, _data, index, out):
+        contact = data.contact[index]
+        sign = 1. if model.geom_bodyid[contact.geom[0]] == 0 else -1.
+        out[:3] = contact.frame.reshape(3, 3) @ np.array([0., 0., sign * loads[index]])
+
+    monkeypatch.setattr(mujoco, "mj_contactForce", force)
+    support = lower_rest.measure_ground_support(model, data, chassis)
+    assert support["ground_contact_count"] == 4
+    assert support["ground_load_n"] == pytest.approx(sum(loads))
+    assert support["ground_margin_m"] > .05
+    assert lower_rest.measure_body_support(model, data, chassis)["body_load_n"] == 0.
+
+    metric = LoadedFootMetrics()
+    xyz, feet = np.zeros((N_LEGS, 3)), np.zeros(N_LEGS)
+    feet[0] = loads[0]
+    assert 0.01 < feet[0] < CONTACT_N
+    metric.add(xyz, feet, 3.)
+    xyz[0, 0] = .03
+    metric.add(xyz, feet, 3.)
+    assert metric.anchor[0] is None and metric.worst_mm == 0.
+
+
+@pytest.mark.parametrize("force_n", [0.01, 0.005, 0., -1.])
+def test_ground_support_retains_positive_contact_cutoff(monkeypatch, force_n):
+    import mujoco
+    model, data, chassis = _contact_fixture(articulated=True)
+
+    def force(_model, _data, index, out):
+        out[:3] = data.contact[index].frame.reshape(3, 3) @ np.array([0., 0., force_n])
+
+    monkeypatch.setattr(mujoco, "mj_contactForce", force)
+    measured = lower_rest.measure_ground_support(model, data, chassis)
+    assert measured["ground_contact_count"] == 0
+    assert measured["ground_load_n"] == 0.
+    assert measured["ground_margin_m"] == 0.
+
+
 def test_reset_and_mode_switch_clear_rest_dwell(monkeypatch):
     monkeypatch.setenv("HEXAPOD_MODEL_SOURCE", "mesh")
     from rl_move.config import load_config

@@ -201,7 +201,7 @@ def clone_env(env):
 def _measure_sequence(env, sequence, *, endpoint=None, profile=None):
     import mujoco
     from unittest.mock import patch
-    from .lower_rest import measure_body_support
+    from .lower_rest import measure_body_support, measure_ground_support
     metric = LoadedFootMetrics()
     # Retain continuous-contact anchors for the unchanged whole-trajectory
     # slip gate, while keeping source and descent measurements separate.
@@ -227,7 +227,8 @@ def _measure_sequence(env, sequence, *, endpoint=None, profile=None):
             body_xyz_m=data.xpos[env._chassis_bid].tolist(),
             pose_drift_deg=float(np.degrees(np.max(abs(data.qpos[env._qadr]-start_q)))),
             self_contacts=collision, envelope_ok=bool(envelope),
-            **measure_body_support(model, data, env._chassis_bid)))
+            **measure_body_support(model, data, env._chassis_bid),
+            **measure_ground_support(model, data, env._chassis_bid)))
 
     issued = False
     with patch.object(mujoco, "mj_step", sample):

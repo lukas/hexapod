@@ -29,6 +29,20 @@ def rest_weight(cfg):
 
 def measure_body_support(model, data, chassis_bid):
     """Gravity-aligned load and support polygon of chassis-welded floor contacts."""
+    return _measure_support(model, data, chassis_bid, chassis_only=True)
+
+
+def measure_ground_support(model, data, chassis_bid):
+    """All positive floor support, including lightly loaded articulated feet.
+
+    The 0.01 N contact-force cutoff is the same as body-rest measurement.
+    The separate loaded-foot slip threshold must not exclude real support.
+    This diagnostic does not certify chassis-only rest or change motion gates.
+    """
+    return _measure_support(model, data, chassis_bid, chassis_only=False)
+
+
+def _measure_support(model, data, chassis_bid, *, chassis_only):
     import mujoco
 
     if not isinstance(data, mujoco.MjData):
@@ -59,7 +73,8 @@ def measure_body_support(model, data, chassis_bid):
             body_geom, sign = g1, -1.0
         else:
             continue
-        if int(model.body_weldid[model.geom_bodyid[body_geom]]) != weld:
+        if (chassis_only
+                and int(model.body_weldid[model.geom_bodyid[body_geom]]) != weld):
             continue
         force = np.zeros(6)
         mujoco.mj_contactForce(model, data, ci, force)
@@ -72,6 +87,10 @@ def measure_body_support(model, data, chassis_bid):
         raise ValueError("lower supported rest requires positive robot weight")
     margin = (support_margin_m(np.asarray(points), data.subtree_com[chassis_bid] @ plane)
               if len(points) >= 3 else 0.0)
+    if not chassis_only:
+        return {"ground_load_fraction": load_n / weight_n,
+                "ground_load_n": load_n, "ground_margin_m": margin,
+                "ground_contact_count": len(points)}
     velocity = np.zeros(6)
     mujoco.mj_objectVelocity(model, data, mujoco.mjtObj.mjOBJ_BODY,
                             chassis_bid, velocity, 0)

@@ -95,6 +95,70 @@ def support_margin_m(feet_xy: np.ndarray, com_xy: np.ndarray) -> float:
     return float(d if inside else -d)
 
 
+def deduplicate_support_planes(vertices, com, planes, *,
+                               normal_tolerance_rad=1e-5,
+                               height_tolerance_m=1e-6):
+    """Coalesce numerical hull facets without selecting a robot floor pose.
+
+    Each plane has an inward ``normal``, ``height_m`` and contact labels:
+    all collision vertices must satisfy ``vertex @ normal >= height_m``.
+    Every input and merged representative must retain positive COM support.
+    Distinct planes remain distinct; callers must resolve any ambiguity.
+    """
+    vertices, com = np.asarray(vertices, float), np.asarray(com, float)
+    if (vertices.ndim != 2 or vertices.shape[1] != 3 or len(vertices) < 3
+            or com.shape != (3,) or not np.isfinite(vertices).all()
+            or not np.isfinite(com).all()):
+        raise ValueError("support planes require finite collision vertices and COM")
+    if (not 0 < normal_tolerance_rad < np.pi
+            or not np.isfinite(height_tolerance_m) or height_tolerance_m <= 0):
+        raise ValueError("support plane tolerances must be finite and positive")
+
+    def checked(normal, height):
+        clearances = vertices @ normal - height
+        if np.min(clearances) < -height_tolerance_m:
+            raise ValueError("support plane penetrates the supplied collision geometry")
+        touching = vertices[np.abs(clearances) <= height_tolerance_m]
+        tangent = np.cross(normal, np.eye(3)[np.argmin(np.abs(normal))])
+        tangent /= np.linalg.norm(tangent)
+        basis = np.column_stack((tangent, np.cross(normal, tangent)))
+        margin = support_margin_m(touching @ basis, com @ basis)
+        if margin <= 0:
+            raise ValueError("support plane lacks positive COM support")
+        return float(np.min(clearances)), margin
+
+    def same(first, second):
+        angle = 2 * np.arcsin(np.clip(np.linalg.norm(first[0] - second[0]) / 2, 0, 1))
+        return (angle <= normal_tolerance_rad
+                and abs(first[1] - second[1]) <= height_tolerance_m)
+
+    groups = []
+    for plane in planes:
+        normal, height = np.asarray(plane["normal"], float), float(plane["height_m"])
+        length = np.linalg.norm(normal)
+        if (normal.shape != (3,) or not np.isfinite(normal).all()
+                or not np.isfinite(height) or not np.isfinite(length) or length == 0):
+            raise ValueError("support plane requires a finite nonzero normal and height")
+        normal, height = normal / length, height / length
+        checked(normal, height)  # An invalid near-duplicate must not disappear.
+        candidate = (normal, height)
+        group = next((g for g in groups if all(same(candidate, p) for p in g["members"])), None)
+        if group is None:
+            group = {"members": [], "contacts": {}}
+            groups.append(group)
+        group["members"].append(candidate)
+        group["contacts"].update(dict.fromkeys(plane["contacts"]))
+    result = []
+    for group in groups:
+        normal, height = group["members"][0]
+        clearance, margin = checked(normal, height)
+        result.append(dict(normal=normal.tolist(), height_m=height,
+                           contacts=list(group["contacts"]),
+                           facet_count=len(group["members"]),
+                           minimum_clearance_m=clearance, margin_m=margin))
+    return result
+
+
 def torque_headroom_debt_step(prev_debt: np.ndarray, current_abs: np.ndarray,
                                cap_a: float, margin_a: float,
                                alpha_d: float) -> np.ndarray:

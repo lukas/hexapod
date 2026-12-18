@@ -106,6 +106,68 @@ def true(value: Any) -> bool:
     return str(value).lower() in {"1", "1.0", "true"}
 
 
+def policy_identities(summary: dict) -> list[dict]:
+    policy = summary.get("policy")
+    if isinstance(policy, list):
+        return [item for item in policy if isinstance(item, dict)
+                and (item.get("name") or item.get("file"))]
+    if isinstance(policy, dict) and isinstance(policy.get("walk"), dict):
+        walk = policy["walk"]
+        if walk.get("run"):
+            return [{"name": walk["run"], "file": walk.get("file"),
+                     "source": "legacy summary.policy.walk; not controller-confirmed"}]
+    return []
+
+
+def is_walk_entry(entry: dict) -> bool:
+    mode = entry.get("result", {}).get("mode")
+    if mode is not None:
+        return mode in {"drive", "walk"}
+    return (entry.get("transport") in {"drive", "drive_combined_snapshot"}
+            or {"vx", "vy"} <= entry.get("request", {}).keys())
+
+
+def attitude_metrics(rows: list[dict], interval: dict) -> dict:
+    """Descriptive logged samples, never a calibrated smoothness score."""
+    active = [row for row in rows if row.get("phase") in {"walk", "run"}
+              and true(row.get(interval["flag"]))]
+    # Exclude explicitly invalid feedback, but do not invent an age threshold
+    # or claim that missing freshness metadata establishes a fresh sensor read.
+    usable = [row for row in active if not true(row.get("stale_feedback"))
+              and (row.get("imu_ok") in (None, "") or true(row["imu_ok"]))]
+    sequences = [row.get("snapshot_seq") for row in usable]
+    report = {
+        "active_rows": len(active), "usable_rows": len(usable),
+        "excluded_invalid_feedback_rows": len(active) - len(usable),
+        "freshness_unknown_rows": sum(any(row.get(key) in (None, "")
+            for key in ("imu_ok", "stale_feedback", "imu_age_ms")) for row in usable),
+        "imu_age_ms": row_stats(usable, "imu_age_ms"),
+        "repeated_snapshot_pairs": sum(a == b for a, b in zip(sequences, sequences[1:])
+                                       if a not in (None, "") and b not in (None, "")),
+        "basis": "Sample-weighted logged values during explicitly active walk/run; flagged invalid feedback excluded. Repeated snapshots are not independent sensor samples; no freshness age threshold is inferred.",
+    }
+    if interval["seconds"] is None:
+        return {**report, "available": False,
+                "reason": "A continuous explicitly engaged interval with advancing actual timestamps is required."}
+    gyro = []
+    for row in usable:
+        vector = [number(row.get(f"gyro_{axis}_dps")) for axis in "xyz"]
+        if all(v is not None for v in vector):
+            gyro.append(math.sqrt(sum(v * v for v in vector)))
+    body = {}
+    for axis in ("roll", "pitch"):
+        values = [v for row in usable if (v := number(row.get(f"body_{axis}_deg"))) is not None]
+        body[axis] = {"n": len(values),
+                      "peak_to_peak_deg": max(values) - min(values) if values else None,
+                      "std_deg": statistics.pstdev(values) if values else None}
+    return {**report, "available": bool(gyro or any(v["n"] for v in body.values())),
+            "gyro_vector_dps": {"n": len(gyro),
+                "rms": math.sqrt(statistics.mean(v * v for v in gyro)) if gyro else None,
+                "peak": max(gyro) if gyro else None},
+            "body_tilt": body,
+            "limits": "Only mount-corrected body_* tilt columns are used. Missing channels remain unknown; gyro magnitude and tilt variation do not measure jerk, impact, slip or displacement."}
+
+
 def engaged_interval(rows: list[dict]) -> dict:
     """An explicit engagement flag + advancing wall clock is required.
 
@@ -114,9 +176,9 @@ def engaged_interval(rows: list[dict]) -> dict:
     """
     clock = next((key for key in WALL_CLOCKS
                   if rows and all(number(row.get(key)) is not None for row in rows)), None)
-    flag = next((key for key in ("walk_engaged", "learned_policy_active")
+    flag = next((key for key in ("learned_policy_active", "walk_engaged")
                  if rows and all(row.get(key) not in (None, "") for row in rows)), None)
-    unavailable = {"seconds": None, "clock": clock, "start": None, "end": None,
+    unavailable = {"seconds": None, "clock": clock, "flag": flag, "start": None, "end": None,
                    "basis": "unavailable", "gaps": None}
     if clock is None or flag is None:
         return {**unavailable, "reason": "Missing per-tick wall clock or explicit engagement flag; nominal t_s is not wall time."}
@@ -136,7 +198,7 @@ def engaged_interval(rows: list[dict]) -> dict:
     if any(b - a > MAX_CONTINUOUS_LOG_GAP_S
            for a, b in zip(timestamps[first:last], timestamps[first + 1:last + 1])):
         return {**unavailable, "reason": "An engaged log gap exceeds 250 ms; continuity is not established."}
-    return {"seconds": timestamps[last] - timestamps[first], "clock": clock,
+    return {"seconds": timestamps[last] - timestamps[first], "clock": clock, "flag": flag,
             "start": timestamps[first], "end": timestamps[last], "gaps": 0,
             "basis": "observed continuous engaged sample span; no extrapolated final tick"}
 
@@ -191,19 +253,37 @@ def motion_metrics(path: Path, trace: Path, interval: dict, request: dict) -> di
 def analyze_trial(directory: Path) -> dict:
     summary = json.loads((directory / "summary.json").read_text())
     events = read_csv(directory / "events.csv")
-    episodes = []
+    episodes, excluded = [], []
+    identities = policy_identities(summary)
+    names = list(dict.fromkeys(item.get("name") or item.get("file") for item in identities))
+    seen_traces = set()
     for entry in summary.get("results", []):
+        if not is_walk_entry(entry):
+            excluded.append({"phase": entry.get("phase"), "reason": "Not a drive/walk result."})
+            continue
         result = entry.get("result", {})
-        candidates = [directory / name for name in entry.get("robot_logs", [])
-                      if name.endswith(".csv") and "debug" not in name]
-        if not candidates:
-            candidates = sorted(directory.glob("robot_rl_drive_*.csv"))
-        trace = candidates[0] if len(candidates) == 1 else None
-        rows = read_csv(trace) if trace else []
-        active = [row for row in rows if row.get("phase") in {"walk", "run"}]
+        candidates = list(dict.fromkeys((directory / name).resolve()
+            for name in entry.get("robot_logs", [])
+            if Path(name).name.startswith(("robot_rl_drive_", "robot_rl_walk_"))
+            and name.endswith(".csv") and "debug" not in name))
+        if len(candidates) != 1 or not candidates[0].is_file():
+            excluded.append({"phase": entry.get("phase"),
+                             "reason": "No unique existing raw drive/walk CSV bound by robot_logs."})
+            continue
+        trace = candidates[0]
+        trace_hash = sha256(trace)
+        if trace_hash in seen_traces:
+            excluded.append({"phase": entry.get("phase"), "reason": "Raw trace already analyzed in this trial."})
+            continue
+        seen_traces.add(trace_hash)
+        rows = read_csv(trace)
+        matches = [item for item in identities if item.get("phase") in (None, entry.get("phase"))]
+        identity = matches[0] if len(matches) == 1 else None
         # Keep hold rows so filtering cannot bridge a known pause between two
         # walk segments. Tail rows deliberately have no engagement columns.
         interval = engaged_interval([row for row in rows if row.get("phase") != "tail"])
+        active = [row for row in rows if row.get("phase") in {"walk", "run"}
+                  and (interval["flag"] is None or true(row.get(interval["flag"])))]
         times = [float(row["t_s"]) for row in active if number(row.get("t_s")) is not None]
         clock = interval["clock"]
         wall = [float(row[clock]) for row in active] if clock else []
@@ -227,10 +307,12 @@ def analyze_trial(directory: Path) -> dict:
         motion_path = directory / f"calibrated_motion_{entry.get('phase')}.json"
         if not motion_path.exists():
             motion_path = directory / "calibrated_motion.json"
-        motion = motion_metrics(motion_path, trace, interval, entry.get("request", {})) if trace else {"available": False, "reason": "No unique raw trace."}
+        motion = motion_metrics(motion_path, trace, interval, entry.get("request", {}))
         episodes.append({
-            "phase": entry.get("phase"), "trace": str(trace) if trace else None,
-            "trace_sha256": sha256(trace) if trace and trace.exists() else None,
+            "phase": entry.get("phase"), "trace": str(trace),
+            "trace_sha256": trace_hash,
+            "policy": (identity.get("name") or identity.get("file")) if identity else None,
+            "policy_identity": identity,
             "recorded_success": result.get("ok"), "recorded_fell": result.get("fell"),
             "recorded_ticks": result.get("ticks"), "recorded_overruns": result.get("overruns"),
             "requested_seconds": summary.get("duration_s"), "command_wall_window": command_window,
@@ -243,6 +325,7 @@ def analyze_trial(directory: Path) -> dict:
             "service_ms": row_stats(active, "service_ms"), "write_ms": row_stats(active, "write_ms"),
             "lag_ms": row_stats(active, "lag_ms"),
             "sensor_age_ms": {key: row_stats(active, key) for key in ("state_age_ms", "position_age_ms", "imu_age_ms")},
+            "attitude": attitude_metrics(rows, interval),
             "repeated_joint_vectors": repeated, "adjacent_joint_vectors": max(0, len(active) - 1),
             "repeated_joint_vectors_caveat": "Repeated values indicate sample hold or stillness, not proof of a stall or measured sensor age.",
             "tilt_rel_peak_deg": result.get("tilt_rel_max_deg"), "tail_tilt_peak_deg": result.get("tail_tilt_max_deg"),
@@ -252,8 +335,12 @@ def analyze_trial(directory: Path) -> dict:
     classification = ("continuous_duration_evidence_only" if any(ep["continuous_60s_evidence"] for ep in episodes)
                       else "short_canary_or_incomplete_evidence")
     return {"directory": str(directory), "recorded_success": summary.get("ok"), "error": summary.get("error"),
-            "policy": (summary.get("policy", {}).get("walk") or {}).get("run"),
-            "episodes": episodes, "classification": classification,
+            "policy": names[0] if len(names) == 1 else None,
+            "policy_identities": identities,
+            "policy_identity_status": summary.get("policy_identity_status",
+                "legacy_summary" if identities and isinstance(summary.get("policy"), dict) else "unknown"),
+            "policy_identity_issues": summary.get("policy_identity_issues", []),
+            "episodes": episodes, "excluded_results": excluded, "classification": classification,
             "note": "Success means the runner completed; this report does not promote a policy as smooth or hardware-ready."}
 
 
@@ -265,8 +352,10 @@ def analyze(directories: list[Path]) -> dict:
     for trial in trials:
         for ep in trial["episodes"]:
             if (ep["continuous_60s_evidence"] and ep["recorded_success"] is True
-                    and ep["recorded_fell"] is False and ep["motion"].get("available")):
-                key = json.dumps({"policy": trial["policy"], "phase": ep["phase"],
+                    and ep["recorded_fell"] is False and ep["motion"].get("available")
+                    and ep["policy"] is not None):
+                key = json.dumps({"policy": ep["policy"],
+                                  "policy_file": ep["policy_identity"].get("file"), "phase": ep["phase"],
                                   "request": ep["request"]}, sort_keys=True)
                 groups.setdefault(key, set()).add(ep["trace_sha256"])
     qualified = set().union(*groups.values()) if groups else set()

@@ -101,6 +101,78 @@ def test_learned_lower_preflight_refusal_never_falls_back_to_step(monkeypatch, p
     assert not trial.completed and trial.results == []
 
 
+def test_reviewed_cycle_pairs_variant_tempo_and_preserves_support(monkeypatch):
+    trial = walk_trial.Trial.__new__(walk_trial.Trial)
+    trial.args = _job_args(None, standup_mode="step_margin2", standup_speed=.25,
+                           job_timeout_s=100.)
+    trial.motion_started, trial.completed = False, False
+    trial.results = []
+    calls, waits, health = [], [], []
+    trial.event = lambda *a: None
+    trial.snapshot = lambda *a: None
+    trial.validate_walk_policy = lambda: None
+    trial.three_fresh_health_samples = lambda **kw: health.append(kw)
+
+    def request(path, body=None):
+        calls.append((path, body))
+        return {"ok": True, "degrees": [0.] * 18}
+
+    trial.request = request
+    trial.wait_job = lambda *args: waits.append(args) or {"ok": True}
+    monkeypatch.setattr(walk_trial, "_request", lambda *a, **kw: pytest.fail("no HTTP or torque-off"))
+
+    trial.stand_walk_ready()
+    trial.planned_lower()
+
+    assert [call for call in calls if call[1] is not None] == [
+        ("/api/standup", {"mode": "step_margin2", "direction": "up",
+                           "speed": .25, "torque": 700, "force": True}),
+        ("/api/standup", {"mode": "step_margin2", "direction": "down",
+                           "speed": .25, "torque": 700}),
+    ]
+    assert waits == [("stand", 100.), ("lower", 100.)]
+    assert health == [{"require_armed": False}, {"require_armed": True}]
+    assert ("/api/rl/preflight?mode=walk", None) in calls
+    assert ("/api/rl/preflight?mode=lower", None) not in calls
+    assert trial.completed and not trial.motion_started
+    assert trial.results[-1]["limp_requested"] is False
+    assert trial.results[-1]["landing_verified"] is False
+
+
+def test_reviewed_lower_controller_refusal_never_selects_another_transition():
+    trial = walk_trial.Trial.__new__(walk_trial.Trial)
+    trial.args = _job_args(None, standup_mode="step_margin2", standup_speed=.25)
+    trial.event = lambda *a: None
+    calls = []
+    trial.request = lambda path, body=None: calls.append((path, body)) or {"ok": False}
+    with pytest.raises(RuntimeError, match="lower refused"):
+        trial.planned_lower()
+    assert calls == [("/api/standup", {"mode": "step_margin2", "direction": "down",
+                                      "speed": .25, "torque": 700})]
+
+
+@pytest.mark.parametrize("options", [
+    ["--standup-speed", "0.25"],
+    ["--standup-mode", ""],
+    *[["--standup-mode", "step_margin2", "--standup-speed", speed]
+      for speed in ("0.24", "1.01", "nan", "inf")],
+    *[["--standup-mode", "step_margin2", flag] for flag in (
+        "--learned-rise", "--resume-walk-ready", "--acquire-current",
+        "--tuck-recovery", "--keep-current-walk-ready", "--recover-from-present")],
+    ["--standup-mode", "step_margin2", "--job", "stand"],
+    ["--drive-hold-mode", "freeze"],
+    ["--drive-hold-mode", "freeze", "--walk-transport", "drive", "--job", "walk"],
+])
+def test_cycle_option_conflicts_refused_before_setup(tmp_path, monkeypatch, options):
+    monkeypatch.setattr(sys, "argv", ["trial", "--output-dir", str(tmp_path), *options])
+    monkeypatch.setattr(walk_trial, "Trial", lambda *a: pytest.fail("no trial setup"))
+    monkeypatch.setattr(walk_trial, "_request", lambda *a, **kw: pytest.fail("no HTTP"))
+    with pytest.raises(SystemExit) as error:
+        walk_trial.main()
+    assert error.value.code == 2
+    assert list(tmp_path.iterdir()) == []
+
+
 @pytest.mark.parametrize("job,speed,version,phase", [
     ("stand", .08, 1, "forward"), ("lower", .08, 1, "forward"),
     ("walk", .08, 1, "forward"), ("walk", .02, 1, "forward"),
@@ -400,10 +472,11 @@ def test_velocity_alpha_cannot_silently_apply_to_timed_walk(tmp_path, monkeypatc
 
 @pytest.mark.parametrize("alpha", [None, 0.0, 0.8, 1.0])
 @pytest.mark.parametrize("course", [False, True])
-def test_trial_drive_start_forwards_optional_filter(alpha, course):
+@pytest.mark.parametrize("hold_mode", [None, "policy", "freeze"])
+def test_trial_drive_start_forwards_optional_filter_and_hold(alpha, course, hold_mode):
     trial = walk_trial.Trial.__new__(walk_trial.Trial)
     trial.args = SimpleNamespace(speed_m_s=0.08, duration_s=3.0,
-                                 velocity_filter_alpha=alpha)
+                                 velocity_filter_alpha=alpha, drive_hold_mode=hold_mode)
     requests = []
     trial.request = lambda path, body: requests.append((path, body)) or {"ok": False}
     trial.event = lambda *a: None
@@ -423,6 +496,10 @@ def test_trial_drive_start_forwards_optional_filter(alpha, course):
         assert "velocity_filter_alpha" not in body
     else:
         assert body["velocity_filter_alpha"] == alpha
+    if hold_mode is None:
+        assert "hold_mode" not in body
+    else:
+        assert body["hold_mode"] == hold_mode
 
 
 def _robot_sample(stamp: float, *, live: int = 18,
@@ -450,10 +527,18 @@ def _trial_with(samples, monkeypatch):
     return trial
 
 
-def _policy_trial(walk: dict):
+def _policy_trial(walk: dict, speed_m_s=.08, role_file=None):
     trial = walk_trial.Trial.__new__(walk_trial.Trial)
-    trial.args = SimpleNamespace(speed_m_s=0.08)
-    trial.request = lambda _path: {"ok": True, "walk": walk}
+    trial.args = SimpleNamespace(speed_m_s=speed_m_s)
+    def request(path):
+        if path == "/api/rl/roles":
+            return {"ok": True, "roles": {"walk": {"file": role_file}}}
+        if role_file:
+            assert path == f"/api/rl/policies/{role_file}"
+            return {"meta": walk}
+        assert path == "/api/rl/policy"
+        return {"ok": True, "walk": walk}
+    trial.request = request
     trial.event = lambda *_args, **_kwargs: None
     return trial
 
@@ -474,6 +559,53 @@ def _walk_meta(obs_dim: int) -> dict:
 
 def test_trial_accepts_phase_yaw_mlp_contract():
     assert _policy_trial(_walk_meta(75)).validate_walk_policy()["obs_dim"] == 75
+
+
+@pytest.mark.parametrize("role_file", [None, "tf50.json"])
+def test_trial_accepts_tf50_controller_timing_and_reports_legacy_band(role_file):
+    walk = _walk_meta(74)
+    walk.update(training_hz=50., architecture="transformer", obs_dim=74 * 16,
+                tf_n_frames=16)
+    del walk["walk_speed_min_m_s"], walk["walk_speed_max_m_s"]
+    trial = _policy_trial(walk, .06, role_file)
+    events = []
+    trial.event = lambda *args: events.append(args)
+    assert trial.validate_walk_policy() is walk
+    detail = events[-1][1]
+    assert detail["policy_hz"] == 50.
+    assert detail["tick_obs_dim"] == 74
+    assert detail["role_file"] == role_file
+    assert detail["effective_speed_band_m_s"] == [.05, .06]
+    assert detail["controller_default_speed_fields"] == [
+        "walk_speed_min_m_s", "walk_speed_max_m_s"]
+    with pytest.raises(RuntimeError, match="outside controller band"):
+        _policy_trial(walk, .08).validate_walk_policy()
+
+
+def test_trial_rejects_transformer_with_incompatible_tick_width():
+    walk = _walk_meta(74 * 16)
+    walk.update(architecture="transformer", tf_n_frames=15)
+    with pytest.raises(RuntimeError, match="unsupported walk obs_dim"):
+        _policy_trial(walk).validate_walk_policy()
+
+
+@pytest.mark.parametrize("rate", [None, "invalid", 0., 201., float("nan"), float("inf")])
+def test_trial_rejects_invalid_policy_timing(rate):
+    walk = _walk_meta(74)
+    if rate is None:
+        del walk["training_hz"]
+    else:
+        walk["training_hz"] = rate
+    with pytest.raises(RuntimeError, match="training_hz"):
+        _policy_trial(walk).validate_walk_policy()
+
+
+@pytest.mark.parametrize("band", [(None, .08), (.08, float("nan")), (.08, .06), (0., .08)])
+def test_trial_rejects_malformed_explicit_speed_band(band):
+    walk = _walk_meta(74)
+    walk["walk_speed_min_m_s"], walk["walk_speed_max_m_s"] = band
+    with pytest.raises(RuntimeError, match="invalid|reversed"):
+        _policy_trial(walk).validate_walk_policy()
 
 
 def test_trial_accepts_frozen_dual_gru_contract():
@@ -1165,7 +1297,7 @@ def test_active_drive_reuses_command_live_without_extra_feedback(monkeypatch, co
                    for segment in trial.results[0]["segments"]) == len(commands)
     else:
         assert trial.results[0]["command_samples"] == len(commands)
-        assert trial.results[0]["transport"] == "drive_100hz_combined_snapshot"
+        assert trial.results[0]["transport"] == "drive_combined_snapshot"
 
 
 def test_course_camera_must_remain_live_before_another_command(monkeypatch):

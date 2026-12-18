@@ -137,7 +137,12 @@ def main() -> int:
                 raise ValueError("cursor exists; use a new experiment window")
             result = mark(args.source, args.run_id)
         else:
-            result = collect(json.loads(args.cursor.read_text()))
+            cursor = json.loads(args.cursor.read_text())
+            for protected in (args.cursor, Path(cursor["source"])):
+                if (args.output.resolve() == protected.resolve()
+                        or args.output.exists() and args.output.samefile(protected)):
+                    raise ValueError("receipt output must not alias the cursor or source rollout")
+            result = collect(cursor)
         atomic_json(args.output, result)
     except (OSError, ValueError, KeyError, TypeError) as error:
         parser.exit(2, f"Usage receipt failed: {error}\n")

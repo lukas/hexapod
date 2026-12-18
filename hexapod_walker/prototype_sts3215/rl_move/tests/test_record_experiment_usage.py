@@ -106,3 +106,30 @@ def test_oversized_record_not_silently_omitted(tmp_path, monkeypatch):
     monkeypatch.setattr(usage, "MAX_LINE_BYTES", 1)
     with pytest.raises(ValueError, match="receipt incomplete"):
         usage.collect(cursor)
+
+
+@pytest.mark.parametrize("target,alias", [
+    ("source", None), ("cursor", None), ("source", "symlink"),
+    ("cursor", "symlink"), ("source", "hardlink"), ("cursor", "hardlink"),
+])
+def test_cli_output_cannot_replace_input(tmp_path, monkeypatch, target, alias):
+    import os
+    source = tmp_path / "rollout.jsonl"
+    append(source, record())
+    cursor = tmp_path / "cursor.json"
+    cursor.write_text(json.dumps(usage.mark(source, "experiment")))
+    append(source, record("r2"))
+    original = {p: p.read_bytes() for p in (source, cursor)}
+    protected = source if target == "source" else cursor
+    output = protected
+    if alias:
+        output = tmp_path / "alias.json"
+        if alias == "symlink":
+            output.symlink_to(protected)
+        else:
+            os.link(protected, output)
+    monkeypatch.setattr("sys.argv", ["usage", "collect", str(cursor), "--output", str(output)])
+    with pytest.raises(SystemExit) as result:
+        usage.main()
+    assert result.value.code == 2
+    assert {p: p.read_bytes() for p in original} == original

@@ -553,6 +553,40 @@ def test_unproven_targets_do_not_claim_armed_or_limp(rig, monkeypatch, proof):
     assert result["torque_state"] == result["torque_command_state"] == "unverified"
 
 
+@pytest.mark.parametrize("proof", ["known", "missing", "raises"])
+def test_repeated_stop_after_pose_exception_retains_unverified_state(rig, monkeypatch, proof):
+    from api.demos import DemosApi
+    from types import MethodType
+    api, drive, bus, goal = rig
+    monkeypatch.setattr(api, '_preempt_demo_thread',
+                        MethodType(DemosApi._preempt_demo_thread, api), raising=False)
+
+    def fail_after_target(b, q, **kw):
+        b.target(q)
+        if proof == 'missing':
+            b.hold = None
+        elif proof == 'raises':
+            monkeypatch.setattr(b, 'acknowledged_hold', _fail)
+        _fail()
+
+    monkeypatch.setattr(inplace_demos, 'ease_to_pose', fail_after_target)
+    result = api.command_pose(goal)
+    assert not result['ok'] and result['motion_state'] == 'unverified'
+    assert api._demo_thread is None and api._demo_telemetry == result
+    assert drive.armed is (proof == 'known')
+    reads = bus.hold_reads
+    monkeypatch.setattr(bus, 'acknowledged_hold',
+                        lambda: pytest.fail('stop must use latched provenance without new reads'))
+    for _ in range(2):
+        stopped = DemosApi.stop_demo(api)
+        assert not stopped['ok'] and stopped['worker_stopped']
+        assert not stopped['demo']['running']
+        assert stopped['motion_state'] == stopped['torque_state'] == 'unverified'
+        assert stopped['last_goal_preserved'] is (True if proof == 'known' else None)
+        assert stopped['torque_command_state'] == ('on' if proof == 'known' else 'unverified')
+    assert bus.calls == [('target', tuple(goal))] and bus.hold_reads == reads
+
+
 def test_quarantined_exception_does_not_lookup_proof_or_touch_bus(rig, monkeypatch):
     api, drive, bus, goal = rig
     reader = SimpleNamespace(_thread=SimpleNamespace(is_alive=lambda: True))

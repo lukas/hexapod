@@ -43,7 +43,7 @@ from hexapod_core.joint_frame import FRAME_ROBOT_ABS, JOINT_CONTRACT
 from linux_control.rl_policy import _policy_walk_speed_band, policy_training_hz
 from rl_move.deployed_policy import WALK_OBS_DIMS, WALK_PHASE_OBS_DIMS
 from rl_move.np_policy import ARCH_DUAL_GRU, MODE_ONEHOT_ORDER, tick_obs_width
-from rl_move.scripts.experiment_run import RunJournal, actual_policies
+from rl_move.scripts.experiment_run import RunJournal, actual_policies, atomic_json
 
 
 DIRECTIONS = {
@@ -844,7 +844,16 @@ class Trial:
             if journal:
                 journal.usage["suppressed_live_summaries"] += 1
             return
-        display = clean if len(clean) <= 1000 else clean[:1000] + "… [full detail: events.csv]"
+        verbose = getattr(getattr(self, "args", None), "verbose", False)
+        # Compact output is a decision-boundary signal; the CSV retains every
+        # event and payload, including setup and post-run evidence collection.
+        if not verbose and name not in lifecycle and not any(
+                word in name for word in ("error", "failure", "EMERGENCY")):
+            if journal:
+                journal.usage["suppressed_event_summaries"] += 1
+            return
+        limit = 1000 if verbose else 180
+        display = clean if len(clean) <= limit else clean[:limit] + "… [full detail: events.csv]"
         line = f"[{elapsed:7.2f}s] {self.phase} {name}: {display}"
         if journal:
             journal.usage["stdout_bytes"] += len(line.encode()) + 1
@@ -1925,7 +1934,9 @@ class Trial:
         self.motion_started = False
         self.completed = True
 
-    def write_summary(self, *, error: str | None = None) -> None:
+    def write_summary(self, *, error: str | None = None) -> dict | None:
+        if getattr(self, "journal", None) and self.journal.final_result is not None:
+            return self.journal.final_result
         policy_issues = []
         policies = actual_policies(self.results, self.output_dir, issues=policy_issues)
         execution_ok = error is None and self.completed
@@ -1991,9 +2002,42 @@ class Trial:
                     "artifacts", []),
             },
         }
-        (self.output_dir / "summary.json").write_text(
-            json.dumps(summary, indent=2) + "\n"
-        )
+        if getattr(self, "journal", None):
+            return self.journal.finalize(summary, phase=self.phase,
+                external_audit=getattr(self.args, "efficiency_audit", None),
+                usage_receipt=getattr(self.args, "usage_receipt", None))
+        atomic_json(self.output_dir / "summary.json", summary)
+        return None
+
+    def finalize(self, *, error: str | None = None) -> dict | None:
+        """Finish existing evidence owners once; logging failure never changes support."""
+        if getattr(self, "_finalized", False):
+            return self.journal.final_result
+        self._finalized = True
+        self.journal.timing_phase("camera_evidence")
+        try:
+            try:
+                self.recorder.stop()
+                self.event("recorder_stopped", {
+                    "frames": self.recorder.frames, "error": self.recorder.error,
+                })
+            except Exception as issue:
+                self.journal.error(issue)
+                error = error or f"recorder cleanup failed: {issue}"
+            if self.args.job != "assess":
+                try:
+                    self.collect_communication_capture()
+                except Exception as issue:
+                    self.journal.error(issue)
+                    error = error or f"communication capture cleanup failed: {issue}"
+            result = self.write_summary(error=error)
+            if result is not None:
+                print(f"RESULT={self.output_dir / 'result.json'} "
+                      f"execution={result['execution']['status']} "
+                      f"hardware={result['hardware']['status']}", flush=True)
+            return result
+        finally:
+            self.close()
 
 
 def main() -> int:
@@ -2028,6 +2072,10 @@ def main() -> int:
                         help="optional durable local lifecycle event queue; independent ingestion")
     parser.add_argument("--efficiency-audit", type=Path,
                         help="optional bounded public execution metadata merged into the automatic offline post-run review")
+    parser.add_argument("--usage-receipt", type=Path,
+                        help="optional existing measured agent-usage receipt linked by the compact result")
+    parser.add_argument("--verbose", action="store_true",
+                        help="print detailed event transitions; complete evidence is always retained on disk")
     parser.add_argument("--assessment-s", type=float, default=30.0)
     parser.add_argument("--job", choices=("stand", "lower", "walk", "observe", "assess"),
                         help="one learned job, or attach-only observation; no automatic posture transitions")
@@ -2162,24 +2210,23 @@ def main() -> int:
         trial.timing_phase("unknown")
         if args.job:
             trial.single_job()
-            return 0
-        trial.communication_mark("setup_begin")
-        trial.stand_walk_ready()
-        trial.communication_mark("setup_complete")
-        if args.joystick_response:
-            trial.joystick_response()
         else:
-            for phase in args.phases:
-                if phase == "course":
-                    trial.direction_course()
-                elif args.walk_transport == "drive":
-                    trial.drive_leg(phase)
-                else:
-                    trial.timed_leg(phase)
-        trial.communication_mark("planned_lower_begin")
-        trial.planned_lower()
-        trial.event("trial_complete")
-        return 0
+            trial.communication_mark("setup_begin")
+            trial.stand_walk_ready()
+            trial.communication_mark("setup_complete")
+            if args.joystick_response:
+                trial.joystick_response()
+            else:
+                for phase in args.phases:
+                    if phase == "course":
+                        trial.direction_course()
+                    elif args.walk_transport == "drive":
+                        trial.drive_leg(phase)
+                    else:
+                        trial.timed_leg(phase)
+            trial.communication_mark("planned_lower_begin")
+            trial.planned_lower()
+            trial.event("trial_complete")
     except Exception as issue:
         trial.timing_phase("recovery")
         error = str(issue)
@@ -2228,23 +2275,8 @@ def main() -> int:
             trial.event("failure_health_error", str(health_error))
         return 1
     finally:
-        trial.journal.timing_phase("camera_evidence")
-        trial.recorder.stop()
-        trial.event("recorder_stopped", {
-            "frames": trial.recorder.frames, "error": trial.recorder.error,
-        })
-        if args.job != "assess":
-            trial.collect_communication_capture()
-        trial.journal.usage["summary_calls"] += 1
-        trial.journal.audit_event("usage", "final_summary", summary_calls=1)
-        trial.journal.review(args.efficiency_audit)
-        trial.journal.lifecycle("run_finished", occurred_unix_s=time.time(), phase=trial.phase,
-            status="completed" if error is None and trial.completed else "failed",
-            summary=error or "Requested runner sequence completed; physical success requires evidence review.")
-        try:
-            trial.write_summary(error=error)
-        finally:
-            trial.close()
+        result = trial.finalize(error=error)
+    return 0 if result and result["execution"]["ok"] else 1
 
 
 if __name__ == "__main__":

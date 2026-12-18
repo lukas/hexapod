@@ -124,6 +124,8 @@ class RunJournal:
         self.last_controller_progress: dict | None = None
         self.controller_progress_gaps: list[dict] = []
         self.last_checkpoint = -float("inf")
+        self.final_result: dict | None = None
+        self.review_report: dict | None = None
         self.state: dict[str, Any] = {"schema_version": 1, **self.identity,
             "historical_only": True, "motion_authority": False,
             "phase": "created", "status": "created", "policy_id": None,
@@ -289,6 +291,7 @@ class RunJournal:
             report["audit_dropped"] = self.audit_dropped
             report["coverage"] = "bounded_prefix" if self.audit_dropped else "complete_recorded_metadata"
             report["external_audit_error"] = self.state.get("external_audit_error")
+            self.review_report = report
             audit_path = self.path.parent / "efficiency_audit.jsonl"
             with audit_path.open("w") as stream:
                 for event in events:
@@ -301,8 +304,111 @@ class RunJournal:
             self.state["efficiency_review_error"] = str(error)[:300]
         self.checkpoint(force=True)
 
+    def finalize(self, summary: dict, *, phase: str,
+                 external_audit: Path | None = None, usage_receipt: Path | None = None) -> dict:
+        """Publish one local outcome and one final lifecycle event, without hardware I/O.
+
+        The full summary remains the importer contract. This projection replaces
+        manually rebuilt end-of-run summaries; absent measurements remain unknown.
+        Calling twice cannot repeat the review, counters or Labbook publication.
+        """
+        if self.final_result is not None:
+            return self.final_result
+        execution = summary["execution"]
+        status = "completed" if execution["ok"] else "failed" if summary.get("error") else "incomplete"
+        self.state.update(phase=phase, status=status)
+        self.usage["summary_calls"] += 1
+        self.audit_event("usage", "final_summary", summary_calls=1)
+        self.review(external_audit)
+        snapshot = self.snapshot()
+        summary["run_checkpoint"] = snapshot
+        output = self.path.parent
+        evidence_names = ("summary.json", "checkpoint.json", "efficiency_review.json",
+                          "efficiency_audit.jsonl", "camera_raw.mp4", "camera_timestamps.csv",
+                          "telemetry.csv", "feedback.jsonl", "events.csv")
+        receipt = str(usage_receipt.resolve()) if usage_receipt else None
+        review = self.review_report or {}
+        health = self.state.get("last_health")
+        hardware = {
+            "status": "requires_evidence_review" if execution["ok"] else "not_assessed_after_runner_error"
+                      if summary.get("error") else "evidence_incomplete",
+            "success": None, "support_verified": None, "torque_release_authorized": False,
+            "last_observation_at": self.state.get("last_source_at"),
+            "last_observation_healthy": health.get("healthy") if health else None,
+            "current_state": "unknown; saved observations are historical",
+        }
+        if not health:
+            hardware["status"] = "evidence_incomplete"
+        assessments = [item.get("assessment", {}) for item in summary.get("results", [])]
+        if any(item.get("status") == "fault_observed" for item in assessments):
+            hardware["status"] = "fault_observed"
+        elif any(item.get("status") == "evidence_incomplete" for item in assessments):
+            hardware["status"] = "evidence_incomplete"
+        result = {
+            "schema_version": 1, **self.identity,
+            "execution": {"status": status, "ok": execution["ok"], "error": summary.get("error")},
+            "hardware": hardware,
+            "policy": summary.get("policy"),
+            "metrics": {
+                "elapsed_s": round(snapshot["elapsed_s"], 3),
+                "actual_engaged_duration_s": summary.get("actual_engaged_duration_s"),
+                **{key: self.usage[key] for key in ("safety_samples", "fresh_safety_samples",
+                    "http_reads", "http_writes", "http_request_errors", "http_response_bytes",
+                    "stdout_bytes", "summary_calls", "suppressed_live_summaries")},
+            },
+            "model_usage": {"runner_model_calls": 0, "campaign_model_calls": None,
+                            "campaign_tokens": None, "campaign_cost": None,
+                            "receipt": receipt,
+                            "receipt_available_at_finalization": usage_receipt.is_file() if usage_receipt else None,
+                            "scope": "runner only; external usage is unknown unless measured in linked receipt"},
+            "efficiency": {"backlog_count": len(review.get("backlog", [])),
+                           "recommendations": [{key: item[key] for key in ("id", "rule", "recommendation")}
+                                               for item in review.get("backlog", [])[:3]],
+                           "review": "efficiency_review.json" if self.review_report else None},
+            "logging_errors": self.errors,
+            "labbook": {"status": "publication_pending" if self.outbox else "not_configured",
+                        "outbox": str(self.outbox.resolve()) if self.outbox else None,
+                        "delivery": "independent ingester; delivery is not verified by the runner"},
+            "evidence": [],
+            "next_action": "Review synchronized camera evidence for foot contact, body support and task outcome; "
+                           "runner completion alone does not authorize torque release or another motion.",
+        }
+        # Freeze before publication so even a failed write cannot duplicate finalization.
+        self.final_result = result
+        try:
+            atomic_json(output / "summary.json", summary)
+            result["evidence"] = [str((output / name).resolve()) for name in evidence_names
+                                  if (output / name).is_file()]
+            atomic_json(output / "result.json", result)
+            brief = (f"Run {self.identity['run_id']}: execution {status}.\n"
+                     f"Hardware: {hardware['status']}; physical success and support remain unverified.\n"
+                     f"Elapsed {result['metrics']['elapsed_s']} s; fresh health samples "
+                     f"{self.usage['fresh_safety_samples']}/{self.usage['safety_samples']}; "
+                     f"offline runner model calls 0; external usage unknown.\n"
+                     f"{result['next_action']}\n"
+                     f"[Result](result.json) · [Full evidence](summary.json) · "
+                     f"[Efficiency review](efficiency_review.json)\n")
+            temporary = output / "brief.md.tmp"
+            with temporary.open("w") as stream:
+                stream.write(brief)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temporary, output / "brief.md")
+        except Exception as error:
+            self.error(error)
+        published = self.lifecycle("run_finished", occurred_unix_s=time.time(), phase=phase, status=status,
+                       summary=f"Execution {status}; hardware {hardware['status']}. "
+                               + (summary.get("error") or "Physical success requires evidence review."))
+        if self.outbox:
+            result["labbook"]["status"] = "queued_locally" if published else "publication_unverified"
+        try:
+            atomic_json(output / "result.json", result)
+        except Exception as error:
+            self.error(error)
+        return result
+
     def lifecycle(self, title: str, *, occurred_unix_s: float, phase: str,
-                  status: str, summary: str, policy_id: str | None = None) -> None:
+                  status: str, summary: str, policy_id: str | None = None) -> bool:
         self.sequence += 1
         self.state.update(phase=phase, status=status)
         if policy_id:
@@ -310,7 +416,7 @@ class RunJournal:
         self.usage["lifecycle_events"] += 1
         self.checkpoint(force=True)
         if self.outbox is None:
-            return
+            return False
         event_id = "runner-" + hashlib.sha256(
             f"{self.identity['run_id']}:{self.sequence}:{title}:{occurred_unix_s}".encode()).hexdigest()[:24]
         event = {"id": event_id, "occurred_at": utc_stamp(occurred_unix_s),
@@ -322,6 +428,9 @@ class RunJournal:
                                   (self.path, "Local historical run checkpoint"),
                                   (self.path.parent / "efficiency_review.json", "Local offline efficiency review"),
                                   (self.path.parent / "efficiency_audit.jsonl", "Local public execution metadata"),
+                                  (self.path.parent / "result.json", "Local compact run result"),
+                                  (self.path.parent / "brief.md", "Local human run brief"),
+                                  (self.path.parent / "summary.json", "Local full experiment evidence"),
                               ) if path.is_file()],
                  "metrics": [{"name": key, "value": value,
                               "unit": "bytes" if key.endswith("bytes") else
@@ -330,5 +439,7 @@ class RunJournal:
                             + [{"name": "elapsed_s", "value": self.snapshot()["elapsed_s"], "unit": "s"}]}
         try:
             atomic_json(self.outbox / f"{event_id}.json", event)
+            return True
         except Exception as error:
             self.error(error)
+            return False

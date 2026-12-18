@@ -532,6 +532,67 @@ class _Clock:
         self.now += seconds
 
 
+def _waiting_trial(monkeypatch, response):
+    trial = walk_trial.Trial.__new__(walk_trial.Trial)
+    clock = _Clock()
+    monkeypatch.setattr(walk_trial.time, "monotonic", clock.monotonic)
+    monkeypatch.setattr(walk_trial.time, "sleep", clock.sleep)
+    calls, samples, progress, events = [], [], [], []
+    def request(path):
+        calls.append(path)
+        assert path == "/api/calibrate", "job polling must not request the dashboard or pose"
+        return response()
+    trial.request = request
+    trial.sample = lambda: samples.append(clock.now)
+    trial.event = lambda name, detail: events.append((name, detail))
+    trial.journal = SimpleNamespace(controller_progress=progress.append,
+                                    timing_phase=lambda *a, **k: None)
+    return trial, calls, samples, progress, events
+
+
+@pytest.mark.parametrize("demo_only", [False, True])
+@pytest.mark.parametrize("result", [{"ok": True}, {"ok": False, "error": "overcurrent"}, None])
+def test_job_wait_preserves_results_progress_and_health_without_dashboard_reads(
+        monkeypatch, demo_only, result):
+    demos = [{"running": True, "step": 1}, {"running": False, "step": 2}]
+    states = iter([
+        {"running": not demo_only, "robot": {"demo": demos[0]}, "result": None},
+        {"running": False, "robot": {"demo": demos[1]}, "result": result},
+    ])
+    trial, calls, samples, progress, events = _waiting_trial(monkeypatch, lambda: next(states))
+
+    assert trial.wait_job("stand", 1.0) == (
+        result if result is not None else {"ok": False, "error": "no result"})
+    assert calls == ["/api/calibrate", "/api/calibrate"]
+    assert len(samples) == 2 and progress == demos
+    assert events[-1][0] == "stand_terminal"
+
+
+def test_job_wait_accepts_completion_before_first_poll(monkeypatch):
+    result = {"ok": True, "ticks": 150}
+    demo = {"running": False, "step": 43}
+    trial, calls, samples, progress, _ = _waiting_trial(
+        monkeypatch, lambda: {"running": False, "demo": demo, "result": result})
+    assert trial.wait_job("stand", 1.0) is result
+    assert len(calls) == len(samples) == 1 and progress == [demo]
+
+
+def test_job_wait_without_running_or_result_still_times_out(monkeypatch):
+    trial, calls, samples, _, events = _waiting_trial(
+        monkeypatch, lambda: {"running": False, "result": None})
+    with pytest.raises(RuntimeError, match="stand timed out"):
+        trial.wait_job("stand", 0.7)
+    assert len(calls) == len(samples) >= 2 and not events
+
+
+@pytest.mark.parametrize("state", [None, [], "invalid"])
+def test_job_wait_rejects_malformed_worker_state(monkeypatch, state):
+    trial, calls, samples, _, _ = _waiting_trial(monkeypatch, lambda: state)
+    with pytest.raises(RuntimeError, match="invalid RL state"):
+        trial.wait_job("stand", 1.0)
+    assert len(calls) == 1 and not samples
+
+
 def _course_trial(monkeypatch, live_times: list[float | None]):
     trial = walk_trial.Trial.__new__(walk_trial.Trial)
     trial.args = SimpleNamespace(

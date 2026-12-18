@@ -49,6 +49,9 @@ server), the research-process rules (`RESEARCH_RULES.md`, `RL_PLAN.md`,
 [lukas/hexapod-orchestrator](https://github.com/lukas/hexapod-orchestrator). Sim tools here read the ledger
 from `$HEXAPOD_STATE_DIR` (`rl_move/ledger.py`).
 
+For the physical trial path, component ownership and evidence handoff, see
+[experiment execution](hexapod_walker/prototype_sts3215/rl_move/scripts/EXPERIMENT_RUNNER.md).
+
 After a fresh clone, initialize the tracker submodule:
 
 ```sh

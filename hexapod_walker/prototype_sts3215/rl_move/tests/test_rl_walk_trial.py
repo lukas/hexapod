@@ -1335,12 +1335,14 @@ def _observe_trial(tmp_path, monkeypatch, *, hold_s=0., terminal_at=1., fault_at
     return trial, clock, calls, events
 
 
-def test_observer_confirms_hard_fault_while_armed_idle_and_sends_x(tmp_path, monkeypatch):
+def test_observer_confirms_hard_fault_while_armed_idle_and_sends_x(tmp_path, monkeypatch, capsys):
     trial, clock, calls, _ = _observe_trial(tmp_path, monkeypatch,
         initially_running=False, fault_at=0.)
     with pytest.raises(walk_trial.ConfirmedHealthTrip, match="overcurrent"):
         trial.single_job()
     assert not trial.motion_started and not trial.completed
+    output = capsys.readouterr().out
+    assert "MONITOR_WAITING_FOR_HEALTH" in output and "MONITOR_READY" not in output
     assert clock.now == pytest.approx(.4)  # three distinct source times, not duplicate reads
     assert [item for item in calls if item[1] is not None] == [("/cmd", "X")]
 

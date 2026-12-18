@@ -650,7 +650,8 @@ class Trial:
                     observed_running = True
                     active_started = time.monotonic()
                     self.timing_phase("controller_active", expected_s=getattr(self.args, "expected_active_s", None))
-            print("MONITOR_READY", flush=True)
+            ready_announced = initial is not None and initial["healthy"]
+            print("MONITOR_READY" if ready_announced else "MONITOR_WAITING_FOR_HEALTH", flush=True)
             deadline = time.monotonic() + self.args.job_timeout_s
             while time.monotonic() < (hold_deadline if hold_deadline is not None else deadline):
                 self.recorder.assert_live()
@@ -663,6 +664,9 @@ class Trial:
                 observation = self.observe_feedback(guard, feedback)
                 if observation is not None:
                     last_valid_observation = observation
+                    if observation["healthy"] and not ready_announced:
+                        print("MONITOR_READY", flush=True)
+                        ready_announced = True
                 try:
                     robot = self.request("/api/robot")
                     if not isinstance(robot, dict) or not isinstance(robot.get("demo"), dict):

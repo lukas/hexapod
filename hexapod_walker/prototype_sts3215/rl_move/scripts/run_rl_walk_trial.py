@@ -868,9 +868,13 @@ class Trial:
     def collect_communication_capture(self) -> None:
         """Copy the exact trial marker range; keep full source logs on the robot."""
         self.timing_phase("camera_evidence")
-        marker = self.communication_mark("run_end")
+        markers = self.communication_capture["markers"]
+        # A deferred copy must not extend the physical experiment with idle
+        # time. Even an invalid recorded end is retained and reported below.
+        marker = (markers["run_end"] if "run_end" in markers
+                  else self.communication_mark("run_end"))
         try:
-            marker_id = marker.get("marker_id")
+            marker_id = marker.get("marker_id") if isinstance(marker, dict) else None
             if not marker_id:
                 raise RuntimeError("run_end marker missing; source logs retained on robot")
             query = "/api/telemetry?" + urllib.parse.urlencode({"marker_id": marker_id})

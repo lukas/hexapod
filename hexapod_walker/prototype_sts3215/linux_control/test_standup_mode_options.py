@@ -199,6 +199,54 @@ def test_direct_servo_bus_keeps_existing_health_path(playback):
     assert trace.health
 
 
+@pytest.mark.parametrize("direction", ["up", "down"])
+@pytest.mark.parametrize("replant", [False, True])
+def test_health_remains_fresh_during_slow_settle_and_finalization(playback, monkeypatch,
+                                                               direction, replant):
+    Bench, trace, clock = playback
+    bench = Bench({"replant": replant, "adaptive_timing": False})
+    released = []
+    bench._bus_hot_end = lambda: released.append(clock.now)
+
+    def position_only(q):
+        clock.now += .35  # position reads cannot refresh electrical health
+        return 5., 0  # exercise the whole arrival wait and optional replant
+
+    def slow_torque_restore(bus, live, torque):
+        trace.torques.append(torque)
+        clock.now += 1.4  # serial register writes after the mechanical rise
+        if trace.stream:
+            assert clock.now - trace.health[-1] < 1.6
+
+    bench.drive._max_delta_vs_present = position_only
+    monkeypatch.setattr(demos, '_set_torque_limit', slow_torque_restore)
+    result = bench.standup(mode='test', force=True, direction=direction, sync_gen=1)
+    assert result['ok'], result
+    assert trace.torques == ([700, 1000, 1000] if direction == 'up' else [700, 1000])
+    assert trace.health == trace.snapshots
+    assert max(b - a for a, b in zip(trace.health, trace.health[1:])) < 1.6
+    assert released == [trace.health[-1]] == [clock.now]
+
+
+@pytest.mark.parametrize('when', ['settle', 'finalize'])
+def test_failed_terminal_acquisition_cannot_publish_fresh_health_or_success(playback, when):
+    Bench, trace, clock = playback
+    bench = Bench({'replant': False, 'adaptive_timing': False})
+    read_snapshot = bench.drive.bus.read_snapshot
+    def fail_after_stream():
+        failed = (bool(trace.writes) if when == 'settle'
+                  else trace.torques.count(1000) == 2)
+        if failed:
+            raise OSError('snapshot unavailable')
+        return read_snapshot()
+    bench.drive.bus.read_snapshot = fail_after_stream
+    result = bench.standup(mode='test', force=True, sync_gen=1)
+    assert not result['ok'] and 'snapshot unavailable' in result['error']
+    assert trace.health == trace.snapshots
+    assert trace.torques[-1] == 1000  # read failure does not suppress restoration
+    assert bench.drive.armed and bench.drive.mode == 'idle'
+
+
 def held_entry(bench):
     """Independent wire goals, including trims, not measured encoder angles."""
     from feetech_bus import robot_pose_to_raw_degrees, raw_degree_to_count

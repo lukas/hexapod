@@ -591,6 +591,10 @@ class Trial:
             event = "EMERGENCY_STOP"
             outcome = {"motion_state": "emergency_stop_requested"}
         outcome["event"] = event
+        # The stop was handled, including an explicitly unverified retained
+        # profile. Nested phase wrappers must not stop/classify it again.
+        # This releases runner ownership; outcome still states physical motion.
+        self.motion_started = False
         # A broken recorder/disk must never turn retained support into a limp.
         try:
             self.event(event, {"error": str(issue), **outcome} if "stop_response" in outcome else str(issue))

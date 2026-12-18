@@ -1503,6 +1503,7 @@ def test_observer_reports_lost_armed_hold_without_rearming(tmp_path, monkeypatch
 def test_pose_stop_keeps_unverified_motion_distinct_from_stationary_hold(monkeypatch, issue_kind):
     trial = walk_trial.Trial.__new__(walk_trial.Trial)
     trial.base = "http://example.invalid"
+    trial.motion_started = True
     requests, events = [], []
     proof = {"source": "mcu_acknowledged_commands", "revision": 8,
              "goal_counts": [2048] * 18}
@@ -1517,6 +1518,9 @@ def test_pose_stop_keeps_unverified_motion_distinct_from_stationary_hold(monkeyp
              "health_lost": walk_trial.TelemetryLost("no fresh health"),
              "hard_fault": walk_trial.ConfirmedHealthTrip("hot motor")}[issue_kind]
     result = trial.stop_monitored_job(issue)
+    if trial.motion_started:  # the phase wrapper catches the same exception
+        trial.stop_monitored_job(issue)
+    assert not trial.motion_started and len(events) == 1
     assert not any(name == "failure_pause_holding_stationary_pose" for name, _ in events)
     if issue_kind == "software":
         assert requests == ["/api/demo/stop"]

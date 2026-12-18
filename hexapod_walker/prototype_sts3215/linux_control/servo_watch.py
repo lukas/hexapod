@@ -41,17 +41,15 @@ CLEAR_C = 50            # un-latch "tripped" once cooled below this
 STALE_S = 30.0          # snapshot older than this counts as unknown
 TEMP_TRIP_READS = 3     # same joint; rejects consecutive corrupt bus bytes
 
-# Static strain (2026-09-22): a robot that is ARMED, has NO job running and is
-# NOT MOVING must draw almost nothing -- a whole standing hold reads ~0.3 A
-# total.  Sustained current at rest means the servos are fighting geometry or
-# friction toward a target they cannot reach (hexapod2: 18 servos at 2-4 A for
-# minutes after a stopped lower, hips at 60-70 % load, L5 hip to 56 C).  Two
-# consecutive reads over either threshold -> on_strain(reason, info): the owner
-# releases the robot gently (torque limit stepped down, then torque off).
+# Low static current is a diagnostic, not proof of a jam: a verified supported
+# stand drew 0.78 A on one hip / 1.2 A total before this heuristic dropped it.
+# Only the existing scripted-motion hard/total caps authorize an idle current
+# release, after three confirming bulk reads. Thermal and owner motion guards
+# remain independent; the diagnostic preserves load/ownership evidence.
 STRAIN_TOTAL_A = 1.0    # sum over all servos (plausible readings only)
 STRAIN_SERVO_A = 0.6    # or any single servo
 STRAIN_STILL_DPS = 5.0  # every joint slower than this = static
-STRAIN_READS = 2
+STRAIN_READS = 3
 IMPLAUSIBLE_A = 10.0    # STS3215 stalls at ~2.7 A; higher = corrupt byte
 
 
@@ -88,6 +86,9 @@ class ServoWatch:
         self._idle_state: dict = {}
         self._torque_lost_latched = False
         self._strain_reads = 0
+        self._strain_hard_reads = 0
+        self._strain_hard_key = None
+        self._strain_reported = False
         self._strain_released = False   # latched until the robot reads calm again
         self._strain: dict = {}
         # Motion killer (08-11): cutting torque on ONE hot servo while a
@@ -266,7 +267,8 @@ class ServoWatch:
             self._emit("torque_lost", f"owner callback failed: {e}", {}, level="warn")
 
     def _check_static_strain(self, fb: dict) -> None:
-        """Armed + idle + still + drawing current = fighting.  Two reads -> release."""
+        """Diagnose idle load; preserve support below confirmed hard-current caps."""
+        from inplace_demos import MotionGuard
         cur = {j: abs(float(f.get("current_a") or 0.0)) for j, f in fb.items()}
         cur = {j: a for j, a in cur.items() if a < IMPLAUSIBLE_A}
         total = sum(cur.values())
@@ -275,26 +277,48 @@ class ServoWatch:
         speeds = [abs(float(f.get("speed_deg_s") or 0.0)) for f in fb.values()]
         still = bool(speeds) and max(speeds) < STRAIN_STILL_DPS
         armed = bool(self._is_armed()) if self._is_armed is not None else False
-        busy = bool(self._is_busy())
+        busy = bool(self._is_busy()) or (
+            bool(self._rl_active_fn()) if self._rl_active_fn is not None else False)
         strained = armed and not busy and still and (total > STRAIN_TOTAL_A or worst > STRAIN_SERVO_A)
-        self._strain = {"total_a": round(total, 3), "worst_a": round(worst, 3),
+        hard_key = ("total" if total > MotionGuard.TOTAL_CAP_A else
+                    worst_j if worst > MotionGuard.HARD_CAP_A else None)
+        if strained and hard_key is not None:
+            self._strain_hard_reads = (self._strain_hard_reads + 1
+                                       if hard_key == self._strain_hard_key else 1)
+        else:
+            self._strain_hard_reads = 0
+        self._strain_hard_key = hard_key
+        self._strain = {"hard_reads": self._strain_hard_reads,
+                        "hard_servo_a": MotionGuard.HARD_CAP_A,
+                        "hard_total_a": MotionGuard.TOTAL_CAP_A,
+                        "action": "confirming_hard_current" if self._strain_hard_reads else
+                                  "hold_diagnostic" if strained else "none",
+                        "total_a": round(total, 3), "worst_a": round(worst, 3),
                         "worst": self._label(worst_j) if worst_j is not None else None,
                         "still": still, "armed": armed, "busy": busy,
                         "reads": self._strain_reads, "released": self._strain_released}
         if not strained:
             self._strain_reads = 0
+            self._strain_reported = False
             if total < STRAIN_TOTAL_A * 0.5:
                 self._strain_released = False
             self._strain.update(reads=0, released=self._strain_released)
             return
         self._strain_reads += 1
         self._strain["reads"] = self._strain_reads
-        if self._strain_reads < STRAIN_READS or self._strain_released or self._on_strain is None:
-            return
-        self._strain_released = True
         reason = (f"static strain: {total:.2f} A total, worst {self._label(worst_j)} {worst:.2f} A "
                   f"while armed, idle and still for {self._strain_reads} reads")
-        self._emit("static_strain", reason + " — releasing", dict(self._strain), level="warn")
+        if self._strain_reads >= STRAIN_READS and not self._strain_reported:
+            self._strain_reported = True
+            self._emit("static_strain", reason + " — hold retained; inspect load and tracking evidence",
+                       dict(self._strain), level="warn")
+        if (self._strain_hard_reads < STRAIN_READS or self._strain_released
+                or self._on_strain is None):
+            return
+        self._strain_released = True
+        self._strain.update(released=True, action="confirmed_hard_current_release")
+        reason = "confirmed hard current: " + reason
+        self._emit("static_strain", reason + " — releasing", dict(self._strain), level="error")
         try:
             self._on_strain(reason, dict(self._strain))
         except Exception as e:

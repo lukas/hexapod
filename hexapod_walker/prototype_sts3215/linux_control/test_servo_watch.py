@@ -71,13 +71,14 @@ def _strain_watch(bus, *, armed=True, busy=False):
     return w, calls
 
 
-def test_static_strain_releases_after_two_still_reads_and_latches():
-    """2026-09-22: 18 servos at ~0.2 A each (3.6 A total), armed, idle, not moving = a fight."""
+def test_static_strain_hard_total_requires_three_reads_and_latches():
+    """Confirmed high static total remains actionable; ordinary hold does not."""
     bus = _StrainBus(); w, calls = _strain_watch(bus)
-    bus.current_a = 0.2
+    bus.current_a = 0.4
     w._tick(); assert calls == [] and w.state()["strain"]["reads"] == 1
+    w._tick(); assert calls == []
     w._tick(); assert len(calls) == 1
-    assert "3.60 A total" in calls[0][0]
+    assert "7.20 A total" in calls[0][0]
     w._tick(); assert len(calls) == 1, "latched: one release per strain episode"
     bus.current_a = 0.0
     w._tick(); assert w.state()["strain"]["released"] is False, "calm reading re-arms the watchdog"
@@ -101,9 +102,11 @@ def test_static_strain_single_hot_servo_and_corrupt_reading():
     fb[7]["current_a"] = 0.9                       # one servo fighting
     fb[3]["current_a"] = 106.5                     # the 0x4000 bit-flip: excluded, not summed
     bus.read_all_feedback = lambda: fb
-    w._tick(); w._tick()
-    assert len(calls) == 1 and "joint 7 0.90 A" in calls[0][0]
-    assert calls[0][1]["total_a"] == 0.9
+    for _ in range(5):
+        w._tick()
+    assert calls == []  # moderate current alone is not proof of a jam
+    assert w.state()["strain"]["total_a"] == 0.9
+    assert w.state()["strain"]["action"] == "hold_diagnostic"
 
 
 class _TorqueBus(_StrainBus):
@@ -153,3 +156,42 @@ def test_torque_lost_silent_when_unarmed_or_busy():
                                 is_armed=lambda: True, on_torque_lost=lambda r, i: calls.append(1))
     w2._emit = lambda *a, **k: None
     w2._tick(); assert calls == []
+
+
+def test_supported_standing_load_remains_held_and_visible():
+    bus = _StrainBus(); w, calls = _strain_watch(bus)
+    fb = {j: {"temp_c": 35, "current_a": 0.42 / 17, "speed_deg_s": 0.0} for j in range(18)}
+    fb[1]["current_a"] = 0.78
+    bus.read_all_feedback = lambda: fb
+    events = []
+    w._emit = lambda *args, **kwargs: events.append((args, kwargs))
+    for _ in range(20):
+        w._tick()
+    assert calls == []
+    assert w.state()["strain"]["action"] == "hold_diagnostic"
+    assert w.state()["strain"]["total_a"] == 1.2
+    assert w.state()["strain"]["worst_a"] == 0.78
+    assert len(events) == 1 and "hold retained" in events[0][0][1]
+
+
+def test_idle_hard_single_servo_still_trips_after_three_confirming_reads():
+    bus = _StrainBus(); w, calls = _strain_watch(bus)
+    fb = {j: {"temp_c": 35, "current_a": 0., "speed_deg_s": 0.} for j in range(18)}
+    bus.read_all_feedback = lambda: fb
+    fb[1]["current_a"] = 4.2
+    w._tick(); w._tick(); assert calls == []
+    fb[1]["current_a"] = 0.78
+    w._tick()  # ordinary supported load resets hard-current confirmation
+    fb[1]["current_a"] = 4.2
+    w._tick(); w._tick(); assert calls == []
+    w._tick(); assert len(calls) == 1
+    assert calls[0][1]["action"] == "confirmed_hard_current_release"
+
+
+def test_static_strain_does_not_preempt_active_rl_controller():
+    bus = _StrainBus(); bus.current_a = 0.8
+    w, calls = _strain_watch(bus)
+    w._rl_active_fn = lambda: True
+    for _ in range(4):
+        w._tick()
+    assert calls == [] and w.state()["strain"]["busy"]

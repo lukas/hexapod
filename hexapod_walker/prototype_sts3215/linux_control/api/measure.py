@@ -158,21 +158,25 @@ class MeasureApi:
         return agg
 
     def measure_walk(self, *, vx_mm: float = 30.0, vy_mm: float = 0.0,
-                     omega: float = 0.0, duration_s: float = 20.0) -> dict:
+                     omega: float = 0.0, duration_s: float = 20.0,
+                     entry: str | None = None) -> dict:
         """Scripted-gait measured run (tape distance / turn sign).
 
-        Drives the tripod gait (`J vx vy omega`) for duration_s while
-        logging telemetry, then stops to a planted stand (torque stays
-        on) and leaves a PENDING record — enter the tape reading via
-        measure_annotate. Same caps as tape_measure_walk.py. If the
-        robot is not already ARMED + STANDING the worker ACQUIRES the
-        stand first (08-11 directive: safe zero → step stand-up);
-        acquisition failure stops everything and the walk never runs.
-        MOTION: operator must be watching.
+        Requires explicit entry="armed_current_plant" and the existing J
+        readiness check. Never arms or acquires a stand. The drive loop owns
+        the velocity deadline and phase-aware settle; telemetry cannot extend
+        commanded motion. A pending tape record includes actual controller
+        timing separately from evidence collection time.
         """
         d = self.drive
         if d.dry_run or not d.bus:
             return {"ok": False, "error": "no bus"}
+        if entry != "armed_current_plant":
+            return {"ok": False, "error": "explicit entry=armed_current_plant required; prepare and verify the armed stance first"}
+        if not d.armed or d.mode not in ("idle", "stand"):
+            return {"ok": False, "error": "already armed stationary entry required; no automatic stand acquisition"}
+        if not all(math.isfinite(float(value)) for value in (vx_mm, vy_mm, omega, duration_s)):
+            return {"ok": False, "error": "walk commands and duration must be finite"}
         if self._demo_thread and self._demo_thread.is_alive():
             return {"ok": False, "error": "stop the running job first"}
         with self._lock:
@@ -198,7 +202,7 @@ class MeasureApi:
             self._demo_name = "measure_walk"
             self._demo_status = label
             self._demo_params = {"vx_mm": vx, "vy_mm": vy, "omega": om,
-                                 "duration_s": secs}
+                                 "duration_s": secs, "entry": entry}
             self._cal_result = None
             self._cal_progress = {"msg": label}
         self._set_activity("measure", label)
@@ -215,67 +219,40 @@ class MeasureApi:
                                        "commanded path ~|v|*0.15s "
                                        "shorter than |v|*T"),
             }
+            generation = None
             try:
                 self._bus_hot_begin()
-                # Acquire ARM + planted stand when missing (08-11):
-                # safe zero → validated step stand-up → stand hold.
-                need_stand = True
-                try:
-                    from feetech_bus import standing_pose_degrees
-                    w_st, _ = self._delta_vs_present(
-                        standing_pose_degrees())
-                    need_stand = w_st is None or w_st > 30.0
-                except Exception:
-                    need_stand = True
-                if need_stand or not d.armed:
-                    # A disarmed zero pose can fall within the loose
-                    # standing-pose distance gate even though its knees are
-                    # ~80 deg away from walk-ready.  Never replace physical
-                    # acquisition with `_enter_stand_hold()`, which only
-                    # updates controller state and torque limits.
-                    with self._lock:
-                        self._demo_status = (
-                            "acquiring stand before walk…")
-                    res_a = self._acquire_start("stand", gen=gen)
-                    if gen != self._demo_gen:
-                        return
-                    if not res_a.get("ok"):
-                        with self._lock:
-                            self._cal_result = {
-                                "ok": False,
-                                "error": (
-                                    "start pose not reached — "
-                                    + str(res_a.get("error")
-                                          or "aborted"))}
-                            self._demo_status = (
-                                self._cal_result["error"])
-                        return
-                    self._enter_stand_hold()
-                    time.sleep(0.5)
-                    with self._lock:
-                        self._demo_status = label
-                r = d.handle(f"J {vx:.1f} {vy:.1f} {om:.3f}")
-                if r != "J":
-                    with self._lock:
-                        self._cal_result = {"ok": False,
-                                            "error": f"J refused: {r}"}
-                        self._demo_status = f"refused: {r}"
-                    return
-                t0 = time.monotonic()
-                agg = self._meas_telemetry(stamp, secs)
-                walked = time.monotonic() - t0
-                d.handle("J 0 0 0")   # planted stand, torque stays on
-                time.sleep(1.0)
-                speed = _math.hypot(vx, vy)
+                if gen != self._demo_gen or self._demo_abort.is_set():
+                    raise RuntimeError("measurement canceled before walk admission")
+                admitted = d.start_timed_walk(vx_mm=vx, vy_mm=vy, omega=om,
+                                              duration_s=secs, entry=entry)
+                if not admitted.get("ok"):
+                    raise RuntimeError(admitted.get("error") or "timed walk refused")
+                generation = admitted["generation"]
+                settle_budget = admitted["settle_s"]
+                agg = self._meas_telemetry(stamp, secs + settle_budget + 1.,
+                    stop_early=lambda: d.timed_walk_state(generation)["finished_mono"] is not None)
+                rec.update(agg)
+                timing = d.timed_walk_state(generation)
+                if (not timing["settled"] or timing["stop_reason"] != "duration"
+                        or not agg["samples"] or agg["tilt_alert"] or self._demo_abort.is_set()):
+                    d.stop_timed_walk(generation, reason="measurement_incomplete")
+                    raise RuntimeError(f"timed walk incomplete: {timing}; telemetry={agg['stop_reason']}")
+                walked = timing["actual_command_s"]
+                rec["controller_timing"] = timing
+                speed = _math.hypot(timing["vx_mm_s"], timing["vy_mm_s"])
                 rec.update(
+                    vx_mm_s=timing["vx_mm_s"], vy_mm_s=timing["vy_mm_s"],
+                    omega_rad_s=timing["omega_rad_s"],
                     walked_s=round(walked, 2),
                     commanded_mm=round(speed * walked, 1),
                     commanded_rot_deg=round(
-                        _math.degrees(om * walked), 1),
+                        _math.degrees(timing["omega_rad_s"] * walked), 1),
                     stopped=("tilt_alert" if agg["tilt_alert"] else
                              "abort" if self._demo_abort.is_set()
                              else "duration"),
                     **agg)
+                rec.update(completed=True, telemetry_completed=agg["completed"])
                 if gen != self._demo_gen:
                     return
                 with self._lock:
@@ -288,11 +265,16 @@ class MeasureApi:
                         "tape and save in the Measure tab")
                     self._cal_progress = {"msg": self._demo_status}
             except Exception as e:
-                d.handle("J 0 0 0")
+                if generation is not None:
+                    d.stop_timed_walk(generation, reason="measurement_error")
+                    try:
+                        rec["controller_timing"] = d.timed_walk_state(generation)
+                    except RuntimeError:
+                        rec["controller_timing"] = {"generation": generation, "ownership_lost": True}
                 if gen != self._demo_gen:
                     return
                 with self._lock:
-                    self._cal_result = {"ok": False, "error": str(e)}
+                    self._cal_result = {"ok": False, "error": str(e), "record": rec}
                     self._demo_status = f"error: {e}"
             finally:
                 self._bus_hot_end()

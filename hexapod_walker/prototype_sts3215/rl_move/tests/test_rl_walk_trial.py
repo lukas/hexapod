@@ -863,10 +863,13 @@ def test_communication_failure_is_reported_without_failing_trial(tmp_path):
     assert "recorder unavailable" in str(trial.communication_capture["errors"])
 
 
+@pytest.mark.parametrize("recorded_end", [False, True])
 def test_communication_capture_reports_unflushed_marker_and_retains_source_references(
-        tmp_path, monkeypatch):
+        tmp_path, monkeypatch, recorded_end):
     trial = _communication_trial(tmp_path)
     trial.communication_capture["start"] = {"path": "/logs/current.jsonl"}
+    if recorded_end:
+        trial.communication_capture["markers"]["run_end"] = {"marker_id": "never-flushed"}
     state = {
         "ok": True, "active": False, "path": "/logs/current.jsonl",
         "paths": ["/logs/current.jsonl"], "flushed_marker": None,
@@ -1336,12 +1339,18 @@ def test_http_camera_rejects_conflicting_source_timestamps(tmp_path, monkeypatch
         recorder._read_frame()
 
 
-def test_communication_same_part_uses_both_exact_bounds_without_full_session_copy(tmp_path, monkeypatch):
+@pytest.mark.parametrize("recorded_end", [False, True])
+def test_communication_same_part_uses_both_exact_bounds_without_full_session_copy(tmp_path, monkeypatch, recorded_end):
     trial = _communication_trial(tmp_path)
     trial.communication_capture["markers"]["run_begin"] = {"marker_id": "begin+1"}
+    original_end = {"ok": True, "marker_id": "end/1"}
+    if recorded_end:
+        trial.communication_capture["markers"]["run_end"] = original_end
+    marks = []
     path = "/logs/current.jsonl"
     def request(url, body=None):
         if body:
+            marks.append(body)
             return {"ok": True, "marker_id": "end/1"}
         marker = "begin+1" if "begin%2B1" in url else "end/1"
         return {"paths": [path], "marker_ack": {"marker_id": marker, "path": path, "paths": [path]}}
@@ -1356,6 +1365,20 @@ def test_communication_same_part_uses_both_exact_bounds_without_full_session_cop
     assert trial.communication_capture["range"]["source_paths"] == [path]
     assert trial.communication_capture["downloads"][0]["bytes"] == len(b"bounded-source-evidence\n")
     assert trial.communication_capture["errors"] == []
+    assert len(marks) == (0 if recorded_end else 1)
+    if recorded_end:
+        assert trial.communication_capture["markers"]["run_end"] is original_end
+
+
+def test_invalid_recorded_end_is_not_replaced_with_later_marker(tmp_path):
+    trial = _communication_trial(tmp_path)
+    trial.communication_capture["markers"]["run_end"] = {}
+    trial.communication_capture["start"] = {"path": "/logs/original.jsonl"}
+    trial.request = lambda *_a, **_kw: pytest.fail("invalid recorded end must not be replaced")
+    trial.collect_communication_capture()
+    assert "run_end marker missing; source logs retained" in trial.communication_capture["errors"][0]
+    assert trial.communication_capture["start"]["path"] == "/logs/original.jsonl"
+    assert trial.communication_capture["artifacts"] == []
 
 
 def _observe_trial(tmp_path, monkeypatch, *, hold_s=0., terminal_at=1., fault_at=None,

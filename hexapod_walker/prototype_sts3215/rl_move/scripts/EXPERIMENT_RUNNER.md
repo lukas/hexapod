@@ -7,6 +7,24 @@ run from full telemetry. It contains identities, phase, last source timestamp,
 health, elapsed time, usage, budgets and logging errors. It is historical
 evidence, never authority to resume motion after a pause or restart.
 
+At the end, read `result.json` or `brief.md` first. These are projections of the
+existing `summary.json`, which retains the full results and importer contract.
+The compact result separates completed/failed/incomplete execution from the
+hardware outcome, links existing evidence, and reports elapsed time, sample and
+HTTP counts, measured response bytes, and up to three deterministic improvement
+recommendations. `stdout_bytes` counts event messages, excluding readiness and
+result-path markers. Missing observations and external model usage stay unknown.
+The recorded last observation is historical, not a fresh claim about the robot.
+
+Finalization stops the existing recording owner, collects communication evidence,
+closes files and publishes one final lifecycle event. Repeated finalization on
+the same runner does not repeat cleanup, review, counters or publication. A
+recorder cleanup error is retained without suppressing the other cleanup steps
+or replacing an earlier controller error. Finalization sends no motor commands.
+Review camera evidence for feet, body support and actual task outcome before
+the explicit support/release handoff; a completed runner does not establish a
+safe torque release. No unattended release or physical retry is introduced.
+
 Campaign authorization comes from the current operator instructions. A saved
 checkpoint or this implementation guide does not grant motion admission.
 
@@ -70,6 +88,9 @@ The local Labbook observer consumes `/Users/lukas/.hexapod/labbook-outbox`; that
 directory can be supplied as the outbox for an authorized runner. Lifecycle
 records link to existing local checkpoint/review/audit files.
 These are local evidence paths, not cloud-hosted or playable media assets.
+Final events also link the compact result, brief and full summary when written.
+The compact result distinguishes a local outbox publication from confirmed
+Labbook delivery; it never claims the independent ingester has delivered it.
 
 For a bounded close/overhead recording around a supervised recovery, use
 `uv run python -m rl_move.scripts.record_existing_views --output NEW_DIRECTORY
@@ -95,9 +116,26 @@ default review budgets (6 decisions, 8 summaries, 64 KiB responses and 48,000
 context tokens) are diagnostic counters; they do not terminate safety sampling
 or control. External model usage comes from measured execution metadata. Zero
 runner decision calls does not mean the surrounding chat used no model.
-High-rate drive samples remain in `events.csv`; stdout emits bounded transition
-messages, not one full telemetry dump per poll. `stdout_bytes` and suppressed
-sample-summary counts make that reduction inspectable without deleting evidence.
+All event details remain in `events.csv`; default stdout emits short lifecycle
+and error messages plus a final result path. `--verbose` restores detailed event
+transitions, while high-rate drive samples remain file-only. `stdout_bytes` and
+suppressed summary counts make the reduction inspectable without deleting evidence.
+
+For measured external usage, mark an explicit log window once, then collect its
+appended usage counters after the run (the receipt tool is supplied alongside
+this runner):
+
+```sh
+uv run python -m rl_move.scripts.record_experiment_usage mark /absolute/rollout.jsonl --run-id WINDOW --output /absolute/window-start.json
+uv run python -m rl_move.scripts.record_experiment_usage collect /absolute/window-start.json --output /absolute/usage-receipt.json
+```
+
+Collection reads appended bytes only and exports counters, not chat content.
+The immutable baseline can be recollected idempotently. Its scope is one log,
+not an entire multi-agent campaign; dollar cost remains unknown. Pass
+`--usage-receipt /absolute/usage-receipt.json` to link that receipt in the compact
+result. The link may name a later collection; its availability at finalization
+is recorded explicitly, and no unobserved usage total is inferred from it.
 
 ## Offline improvement loop
 

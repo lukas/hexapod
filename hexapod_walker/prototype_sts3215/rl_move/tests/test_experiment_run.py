@@ -6,6 +6,7 @@ import csv
 import io
 import json
 import sys
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -88,7 +89,11 @@ def test_assess_cli_failure_never_stops_worker_or_mutates_communication_recorder
     assert checkpoint["efficiency_review"] == "efficiency_review.json"
     lifecycle = [json.loads(path.read_text()) for path in (tmp_path / "outbox").glob("*.json")]
     finished = next(event for event in lifecycle if event["title"] == "run_finished")
-    assert len(finished["evidence"]) == 3  # actual CLI finalization follows offline review
+    assert len(finished["evidence"]) == 6  # final event includes compact/full artifacts
+    result = json.loads(next(tmp_path.rglob("result.json")).read_text())
+    assert result["execution"]["status"] == "failed"
+    assert result["hardware"]["success"] is None
+    assert result["labbook"]["status"] == "queued_locally"
 
 
 def test_assessment_camera_failure_records_gap_without_stopping_support():
@@ -182,8 +187,14 @@ def test_live_stdout_dedup_keeps_full_recorded_evidence_and_bounded_transitions(
     assert capsys.readouterr().out == ""
     assert detail in trial.events_file.getvalue()
     trial.event("transition", detail)
+    assert capsys.readouterr().out == ""
+    assert trial.journal.usage["suppressed_event_summaries"] == 1
+    trial.event("job_terminal", detail)
     output = capsys.readouterr().out
-    assert len(output) < 1100 and "full detail: events.csv" in output
+    assert len(output) < 300 and "full detail: events.csv" in output
+    trial.args = SimpleNamespace(verbose=True)
+    trial.event("transition", detail)
+    assert "full detail: events.csv" in capsys.readouterr().out
     assert trial.journal.usage["suppressed_live_summaries"] == 1
 
 
@@ -369,3 +380,81 @@ def test_usage_zero_is_scoped_to_reviewer_and_external_campaign_remains_unknown(
     assert report["campaign_model_calls"] is None
     assert report["usage_per_run"]["r1"]["decision_calls"] == 7
     assert report["usage_per_run"]["r1"]["context_tokens"] == 42000
+
+
+@pytest.mark.parametrize("ok,error,status", [(True, None, "completed"),
+    (False, "controller timeout", "failed"), (False, None, "incomplete")])
+def test_compact_final_result_preserves_unknowns_and_finalizes_once(tmp_path, ok, error, status):
+    journal = journal_module.RunJournal(tmp_path, run_id="one-run", outbox=tmp_path / "outbox")
+    summary = {"execution": {"ok": ok}, "error": error, "results": []}
+    receipt = tmp_path / "later-usage.json"
+    first = journal.finalize(summary, phase="walk", usage_receipt=receipt)
+    saved = (tmp_path / "result.json").read_bytes()
+    assert journal.finalize(summary, phase="walk", usage_receipt=receipt) is first
+    assert (tmp_path / "result.json").read_bytes() == saved
+    assert len(saved) < 8192
+    assert journal.usage["summary_calls"] == journal.usage["lifecycle_events"] == 1
+    assert len(list((tmp_path / "outbox").glob("*.json"))) == 1
+    assert first["execution"]["status"] == status
+    assert first["hardware"] == {"status": "evidence_incomplete", "success": None,
+        "support_verified": None, "torque_release_authorized": False,
+        "last_observation_at": None, "last_observation_healthy": None,
+        "current_state": "unknown; saved observations are historical"}
+    assert first["model_usage"]["campaign_model_calls"] is None
+    assert first["model_usage"]["campaign_tokens"] is None
+    assert first["model_usage"]["campaign_cost"] is None
+    assert first["model_usage"]["receipt"] == str(receipt)
+    assert first["model_usage"]["receipt_available_at_finalization"] is False
+    assert (tmp_path / "brief.md").is_file()
+    assert all(Path(path).is_file() for path in first["evidence"])
+    assert first["labbook"]["status"] == "queued_locally"
+
+
+@pytest.mark.parametrize("assessment", ["fault_observed", "evidence_incomplete"])
+def test_completed_assessment_does_not_hide_hardware_fault_or_missing_evidence(tmp_path, assessment):
+    journal = journal_module.RunJournal(tmp_path, run_id="assessment")
+    journal.observation({}, {"t_unix": 1000., "healthy": True})
+    result = journal.finalize({"execution": {"ok": True}, "error": None,
+        "results": [{"assessment": {"status": assessment}}]}, phase="assess")
+    assert result["execution"]["ok"]
+    assert result["hardware"]["status"] == assessment
+    assert result["hardware"]["success"] is None
+
+
+def test_cleanup_failure_still_collects_and_closes_once_without_commands(tmp_path, monkeypatch):
+    calls = []
+    trial = runner.Trial.__new__(runner.Trial)
+    trial.args = SimpleNamespace(job="walk", phases=["forward"], speed_m_s=.08,
+        duration_s=3., course_segment_s=2., joystick_response=False)
+    trial.output_dir, trial.phase, trial.completed, trial.results = tmp_path, "walk", True, []
+    trial.journal = journal_module.RunJournal(tmp_path, run_id="cleanup")
+    def stop():
+        calls.append("stop recorder")
+        raise OSError("camera writer failed")
+    trial.recorder = SimpleNamespace(stop=stop)
+    trial.collect_communication_capture = lambda: calls.append("collect")
+    trial.close = lambda: calls.append("close")
+    trial.request = lambda *_: pytest.fail("finalization must not control hardware")
+    result = trial.finalize(error="original controller error")
+    assert trial.finalize() is result
+    assert calls == ["stop recorder", "collect", "close"]
+    assert result["execution"]["error"] == "original controller error"
+    assert any("camera writer failed" in item for item in result["logging_errors"])
+    assert (tmp_path / "summary.json").is_file()
+
+
+def test_failed_labbook_publication_is_visible_and_not_retried_by_finalization(tmp_path, monkeypatch):
+    journal = journal_module.RunJournal(tmp_path, run_id="disk", outbox=tmp_path / "outbox")
+    original = journal_module.atomic_json
+    attempts = []
+    def write(path, value):
+        if path.parent == journal.outbox:
+            attempts.append(path)
+            raise OSError("outbox unavailable")
+        original(path, value)
+    monkeypatch.setattr(journal_module, "atomic_json", write)
+    result = journal.finalize({"execution": {"ok": True}, "error": None}, phase="done")
+    journal.finalize({"execution": {"ok": True}}, phase="done")
+    assert len(attempts) == 1
+    assert result["labbook"]["status"] == "publication_unverified"
+    assert result["logging_errors"] == ["OSError: outbox unavailable"]

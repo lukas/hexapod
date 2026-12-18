@@ -338,6 +338,18 @@ class StandupApi:
                 return result
             live = _live_robot_ids(d.bus)
             tracker = CurrentPeakTracker()
+
+            def sample_feedback() -> None:
+                # MCU health reads do not refresh the position/IMU
+                # snapshot. This worker owns the bus during demo mode,
+                # so acquire that source alongside its existing sparse
+                # sweep. Busy HTTP observers only consume this cache;
+                # failed reads must leave its original timestamp intact.
+                read_snapshot = getattr(d.bus, "read_snapshot", None)
+                if callable(read_snapshot):
+                    read_snapshot()
+                tracker.sample(d.bus, live)
+
             # Worker-local copy: the down path drops the wide frame
             # (kf_path = kf_path[1:]); assigning to the closure name
             # `frames` would make it worker-local and blow up every
@@ -397,17 +409,6 @@ class StandupApi:
                 def stall_trip() -> bool:
                     return guard.check()
 
-                def sample_feedback() -> None:
-                    # MCU health reads do not refresh the position/IMU
-                    # snapshot. This worker owns the bus during demo mode,
-                    # so acquire that source alongside its existing sparse
-                    # sweep. Busy HTTP observers only consume this cache;
-                    # failed reads must leave its original timestamp intact.
-                    read_snapshot = getattr(d.bus, "read_snapshot", None)
-                    if callable(read_snapshot):
-                        read_snapshot()
-                    tracker.sample(d.bus, live)
-
                 def _replant(target_q: list[float]) -> bool:
                     """Re-seat all six feet at target_q, one tripod
                     at a time. Loaded feet cannot slide sideways
@@ -427,9 +428,11 @@ class StandupApi:
                         _write_pose(d.bus, q_lift, live,
                                     speed=400, acc=50)
                         time.sleep(0.4)
+                        sample_feedback()
                         _write_pose(d.bus, target_q, live,
                                     speed=300, acc=40)
                         time.sleep(0.45)
+                        sample_feedback()
                     return True
 
                 # PURSUE — stream the interpolated keyframe path at
@@ -690,6 +693,7 @@ class StandupApi:
                     # each joint the rest of the way; converge to
                     # 1.2 deg, not 2.5.
                     st0 = time.monotonic()
+                    sample_feedback()
                     _write_pose(d.bus, qs[-1], live,
                                 speed=900, acc=80)
                     deadline = st0 + 1.2
@@ -701,12 +705,15 @@ class StandupApi:
                             worst, _ = (self.drive
                                         ._max_delta_vs_present(
                                             qs[-1]))
+                        # Position-only arrival reads do not advance health.
+                        sample_feedback()
                         if worst < 2.5:
                             break
                         time.sleep(0.1)
                     with self.drive._lock:
                         worst, _ = (self.drive
                                     ._max_delta_vs_present(qs[-1]))
+                    sample_feedback()
                     if (replant and verb == "stand-up" and worst > 1.5
                             and not aborted
                             and not self._demo_abort.is_set()):
@@ -729,6 +736,7 @@ class StandupApi:
                         # seconds (measured 08-11: leg 5 knee +13 deg
                         # ~10 s after a clean 1.9 deg settle). The
                         # legacy glide always held at τ1000.
+                        sample_feedback()
                         _set_torque_limit(d.bus, live, 1000)
                         _write_pose(d.bus, qs[-1], live,
                                     speed=300, acc=40)
@@ -794,21 +802,36 @@ class StandupApi:
                     result.update(ok=False, error=str(e))
                     self._cal_result = result
             finally:
-                self._bus_hot_end()
-                if gen != self._demo_gen:
-                    return
-                if not continue_held or continued_stream_started:
-                    try:
-                        _set_torque_limit(d.bus, live, 1000)
-                    except Exception:
-                        pass
-                with d._lock:
-                    if d.mode == "demo":
-                        d.mode = "idle"
-                with self._lock:
-                    st = self._demo_status
-                self._set_activity(
-                    "armed" if d.armed else "limp", st or "standup done")
+                try:
+                    if gen != self._demo_gen:
+                        return
+                    if not continue_held or continued_stream_started:
+                        try:
+                            # Retain the restore retry: the helper suppresses
+                            # individual write failures, so it is not proven
+                            # redundant. Keep ownership through the last read.
+                            _set_torque_limit(d.bus, live, 1000)
+                        except Exception:
+                            pass
+                        try:
+                            sample_feedback()
+                        except Exception as error:
+                            # Keep the existing hold; a failed final read
+                            # must not inherit the earlier successful result.
+                            result.update(ok=False, error=f"final feedback: {error}")
+                            with self._lock:
+                                self._cal_result = result
+                                self._demo_status = result["error"]
+                                self._cal_progress = {"msg": self._demo_status}
+                    with d._lock:
+                        if d.mode == "demo":
+                            d.mode = "idle"
+                    with self._lock:
+                        st = self._demo_status
+                    self._set_activity(
+                        "armed" if d.armed else "limp", st or "standup done")
+                finally:
+                    self._bus_hot_end()
             return result
 
         if sync_gen is not None:

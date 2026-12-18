@@ -192,6 +192,8 @@ class _FakeStepBus(_FakeBus):
 def test_persistent_drive_uses_combined_snapshot_every_policy_tick(
         monkeypatch, persistent_missing, stale_duplicates):
     clock = [10.0]
+    cpu_ticks = iter(range(1000))
+    monkeypatch.setattr(rl_policy.time, "thread_time", lambda: next(cpu_ticks) * .004)
     monkeypatch.setattr(rl_policy.time, "monotonic", lambda: clock[0])
     monkeypatch.setattr(rl_policy.time, "sleep",
                         lambda dt: clock.__setitem__(0, clock[0] + dt))
@@ -233,7 +235,8 @@ def test_persistent_drive_uses_combined_snapshot_every_policy_tick(
         "joint_contract": rl_policy.JOINT_CONTRACT,
         "walk_speed_min_m_s": 0.08, "walk_speed_max_m_s": 0.08,
     }, action_decoder=JointActionDecoder.from_contract(joint_action_decoder_from_cfg({})),
-       act=lambda _obs: np.zeros(18), reset=lambda: None)
+       act=lambda _obs: np.zeros(18), reset=lambda: None,
+       last_actor_wall_s=.003, last_actor_thread_cpu_s=.002)
     monkeypatch.setattr(rl_policy, "load_config", lambda _path: cfg)
     monkeypatch.setattr(rl_policy, "NumpyPolicy", lambda _path: policy)
     monkeypatch.setattr(rl_policy, "preflight", lambda *_a, **_kw: (
@@ -303,6 +306,10 @@ def test_persistent_drive_uses_combined_snapshot_every_policy_tick(
             np.repeat(bus.targets[0][None, :], 3, axis=0))
     assert all(kw["bus_write_due"] for _, kw in active)
     assert result["max_stale_stream_ticks"] == 2
+    assert result["timing"]["mean_actor_thread_cpu_ms"] == 2.
+    assert result["timing"]["mean_wrapper_thread_cpu_ms"] == 2.
+    assert result["timing"]["max_actor_wall_ms"] == 3.
+    assert result["timing"]["cpu_clock"] == "thread_time"
     if stale_duplicates == 2:
         assert result["stale_stream_samples"] == 2
         assert result["stale_stream_ticks"] == 0
@@ -1984,6 +1991,7 @@ def _run_direct_pending_policy_harness(monkeypatch, snapshots, *,
     }
 
     class _RecordingPolicy:
+        last_actor_wall_s = last_actor_thread_cpu_s = 0.0
         action_decoder = JointActionDecoder.from_contract(joint_action_decoder_from_cfg({}))
         meta = {
             "name": "direct-pending-test",

@@ -1101,7 +1101,7 @@ class _TrialClock:
         self.now += duration
 
 
-def _drive_trial(monkeypatch, response_at):
+def _drive_trial(monkeypatch, response_at, *, startup_response_at=None):
     clock = _TrialClock()
     monkeypatch.setattr(walk_trial.time, "monotonic", clock.monotonic)
     monkeypatch.setattr(walk_trial.time, "time", clock.time)
@@ -1113,6 +1113,8 @@ def _drive_trial(monkeypatch, response_at):
     def request(path, body):
         requests.append((path, dict(body), clock.now))
         if path == "/api/rl/drive/cmd":
+            if body["vx"] == body["vy"] == 0.:
+                return (startup_response_at or _drive_waiting)(clock.now)
             return response_at(clock.now)
         return {"ok": True}
     trial.request = request
@@ -1141,6 +1143,78 @@ def _drive_live(t, *, arming=False, vx=0.08, stopping=None):
     }}
 
 
+def _drive_waiting(t):
+    return {"ok": True, "active": True, "live": {
+        "t_s": round(t, 1), "model": "waiting", "walk_arming": False,
+        "waiting_for_drive_command": True, "walk_has_engaged": False,
+        "learned_policy_active": False, "stopping": None,
+        "vx_cmd": 0., "vy_cmd": 0., "wz_cmd": 0.,
+    }}
+
+
+def test_drive_warmup_replies_stay_neutral_until_explicit_ready(monkeypatch):
+    startup_calls = 0
+    ready_at = None
+    def startup(t):
+        nonlocal startup_calls, ready_at
+        startup_calls += 1
+        if startup_calls <= 2:
+            clock.sleep(1.15)  # Heavy initial load delayed the observed replies.
+            return {"ok": True, "active": True, "live": {}}
+        ready_at = clock.now
+        return _drive_waiting(clock.now)
+    trial, clock, requests, events = _drive_trial(
+        monkeypatch, lambda t: _drive_live(t, vx=-.08), startup_response_at=startup)
+
+    trial.drive_leg("backward")
+
+    commands = [(body, stamp) for path, body, stamp in requests if path.endswith("/cmd")]
+    assert [body["vx"] for body, _ in commands[:4]] == [0., 0., 0., -.08]
+    assert commands[3][1] == pytest.approx(ready_at + .05)
+    assert all(body["vx"] == -.08 for body, _ in commands[3:])
+    owner = requests[0][1]["command_owner"]
+    assert all(body["command_owner"] == owner and body["vy"] == body["wz"] == body["dh"] == 0.
+               for body, _ in commands)
+    assert requests[0][1]["active_duration_s"] == 3.
+    assert requests[-1][0] == "/api/rl/drive/stop"
+    assert trial.results[0]["actual_engaged_duration_s"] == 3.
+    assert sum(name == "drive_ready_for_command" for name, _ in events) == 1
+
+
+@pytest.mark.parametrize("live", [
+    {}, {"waiting_for_drive_command": True},
+    {"waiting_for_drive_command": True, "model": "hold", "walk_arming": False},
+    {"waiting_for_drive_command": True, "model": "waiting", "walk_arming": True},
+    {"waiting_for_drive_command": False, "model": "waiting", "walk_arming": False},
+])
+def test_drive_readiness_timeout_never_sends_translation_and_still_stops(monkeypatch, live):
+    trial, clock, requests, events = _drive_trial(
+        monkeypatch, lambda t: pytest.fail("translation before readiness"),
+        startup_response_at=lambda t: {"ok": True, "active": True, "live": live})
+    with pytest.raises(RuntimeError, match="engage within 8 seconds"):
+        trial.drive_leg("forward")
+    assert 8. <= clock.now <= 8.051
+    commands = [body for path, body, _ in requests if path.endswith("/cmd")]
+    assert commands and all(body["vx"] == body["vy"] == body["wz"] == body["dh"] == 0.
+                            for body in commands)
+    assert requests[-1][0] == "/api/rl/drive/stop"
+    assert not any(name == "drive_walk_activated" for name, _ in events)
+
+
+def test_drive_ready_reply_after_startup_budget_cannot_release_translation(monkeypatch):
+    def late_ready(t):
+        clock.sleep(8.01)
+        return _drive_waiting(clock.now)
+    trial, clock, requests, _ = _drive_trial(
+        monkeypatch, lambda t: pytest.fail("late readiness must not move"),
+        startup_response_at=late_ready)
+    with pytest.raises(RuntimeError, match="engage within 8 seconds"):
+        trial.drive_leg("forward")
+    commands = [body for path, body, _ in requests if path.endswith("/cmd")]
+    assert len(commands) == 1 and commands[0]["vx"] == commands[0]["vy"] == 0.
+    assert requests[-1][0] == "/api/rl/drive/stop"
+
+
 def test_drive_duration_starts_after_confirmed_walk_and_excludes_initialization(monkeypatch):
     trial, clock, requests, events = _drive_trial(
         monkeypatch, lambda t: _drive_live(t, arming=t < 2.7))
@@ -1157,7 +1231,8 @@ def test_drive_duration_starts_after_confirmed_walk_and_excludes_initialization(
     assert len(owner) == 32
     commands = [body for path, body, _ in requests if path.endswith("/cmd")]
     assert commands and all(body["command_owner"] == owner for body in commands)
-    assert all(body["vx"] == 0.08 and body["wz"] == 0.0 for body in commands)
+    assert commands[0]["vx"] == 0.
+    assert all(body["vx"] == 0.08 and body["wz"] == 0.0 for body in commands[1:])
     assert requests[-1][0].endswith("/stop")
     assert "command_owner" not in requests[-1][1]
 
@@ -1280,7 +1355,7 @@ def test_delayed_drive_reply_is_checked_for_current_progress(monkeypatch, advanc
         calls += 1
         if calls == 2:
             clock.sleep(.7)  # Longer than the unchanged 0.6 s progress limit.
-        return _drive_live(clock.now if advancing else 0.)
+        return _drive_live(clock.now if advancing else .1)
     trial, clock, requests, events = _drive_trial(monkeypatch, response)
 
     if advancing:
@@ -1291,7 +1366,7 @@ def test_delayed_drive_reply_is_checked_for_current_progress(monkeypatch, advanc
     else:
         with pytest.raises(RuntimeError, match="drive live progress stopped advancing"):
             trial.drive_leg("forward")
-        assert clock.now == pytest.approx(.75)
+        assert clock.now == pytest.approx(.8)
         assert calls == 2
     assert requests[0][1]["active_duration_s"] == 3.
     assert requests[-1][0] == "/api/rl/drive/stop"
@@ -1344,7 +1419,8 @@ def test_active_drive_reuses_command_live_without_extra_feedback(monkeypatch, co
     commands = [row for row in requests if row[0].endswith("/cmd")]
     live_events = [detail for name, detail in events if name == "drive_live"]
     assert len(camera_checks) == len(commands) == len(live_events)
-    assert live_events == [_drive_live(stamp)["live"] for _, _, stamp in commands]
+    assert live_events == [(_drive_waiting(stamp) if body["vx"] == body["vy"] == 0.
+                           else _drive_live(stamp))["live"] for _, body, stamp in commands]
     assert health_checks == [{"require_armed": True}]
     assert all(path != "/api/feedback" for path, _, _ in requests)
     if course:

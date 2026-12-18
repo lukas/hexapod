@@ -569,7 +569,8 @@ def _course_trial(monkeypatch, live_times: list[float | None]):
     return trial, calls
 
 
-def test_direction_course_uses_active_time_delta_for_each_segment(monkeypatch):
+@pytest.mark.parametrize("completed_stop", [False, True])
+def test_direction_course_uses_active_time_delta_for_each_segment(monkeypatch, completed_stop):
     trial, calls = _course_trial(
         monkeypatch,
         [
@@ -579,6 +580,14 @@ def test_direction_course_uses_active_time_delta_for_each_segment(monkeypatch):
             3.0, 3.5, 4.0,
         ],
     )
+    if completed_stop:
+        request = trial.request
+        def completed_request(path, body=None):
+            reply = request(path, body)
+            return ({"ok": True, "active": False, "result": {"ok": True}}
+                    if path.endswith("/stop") else reply)
+        trial.request = completed_request
+        trial.wait_job = lambda *_: pytest.fail("completed stop needs no polling")
 
     trial.direction_course()
 
@@ -592,16 +601,21 @@ def test_direction_course_uses_active_time_delta_for_each_segment(monkeypatch):
     ]
 
 
+@pytest.mark.parametrize("completed_stop", [False, True])
+@pytest.mark.parametrize("start_phase,start_index", [(None, 0), ("reverse", 2)])
 def test_joystick_response_keeps_one_session_and_records_neutral_hold(
-        tmp_path, monkeypatch):
+        tmp_path, monkeypatch, completed_stop, start_phase, start_index):
     trial = walk_trial.Trial.__new__(walk_trial.Trial)
     trial.output_dir = tmp_path
-    trial.args = SimpleNamespace(joystick_start_phase=None)
+    trial.args = SimpleNamespace(joystick_start_phase=start_phase)
     trial.started = 100.0
     trial.results = []
     trial.recorder = SimpleNamespace(assert_live=lambda: None)
     trial.event = lambda *_args, **_kwargs: None
-    trial.wait_job = lambda *_args, **_kwargs: {"ok": True}
+    def wait_job(*_):
+        assert not completed_stop, "completed stop needs no polling"
+        return {"ok": True}
+    trial.wait_job = wait_job
     trial.pull_policy_logs = lambda *_args, **_kwargs: []
     trial.snapshot = lambda *_args, **_kwargs: None
     trial.three_fresh_health_samples = lambda **_kwargs: []
@@ -613,6 +627,8 @@ def test_joystick_response_keeps_one_session_and_records_neutral_hold(
     def request(path, body=None):
         nonlocal session_t
         calls.append((path, body))
+        if path == "/api/rl/drive/stop" and completed_stop:
+            return {"ok": True, "active": False, "result": {"ok": True}}
         if path in ("/api/rl/drive/start", "/api/rl/drive/stop"):
             return {"ok": True}
         if path == "/api/rl/drive/cmd":
@@ -639,7 +655,7 @@ def test_joystick_response_keeps_one_session_and_records_neutral_hold(
     assert [path for path, _ in calls].count("/api/rl/drive/start") == 1
     assert [path for path, _ in calls].count("/api/rl/drive/stop") == 1
     assert [item["name"] for item in trial.results[0]["segments"]] == [
-        item[0] for item in walk_trial.JOYSTICK_RESPONSE_SEQUENCE
+        item[0] for item in walk_trial.JOYSTICK_RESPONSE_SEQUENCE[start_index:]
     ]
     neutral = [
         item for item in trial.results[0]["segments"]
@@ -650,56 +666,6 @@ def test_joystick_response_keeps_one_session_and_records_neutral_hold(
     with (tmp_path / "joystick_commands.csv").open(newline="") as stream:
         rows = list(csv.DictReader(stream))
     assert {row["model"] for row in rows} == {"walk", "hold"}
-
-
-def test_joystick_response_can_resume_at_exact_saved_phase(tmp_path, monkeypatch):
-    trial = walk_trial.Trial.__new__(walk_trial.Trial)
-    trial.output_dir = tmp_path
-    trial.args = SimpleNamespace(joystick_start_phase="reverse")
-    trial.started = 100.0
-    trial.results = []
-    trial.recorder = SimpleNamespace(assert_live=lambda: None)
-    trial.event = lambda *_args, **_kwargs: None
-    trial.wait_job = lambda *_args, **_kwargs: {"ok": True}
-    trial.pull_policy_logs = lambda *_args, **_kwargs: []
-    trial.snapshot = lambda *_args, **_kwargs: None
-    trial.three_fresh_health_samples = lambda **_kwargs: []
-
-    clock = _Clock()
-    session_t = 0.0
-    calls: list[tuple[str, dict | None]] = []
-
-    def request(path, body=None):
-        nonlocal session_t
-        calls.append((path, body))
-        if path in ("/api/rl/drive/start", "/api/rl/drive/stop"):
-            return {"ok": True}
-        if path == "/api/rl/drive/cmd":
-            session_t += 1.0
-            zero = all(float(body[key]) == 0.0 for key in ("vx", "vy", "wz"))
-            return {
-                "ok": True,
-                "live": {
-                    "t_s": session_t,
-                    "model": "hold" if zero else "walk",
-                    "vx_ref": body["vx"], "vy_ref": body["vy"],
-                    "wz_ref": body["wz"],
-                },
-            }
-        raise AssertionError(path)
-
-    trial.request = request
-    monkeypatch.setattr(walk_trial.time, "monotonic", clock.monotonic)
-    monkeypatch.setattr(walk_trial.time, "sleep", clock.sleep)
-    monkeypatch.setattr(walk_trial.time, "time", clock.monotonic)
-
-    trial.joystick_response()
-
-    assert [item["name"] for item in trial.results[0]["segments"]] == [
-        item[0] for item in walk_trial.JOYSTICK_RESPONSE_SEQUENCE[2:]
-    ]
-    assert [path for path, _ in calls].count("/api/rl/drive/start") == 1
-    assert [path for path, _ in calls].count("/api/rl/drive/stop") == 1
 
 
 def test_failure_summary_needs_no_policy_endpoint(tmp_path):
@@ -1153,6 +1119,38 @@ def test_course_camera_must_remain_live_before_another_command(monkeypatch):
     assert len([r for r in requests if r[0].endswith("/cmd")]) == 1
     assert requests[-1][0].endswith("/stop")
 
+
+
+@pytest.mark.parametrize("succeeded", [False, True])
+def test_drive_stop_receipt_preserves_success_or_failure_without_polling(succeeded):
+    trial = walk_trial.Trial.__new__(walk_trial.Trial)
+    trial.wait_job = lambda *_: pytest.fail("completed stop needs no polling")
+    result = {"ok": succeeded, "ended": "stopped" if succeeded else "overcurrent"}
+    assert trial.drive_stop_result(
+        {"ok": True, "active": False, "result": result}, "drive", 20.0) is result
+
+
+@pytest.mark.parametrize("stop", [
+    None, {}, {"ok": True},
+    {"ok": True, "active": True, "result": {"ok": True}},
+    {"ok": True, "active": None, "result": {"ok": True}},
+    {"ok": True, "result": {"ok": True}},
+    {"ok": False, "active": False, "result": {"ok": True}},
+    {"ok": True, "active": False, "result": None},
+    {"ok": True, "active": False, "result": []},
+    {"ok": True, "active": False, "result": {}},
+    {"ok": True, "active": False, "result": {"ok": "true"}},
+])
+def test_unconfirmed_drive_stop_still_waits_for_terminal_result(stop):
+    trial = walk_trial.Trial.__new__(walk_trial.Trial)
+    waits = []
+    result = {"ok": True}
+    def wait_job(label, timeout_s):
+        waits.append((label, timeout_s))
+        return result
+    trial.wait_job = wait_job
+    assert trial.drive_stop_result(stop, "course", 20.0) is result
+    assert waits == [("course", 20.0)]
 
 
 def test_early_terminal_result_and_logs_preserved_before_original_error(monkeypatch):

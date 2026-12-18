@@ -129,6 +129,19 @@ def test_empty_lifecycle_detail_still_has_valid_summary(tmp_path):
     assert json.loads(next((tmp_path / "outbox").glob("*.json")).read_text())["summary"]
 
 
+def test_local_lifecycle_checkpoints_without_preparing_an_outbox_event(tmp_path, monkeypatch):
+    journal = journal_module.RunJournal(tmp_path, run_id="run")
+    monkeypatch.setattr(journal_module, "utc_stamp",
+                        lambda *_: pytest.fail("no event timestamp without an outbox"))
+    journal.lifecycle("job_terminal", occurred_unix_s=1000., phase="walk",
+                      status="completed", summary="ended", policy_id="actual-policy")
+    checkpoint = json.loads((tmp_path / "checkpoint.json").read_text())
+    assert checkpoint["sequence"] == checkpoint["usage"]["lifecycle_events"] == 1
+    assert checkpoint["phase"] == "walk" and checkpoint["status"] == "completed"
+    assert checkpoint["policy_id"] == "actual-policy"
+    assert [path.name for path in tmp_path.iterdir()] == ["checkpoint.json"]
+
+
 def test_lifecycle_links_only_existing_local_evidence_and_final_review_artifacts(tmp_path):
     journal = journal_module.RunJournal(tmp_path, run_id="run", outbox=tmp_path / "outbox")
     journal.lifecycle("run_started", occurred_unix_s=1000., phase="walk", status="incomplete", summary="started")

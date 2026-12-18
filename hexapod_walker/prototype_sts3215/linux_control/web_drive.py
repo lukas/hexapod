@@ -534,9 +534,19 @@ class Handler(BaseHTTPRequestHandler):
             self._json(200, BENCH.rl_policies() if BENCH
                        else {"ok": False, "error": "no bench"})
         elif path.startswith("/api/rl/policies/"):
-            # Export one policy JSON (push it to another robot / sim).
+            # Full export remains the default; contract checks need no weights.
             name = Path(path[len("/api/rl/policies/"):]).name
-            text = BENCH.get_rl_policy(name) if BENCH else None
+            query = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
+            metadata_only = query.get("metadata_only", ["0"])
+            if metadata_only not in (["0"], ["1"]):
+                self._json(400, {"ok": False, "error": "metadata_only must be 0 or 1"})
+                return
+            try:
+                text = (BENCH.get_rl_policy(name, metadata_only=metadata_only == ["1"])
+                        if BENCH else None)
+            except ValueError as exc:
+                self._json(400, {"ok": False, "error": str(exc)})
+                return
             if text is None:
                 self._json(404, {"ok": False,
                                  "error": f"no policy {name!r}"})

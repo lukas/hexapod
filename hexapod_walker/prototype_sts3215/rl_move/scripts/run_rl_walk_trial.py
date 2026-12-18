@@ -155,9 +155,17 @@ def selected_walk_metadata(request) -> tuple[str | None, dict | None]:
             or (role["file"] is not None and not isinstance(role["file"], str))):
         raise ValueError("cannot resolve selected walk role")
     name = role["file"]
-    if name and name != "walk":
-        payload = request("/api/rl/policies/" + urllib.parse.quote(str(name), safe=""))
-        meta = payload.get("meta") if isinstance(payload, dict) else None
+    if name == "walk":
+        raise ValueError("selected walk role uses the hold-only 'walk' alias")
+    if name:
+        payload = request("/api/rl/policies/" + urllib.parse.quote(name, safe="")
+                          + "?metadata_only=1")
+        if (not isinstance(payload, dict) or payload.get("ok") is not True
+                or payload.get("file") != name or not isinstance(payload.get("meta"), dict)):
+            raise ValueError(
+                "selected walk metadata-only response is missing or mismatched; "
+                "deploy the matching policy metadata API; no live-slot fallback")
+        meta = payload["meta"]
     else:
         payload = request("/api/rl/policy")
         meta = (payload.get("walk") if isinstance(payload, dict)

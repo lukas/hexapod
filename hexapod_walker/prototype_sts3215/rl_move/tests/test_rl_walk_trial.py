@@ -200,8 +200,9 @@ def test_measured_job_posts_exact_request_and_monitors_completion(tmp_path, monk
         calls.append((path, body))
         if version == 2 and path == "/api/rl/roles":
             return {"ok": True, "roles": {"walk": {"file": "evaluated.json"}}}
-        if version == 2 and path == "/api/rl/policies/evaluated.json":
-            return {"meta": {"measured_walk_entry": {"version": 2, "mode": "walk",
+        if version == 2 and path == "/api/rl/policies/evaluated.json?metadata_only=1":
+            return {"ok": True, "file": "evaluated.json",
+                "meta": {"measured_walk_entry": {"version": 2, "mode": "walk",
                 "command": {"vx": vx, "vy": 0., "duration_s": 3., "rot60": False}}}}
         if path == "/api/feedback":
             return next(feedback)
@@ -275,6 +276,34 @@ def test_v2_intent_requires_measured_walk_opt_in():
         walk_trial.single_job_request(_job_args("walk", measured_walk_entry_version=2))
 
 
+@pytest.mark.parametrize("reply", [
+    None, {"ok": False}, {"meta": {}},
+    {"ok": True, "file": "other.json", "meta": {}},
+    {"ok": True, "file": "selected.json", "meta": None},
+])
+def test_selected_metadata_refusal_never_falls_back_to_live_slot(reply):
+    calls = []
+    def request(path):
+        calls.append(path)
+        if path == "/api/rl/roles":
+            return {"ok": True, "roles": {"walk": {"file": "selected.json"}}}
+        assert path == "/api/rl/policies/selected.json?metadata_only=1"
+        return reply
+    with pytest.raises(ValueError, match="metadata-only response"):
+        walk_trial.selected_walk_metadata(request)
+    assert len(calls) == 2
+
+
+def test_walk_role_does_not_treat_hold_alias_as_live_slot():
+    calls = []
+    def request(path):
+        calls.append(path)
+        return {"ok": True, "roles": {"walk": {"file": "walk"}}}
+    with pytest.raises(ValueError, match="hold-only"):
+        walk_trial.selected_walk_metadata(request)
+    assert calls == ["/api/rl/roles"]
+
+
 @pytest.mark.parametrize("role_file", ["evaluated.json", None])
 @pytest.mark.parametrize("bad", [None, "v1", "wrong_command", "missing_entry", "bad_roles"])
 def test_v2_intent_checks_selected_role_or_live_slot_without_bus_reads(role_file, bad):
@@ -291,8 +320,8 @@ def test_v2_intent_checks_selected_role_or_live_slot_without_bus_reads(role_file
         if path == "/api/rl/roles":
             return None if bad == "bad_roles" else {
                 "ok": True, "roles": {"walk": {"file": role_file}}}
-        if role_file and path == "/api/rl/policies/evaluated.json":
-            return {"meta": meta}
+        if role_file and path == "/api/rl/policies/evaluated.json?metadata_only=1":
+            return {"ok": True, "file": role_file, "meta": meta}
         if not role_file and path == "/api/rl/policy":
             return {"ok": True, "walk": meta}
         pytest.fail("intent check must not read health or issue commands")
@@ -319,8 +348,9 @@ def test_v2_metadata_refusal_never_starts_or_stops_a_job(tmp_path):
         calls.append((path, body))
         if path == "/api/rl/roles":
             return {"ok": True, "roles": {"walk": {"file": "old-v1.json"}}}
-        assert path == "/api/rl/policies/old-v1.json" and body is None
-        return {"meta": {"measured_walk_entry": {"version": 1}}}
+        assert path == "/api/rl/policies/old-v1.json?metadata_only=1" and body is None
+        return {"ok": True, "file": "old-v1.json",
+                "meta": {"measured_walk_entry": {"version": 1}}}
     trial.request = request
     with pytest.raises(ValueError, match="does not match explicit v2"):
         trial.single_job()
@@ -534,8 +564,8 @@ def _policy_trial(walk: dict, speed_m_s=.08, role_file=None):
         if path == "/api/rl/roles":
             return {"ok": True, "roles": {"walk": {"file": role_file}}}
         if role_file:
-            assert path == f"/api/rl/policies/{role_file}"
-            return {"meta": walk}
+            assert path == f"/api/rl/policies/{role_file}?metadata_only=1"
+            return {"ok": True, "file": role_file, "meta": walk}
         assert path == "/api/rl/policy"
         return {"ok": True, "walk": walk}
     trial.request = request

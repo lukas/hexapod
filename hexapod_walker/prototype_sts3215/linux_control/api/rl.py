@@ -863,14 +863,21 @@ class RlApi:
                 "slot": self._SLOT_OBS.get(_tick_obs_width(meta)),
                 "hidden": info.get("hidden"), "bytes": p.stat().st_size}
 
-    def get_rl_policy(self, file: str) -> str | None:
-        """Raw JSON text of a picker policy (push it to another robot)."""
+    def get_rl_policy(self, file: str, *, metadata_only: bool = False) -> str | None:
+        """Export exact policy text, or explicitly omit weights for metadata reads."""
         p = self._find_policy_file(file if str(file).endswith(".json")
                                    else f"{file}.json")
         try:
-            return p.read_text() if p is not None else None
+            text = p.read_text() if p is not None else None
         except OSError:
             return None
+        if text is None or not metadata_only:
+            return text
+        obj = json.loads(text)
+        meta = obj.get("meta") if isinstance(obj, dict) else None
+        if not isinstance(meta, dict):
+            raise ValueError(f"policy {p.name!r} has no metadata object")
+        return json.dumps({"ok": True, "file": p.name, "meta": meta})
 
     def delete_rl_policy(self, file: str) -> dict:
         name = Path(str(file)).name

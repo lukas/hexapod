@@ -29,10 +29,10 @@ command, freeprog k=2/cap 0.06 income diet):
 Teacher/scripted trajectories are used ONLY as offline reward-bank
 comparators here (operator boundary), never as training input.
 
-Runtime note: the bank steps the mesh twin on CPU; module-scoped
-fixtures keep it to one rollout set. Mark: not in the calibrated
-primitive suite's fast path — run explicitly before launching the
-pilot arms.
+Whole-episode reward banks belong to the slow suite. Every consumer
+needs the marker: marking one test does not mark its shared fixture
+or other consumers, and xdist may repeat module fixtures per worker.
+The configuration and short mechanism checks stay in the fast suite.
 """
 from __future__ import annotations
 
@@ -444,6 +444,7 @@ def test_easy_travel_beats_every_stationary_form(easy_returns):
         "reference gait did not travel; bank probe broken")
 
 
+@pytest.mark.slow
 def test_easy_no_stationary_pose_out_earns_park(easy_returns):
     """No statue shape may EARN more than holding the stance (a stray
     default-on term would show up here).  A statue being mildly CHARGED
@@ -461,6 +462,7 @@ def test_easy_no_stationary_pose_out_earns_park(easy_returns):
         f"park income far from 0 under the no-windfall diet: {park:.1f}")
 
 
+@pytest.mark.slow
 def test_easy_wrong_way_below_standing(easy_returns):
     floor = min(easy_returns["park"], easy_returns["stall"])
     for wrong in ("reverse", "sideways"):
@@ -470,6 +472,7 @@ def test_easy_wrong_way_below_standing(easy_returns):
 
 
 
+@pytest.mark.slow
 def test_easy_more_travel_earns_more_below_cap(easy_returns):
     """Income must be monotone in real travel BELOW the 0.06 m/s cap
     (the discovery gradient). ABOVE the cap it deliberately rolls off
@@ -490,6 +493,7 @@ def test_easy_more_travel_earns_more_below_cap(easy_returns):
             f"overspeed rolloff approaches parking income: {easy_returns}")
 
 
+@pytest.mark.slow
 def test_easy_box_gait_still_travels_and_out_earns_park():
     """The tight stance box must not strangle the reference gait: the
     same scripted tripod, expressed in box coordinates, still travels
@@ -559,6 +563,7 @@ def remcost_returns() -> dict[str, float]:
     return out
 
 
+@pytest.mark.slow
 def test_easy_sprintfall_exploit_reproduced_at_flat24(remcost_returns):
     """Under the launched pilot diet (flat 24 death price) the scripted
     sprint-then-fall twin must OUT-EARN park — reproducing in-bank the
@@ -574,6 +579,7 @@ def test_easy_sprintfall_exploit_reproduced_at_flat24(remcost_returns):
         f"under flat 24): {remcost_returns}")
 
 
+@pytest.mark.slow
 def test_easy_remcost_prices_sprintfall_below_park(remcost_returns):
     """With the survival-duration charge on, dying after a paid burst
     must fall DECISIVELY below just standing there — the exploit's
@@ -591,6 +597,7 @@ def test_easy_remcost_prices_sprintfall_below_park(remcost_returns):
         f"{remcost_returns}")
 
 
+@pytest.mark.slow
 def test_easy_remcost_bit_exact_for_survivors():
     """At the pilot's own 30 deg envelope (where the campaign trains),
     the fix keys are bit-exact for behaviors that survive to
@@ -768,6 +775,7 @@ def test_easy_heading_track_beats_fixed_after_resample(easy_heading_returns):
         f"tracking twin did not actually travel: {easy_heading_returns}")
 
 
+@pytest.mark.slow
 def test_easy_heading_track_beats_standing(easy_heading_returns):
     """Correct heading-tracking must out-earn both refusal (park) and
     marching in place (stall) by a wide margin."""
@@ -778,6 +786,7 @@ def test_easy_heading_track_beats_standing(easy_heading_returns):
             f"{easy_heading_returns}")
 
 
+@pytest.mark.slow
 def test_easy_heading_standing_beats_wrong_heading(easy_heading_returns):
     """Live wrong-heading travel (always 180 deg off the CURRENT
     command, never just a stale offset) must not out-earn — or even
@@ -853,6 +862,7 @@ def test_easy_heading_wide_track_beats_fixed_after_resample(
         f"{easy_heading_wide_returns}")
 
 
+@pytest.mark.slow
 def test_easy_heading_wide_track_beats_standing(easy_heading_wide_returns):
     for still in ("park", "stall"):
         assert (easy_heading_wide_returns["track"]
@@ -861,6 +871,7 @@ def test_easy_heading_wide_track_beats_standing(easy_heading_wide_returns):
             f"tracking: {easy_heading_wide_returns}")
 
 
+@pytest.mark.slow
 def test_easy_heading_wide_standing_beats_wrong_heading(
         easy_heading_wide_returns):
     floor = min(easy_heading_wide_returns["park"],
@@ -871,6 +882,7 @@ def test_easy_heading_wide_standing_beats_wrong_heading(
         f"not priced")
 
 
+@pytest.mark.slow
 def test_easy_heading_wide_dying_is_the_floor(easy_heading_wide_returns):
     ov = dict(EASY_HEADING_WIDE)
     ov[("safety", "max_roll_deg")] = 20.0
@@ -973,6 +985,7 @@ def test_easy_heading_med_track_beats_fixed_after_resample(
         f"{easy_heading_med_returns}")
 
 
+@pytest.mark.slow
 def test_easy_heading_med_track_beats_standing(easy_heading_med_returns):
     for still in ("park", "stall"):
         assert (easy_heading_med_returns["track"]
@@ -981,6 +994,7 @@ def test_easy_heading_med_track_beats_standing(easy_heading_med_returns):
             f"tracking: {easy_heading_med_returns}")
 
 
+@pytest.mark.slow
 def test_easy_heading_med_standing_beats_wrong_heading(
         easy_heading_med_returns):
     floor = min(easy_heading_med_returns["park"],
@@ -991,6 +1005,7 @@ def test_easy_heading_med_standing_beats_wrong_heading(
         f"direction is not priced")
 
 
+@pytest.mark.slow
 def test_easy_heading_med_dying_is_the_floor(easy_heading_med_returns):
     ov = dict(EASY_HEADING_MED)
     ov[("safety", "max_roll_deg")] = 20.0
@@ -1123,6 +1138,7 @@ def duty_gate_returns() -> dict[str, tuple]:
     return out
 
 
+@pytest.mark.slow
 def test_duty_gate_default_off_bit_exact():
     """walk_duty_gate absent and explicitly 0.0 produce the identical
     trajectory income — the key defaults OFF and touches nothing."""
@@ -1162,6 +1178,7 @@ def test_duty_gate_twins_are_honest(duty_gate_returns):
         f"{duty_gate_returns}")
 
 
+@pytest.mark.slow
 def test_duty_gate_healthy_six_leg_gait_unpriced(duty_gate_returns):
     """A healthy tripod (all duties well above the 0.15 floor) must
     keep essentially all its income under the gate."""
@@ -1172,6 +1189,7 @@ def test_duty_gate_healthy_six_leg_gait_unpriced(duty_gate_returns):
         f"{base:.1f}: {duty_gate_returns}")
 
 
+@pytest.mark.slow
 def test_duty_gate_collapses_legpark_income(duty_gate_returns):
     """The gate must remove a large, learner-visible slice of the
     five-leg twin's income on the identical trajectory (same actions,
@@ -1190,6 +1208,7 @@ def test_duty_gate_collapses_legpark_income(duty_gate_returns):
         f"the gate: {gated:.1f} vs {six:.1f}: {duty_gate_returns}")
 
 
+@pytest.mark.slow
 def test_duty_gate_token_touch_cannot_dodge(duty_gate_returns):
     """A brief touchdown every couple of seconds reset walk_gait_gate's
     completion window and restored ~100% of gated income (the
@@ -1258,6 +1277,7 @@ def duty_gate_strong_returns() -> dict[str, tuple]:
     return out
 
 
+@pytest.mark.slow
 def test_duty_gate_strong_floor_healthy_gait_still_unpriced(
         duty_gate_strong_returns, duty_gate_returns):
     """Raising the floor 0.15 -> 0.35 must not touch the honest
@@ -1269,6 +1289,7 @@ def test_duty_gate_strong_floor_healthy_gait_still_unpriced(
         f"vs {base:.1f}: {duty_gate_strong_returns}")
 
 
+@pytest.mark.slow
 def test_duty_gate_strong_floor_prices_marginal_underuse_harder(
         duty_gate_strong_returns, duty_gate_returns):
     """The marginal-underuse twin (~0.05 duty, the real chronic-

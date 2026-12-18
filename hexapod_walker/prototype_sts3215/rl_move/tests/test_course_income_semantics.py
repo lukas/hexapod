@@ -85,6 +85,9 @@ import pytest
 
 pytest.importorskip("mujoco")
 
+# Complete-trajectory reward banks are slow; the synthetic metric check
+# at the end stays in the fast suite. Mark every shared-fixture consumer.
+
 CMD = 0.08
 EP_SECONDS = 8.0
 
@@ -270,6 +273,7 @@ def bank() -> dict:
     return out
 
 
+@pytest.mark.slow
 def test_income_and_sway_default_off_bit_exact():
     """k=0 with every other new key present must be bit-exact to the
     stack without any of the new keys: no state, no info keys."""
@@ -284,6 +288,7 @@ def test_income_and_sway_default_off_bit_exact():
     assert not c_off and not c_zero
 
 
+@pytest.mark.slow
 def test_teacher_rides_inside_its_own_envelope(bank):
     """The directive's central invariant: the clean teacher's honest
     stride sway is NEVER charged (angle factor pinned at 1 by the
@@ -296,6 +301,7 @@ def test_teacher_rides_inside_its_own_envelope(bank):
     assert float(np.mean(c["walk_sway_rms_mm"])) < 2.0, c
 
 
+@pytest.mark.slow
 def test_zigzag_sees_sway_charge_and_income_discount(bank):
     """The unified-lineage zigzag class must be visibly priced BOTH
     ways: a real excess-sway charge and a discounted (but nonzero --
@@ -309,12 +315,14 @@ def test_zigzag_sees_sway_charge_and_income_discount(bank):
         c_obey["reward_walk_course_income"])
 
 
+@pytest.mark.slow
 def test_wrong_course_and_refusal_earn_no_income(bank):
     for drive in ("sideways", "backward", "stall", "park"):
         _, c = bank[drive]
         assert c.get("reward_walk_course_income", 0.0) < 10.0, (drive, c)
 
 
+@pytest.mark.slow
 def test_wrong_course_not_double_charged_as_sway(bank):
     """walk_sway_course_cap_deg: sustained wrong-course travel is
     priced by income/course terms, not the sway charge (double-
@@ -324,6 +332,7 @@ def test_wrong_course_not_double_charged_as_sway(bank):
         assert c.get("reward_walk_excess_sway", 0.0) == 0.0, (drive, c)
 
 
+@pytest.mark.slow
 def test_ordering_teacher_beats_every_cheat(bank):
     r = {d: bank[d][0] for d in DRIVES}
     assert r["obey"] > r["zigzag"] + 300.0, r
@@ -332,6 +341,7 @@ def test_ordering_teacher_beats_every_cheat(bank):
     assert r["obey"] > r["park"] + 1200.0, r
 
 
+@pytest.mark.slow
 def test_ordering_zigzag_above_wrong_course(bank):
     r = {d: bank[d][0] for d in DRIVES}
     assert r["zigzag"] > r["sideways"] + 300.0, r
@@ -423,6 +433,7 @@ def arc_bank() -> dict:
     return out
 
 
+@pytest.mark.slow
 def test_wz_resample_gate_is_not_a_silent_noop(arc_bank):
     """Regression for the gotcha found building this case: sweep_circle
     with walk_cmd_resample_s<=0 silently never enters the resample
@@ -438,6 +449,7 @@ def test_wz_resample_gate_is_not_a_silent_noop(arc_bank):
     assert mean_arc < mean_straight - 1e-3, (mean_arc, mean_straight)
 
 
+@pytest.mark.slow
 def test_wz_arc_moderate_turn_earns_near_full_income(arc_bank):
     """A turn radius the robot can plausibly track (period 6 s here)
     must ride close to straight-line income -- no arc-specific
@@ -480,6 +492,7 @@ def test_wz_arc_moderate_turn_earns_near_full_income(arc_bank):
     assert r_arc > r_park + 1200.0, (r_arc, r_park)
 
 
+@pytest.mark.slow
 def test_wz_arc_tight_turn_gracefully_discounted_not_exploited(arc_bank):
     """A turn radius near the robot's mechanical limit must be
     DISCOUNTED (real course error, not a mechanism artifact) but not
@@ -507,6 +520,7 @@ def test_wz_arc_tight_turn_gracefully_discounted_not_exploited(arc_bank):
 ## the income component at all (isolating the fix to the sway term).
 
 
+@pytest.mark.slow
 def test_arc_aware_fixes_tight_arc_without_touching_income(arc_bank):
     """The fix (arc_bank's ARC_TIGHT/ARC_MODERATE already run with
     walk_sway_arc_aware=1.0) must leave course_income exactly where
@@ -578,6 +592,7 @@ def combined_bank() -> dict:
     }
 
 
+@pytest.mark.slow
 def test_course_ref_yaw_default_off_bit_exact(combined_bank):
     """walk_course_ref_yaw=0.0 must reproduce the flag-absent reward
     stream exactly (same scripted drive, deterministic DR-0)."""
@@ -585,6 +600,7 @@ def test_course_ref_yaw_default_off_bit_exact(combined_bank):
         combined_bank["arc_base"]["total"], abs=1e-6)
 
 
+@pytest.mark.slow
 def test_combined_aligned_optimum_is_faithful_arc(combined_bank):
     """With the frame fix + minimal yaw dose, the reward optimum on
     the combined cell must be the faithful body-frame arc-follower --
@@ -598,6 +614,7 @@ def test_combined_aligned_optimum_is_faithful_arc(combined_bank):
     assert r_arc > r_crab + 50.0, (r_arc, r_crab)
 
 
+@pytest.mark.slow
 def test_combined_arc_income_not_artificially_discounted(combined_bank):
     """Under the fix the faithful arc-follower's course income must be
     undiscounted on angle (the reference now curves with the command)

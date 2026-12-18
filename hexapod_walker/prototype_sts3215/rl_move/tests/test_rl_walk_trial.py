@@ -763,13 +763,19 @@ def test_communication_capture_reuses_session_and_collects_run_rotation_parts(
 
     def request(path, body=None):
         calls.append((path, body))
-        assert path == "/api/telemetry"
+        assert path.startswith("/api/telemetry")
+        if "marker_id=begin-1" in path:
+            return {"marker_ack": {"marker_id": "begin-1", "path": start["path"]}}
         if body is None:
-            return next(statuses)
+            state = next(statuses)
+            if state.get("flushed_marker"):
+                state = {**state, "marker_ack": {"marker_id": "end-1", "path": end["path"],
+                                                "paths": end["paths"]}}
+            return state
         if body["action"] == "start":
             return start
         assert body["action"] == "mark"
-        return {"ok": True, "marker_id": "end-1"}
+        return {"ok": True, "marker_id": "begin-1" if body["label"] == "run_begin" else "end-1"}
 
     trial.request = request
     opened = []
@@ -787,8 +793,8 @@ def test_communication_capture_reuses_session_and_collects_run_rotation_parts(
     trial.collect_communication_capture()
 
     assert opened == [
-        "http://fake-robot/api/logs/current.jsonl",
-        "http://fake-robot/api/logs/next.jsonl",
+        "http://fake-robot/api/logs/current.jsonl?from_marker=begin-1",
+        "http://fake-robot/api/logs/next.jsonl?through_marker=end-1",
     ]
     capture = trial.communication_capture
     assert capture["artifacts"] == ["robot_current.jsonl", "robot_next.jsonl"]
@@ -830,7 +836,7 @@ def test_communication_failure_is_reported_without_failing_trial(tmp_path):
     assert "recorder unavailable" in str(trial.communication_capture["errors"])
 
 
-def test_communication_capture_reports_unflushed_tail_and_keeps_partial_evidence(
+def test_communication_capture_reports_unflushed_marker_and_retains_source_references(
         tmp_path, monkeypatch):
     trial = _communication_trial(tmp_path)
     trial.communication_capture["start"] = {"path": "/logs/current.jsonl"}
@@ -854,7 +860,8 @@ def test_communication_capture_reports_unflushed_tail_and_keeps_partial_evidence
     assert capture["end_marker_flushed"] is False
     assert "may be incomplete" in capture["errors"][0]
     assert capture["end"]["write_error"] == "disk full"
-    assert capture["artifacts"] == ["robot_current.jsonl"]
+    assert capture["artifacts"] == []
+    assert capture["source_paths"] == ["/logs/current.jsonl"]
 
 
 def test_communication_capture_files_and_loss_status_appear_in_summary(tmp_path):
@@ -1268,3 +1275,25 @@ def test_http_camera_rejects_conflicting_source_timestamps(tmp_path, monkeypatch
         tmp_path / "out.mp4", tmp_path / "ts.csv", "http://fake/frame.jpg")
     with pytest.raises(RuntimeError, match="capture timestamp headers disagree"):
         recorder._read_frame()
+
+
+def test_communication_same_part_uses_both_exact_bounds_without_full_session_copy(tmp_path, monkeypatch):
+    trial = _communication_trial(tmp_path)
+    trial.communication_capture["markers"]["run_begin"] = {"marker_id": "begin+1"}
+    path = "/logs/current.jsonl"
+    def request(url, body=None):
+        if body:
+            return {"ok": True, "marker_id": "end/1"}
+        marker = "begin+1" if "begin%2B1" in url else "end/1"
+        return {"paths": [path], "marker_ack": {"marker_id": marker, "path": path, "paths": [path]}}
+    trial.request = request
+    opened = []
+    def open_log(url, timeout):
+        opened.append(url)
+        return io.BytesIO(b"bounded-source-evidence\n")
+    monkeypatch.setattr(walk_trial.urllib.request, "build_opener", lambda *_: SimpleNamespace(open=open_log))
+    trial.collect_communication_capture()
+    assert opened == ["http://fake-robot/api/logs/current.jsonl?from_marker=begin%2B1&through_marker=end%2F1"]
+    assert trial.communication_capture["range"]["source_paths"] == [path]
+    assert trial.communication_capture["downloads"][0]["bytes"] == len(b"bounded-source-evidence\n")
+    assert trial.communication_capture["errors"] == []

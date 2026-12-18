@@ -10,10 +10,16 @@ from collections import Counter
 from datetime import datetime, timezone
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import time
 from typing import Any
+
+
+TIMING_REASONS = {"unknown", "controller_active", "planned_dwell", "simulation",
+                  "telemetry", "camera_evidence", "recovery", "code_repair", "agent_tool_wait"}
+PAUSE_DIAGNOSTIC_S = 30.0
 
 
 DEFAULT_BUDGETS = {"decision_calls": 6, "summary_calls": 8,
@@ -112,6 +118,11 @@ class RunJournal:
         self.audit_dropped = 0
         self.sequence = 0
         self.started = time.monotonic()
+        self.timing_intervals: list[dict] = []
+        self.timing_dropped = 0
+        self.timing_current = {"reason": "unknown", "start_elapsed_s": 0., "expected_s": None}
+        self.last_controller_progress: dict | None = None
+        self.controller_progress_gaps: list[dict] = []
         self.last_checkpoint = -float("inf")
         self.state: dict[str, Any] = {"schema_version": 1, **self.identity,
             "historical_only": True, "motion_authority": False,
@@ -128,11 +139,95 @@ class RunJournal:
             except OSError:
                 pass  # a closed output pipe is not permission to remove support
 
+    def timing_phase(self, reason: str, *, expected_s: float | None = None) -> None:
+        """Annotate work at its boundary; diagnostics never authorize or stop motion.
+
+        Offline callers use the same reasons for simulation, repair and tool waits.
+        Unobserved external time remains unknown; do not infer it from HTTP silence.
+        """
+        try:
+            if reason not in TIMING_REASONS or (expected_s is not None and
+                    (not math.isfinite(expected_s) or expected_s < 0)):
+                raise ValueError("invalid timing reason or expected duration")
+            now = max(0., time.monotonic() - self.started)
+            previous = {**self.timing_current, "end_elapsed_s": now}
+            previous["actual_s"] = max(0., now - previous["start_elapsed_s"])
+            if len(self.timing_intervals) < 200:
+                self.timing_intervals.append(previous)
+            else:
+                self.timing_dropped += 1
+            self.timing_current = {"reason": reason, "start_elapsed_s": now,
+                                   "expected_s": expected_s}
+            self.checkpoint(force=True)
+        except Exception as error:
+            self.error(error)
+
+    def controller_progress(self, state: dict) -> None:
+        """Keep last changed controller progress, not repeated successful reads."""
+        try:
+            progress = {key: state[key] for key in
+                        ("name", "running", "status", "progress", "step", "elapsed_s") if key in state}
+            if not self.last_controller_progress or progress != self.last_controller_progress["state"]:
+                now = max(0., time.monotonic() - self.started)
+                last = self.last_controller_progress
+                if (last and last["state"].get("running") and now - last["elapsed_s"] > PAUSE_DIAGNOSTIC_S
+                        and len(self.controller_progress_gaps) < 50):
+                    self.controller_progress_gaps.append({"start_elapsed_s": last["elapsed_s"],
+                        "end_elapsed_s": now, "actual_s": now - last["elapsed_s"],
+                        "severity": "diagnostic", "cause": "controller_progress_unobserved",
+                        "fix": "Inspect controller progress evidence; a reporting gap is not proof of stopped motion."})
+                self.last_controller_progress = {"elapsed_s": now, "state": progress}
+        except Exception as error:
+            self.error(error)
+
+    def request_timing(self, path: str, started: float, *, write: bool, succeeded: bool) -> None:
+        try:
+            self.state["last_http_request"] = {"path": path[:160],
+                "actual_s": max(0., time.monotonic() - started),
+                "timeout_s": 8. if write else 5.,
+                "response_received": succeeded,
+                "command_outcome_unknown": bool(write and not succeeded)}
+        except Exception as error:
+            self.error(error)
+
+    def timing_scorecard(self) -> dict:
+        now = max(0., time.monotonic() - self.started)
+        current = {**self.timing_current, "end_elapsed_s": now,
+                   "actual_s": max(0., now - self.timing_current["start_elapsed_s"]), "open": True}
+        intervals = [*self.timing_intervals, current]
+        totals = Counter()
+        pauses = []
+        fixes = {"camera_evidence": "Collect exact trial marker ranges; retain source log references.",
+                 "unknown": "Annotate the next boundary; do not invent an external pause cause.",
+                 "telemetry": "Inspect request duration and source freshness without changing safety sampling.",
+                 "simulation": "Reuse an evaluated candidate until evidence requires another simulation.",
+                 "code_repair": "Complete and verify the bounded repair before the next trial.",
+                 "agent_tool_wait": "Batch independent work and keep controller execution continuous.",
+                 "recovery": "Report recovery separately from successful physical trials."}
+        for item in intervals:
+            reason, actual = item["reason"], item["actual_s"]
+            totals[reason] += actual
+            if reason not in ("planned_dwell", "controller_active") and actual > PAUSE_DIAGNOSTIC_S:
+                pauses.append({**item, "severity": "diagnostic", "fix": fixes.get(reason)})
+        last = self.last_controller_progress
+        stale = (now - last["elapsed_s"] if last else None)
+        return {"diagnostic_only": True, "threshold_s": PAUSE_DIAGNOSTIC_S,
+                "elapsed_s": now, "seconds_by_reason": dict(totals),
+                "intervals": intervals, "intervals_dropped": self.timing_dropped,
+                "unexpected_gaps": pauses, "last_controller_progress": last,
+                "controller_progress_age_s": stale,
+                "controller_progress_gaps": self.controller_progress_gaps,
+                "controller_progress_stale": bool(current["reason"] == "controller_active"
+                                                     and stale is not None and stale > PAUSE_DIAGNOSTIC_S),
+                "physical_motion_verified": False,
+                "coverage": "recorded_runner_intervals_only; controller_active is not verified physical motion"}
+
     def snapshot(self) -> dict:
         return {**self.state, "elapsed_s": max(0., time.monotonic() - self.started),
                 "sequence": self.sequence, "usage": dict(self.usage),
                 "audit_events": len(self.audit), "audit_dropped": self.audit_dropped,
                 "budgets": self.budgets, "logging_errors": self.errors,
+                "timing": self.timing_scorecard(),
                 "budget_exceeded": [key for key, cap in self.budgets.items()
                                     if self.usage[key] > cap]}
 
@@ -190,6 +285,7 @@ class RunJournal:
                     external = []
             events = self.audit + external
             report = review(events)
+            report["timing"] = self.timing_scorecard()
             report["audit_dropped"] = self.audit_dropped
             report["coverage"] = "bounded_prefix" if self.audit_dropped else "complete_recorded_metadata"
             report["external_audit_error"] = self.state.get("external_audit_error")

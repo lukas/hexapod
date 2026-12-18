@@ -15,6 +15,37 @@ from rl_move.config import cfg_get
 from rl_move.robot_state import over_current_reading
 
 
+def init_stop_target(env):
+    """Validate the optional robot_abs held-goal objective once, without clipping."""
+    from hexapod_core.joint_frame import N_JOINTS
+    from hexapod_core.hardware_envelope import clip_robot_abs
+    from motor_setup.feetech_bus import robot_pose_to_raw_degrees
+
+    try:
+        k = float(cfg_get(env.cfg, "reward", "k_walk_stop_target", default=0.0))
+    except (TypeError, ValueError) as exc:
+        raise ValueError("reward.k_walk_stop_target must be finite and nonnegative") from exc
+    if not np.isfinite(k) or k < 0.0:
+        raise ValueError("reward.k_walk_stop_target must be finite and nonnegative")
+    env._walk_stop_target_k = k
+    env._walk_stop_target_rad = None
+    target = cfg_get(env.cfg, "reward", "walk_stop_target_deg", default=None)
+    if target is None and k == 0.0:
+        return
+    try:
+        target = np.asarray(target, dtype=float)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("reward.walk_stop_target_deg requires 18 finite robot_abs degrees") from exc
+    if target.shape != (N_JOINTS,) or not np.isfinite(target).all():
+        raise ValueError("reward.walk_stop_target_deg requires 18 finite robot_abs degrees")
+    robot_pose_to_raw_degrees(target.tolist())
+    envelope = env.safety.envelope_deg
+    if envelope is not None and not np.allclose(
+            target, clip_robot_abs(target, *envelope), rtol=0, atol=1e-9):
+        raise ValueError("reward.walk_stop_target_deg is outside the active joint envelope")
+    env._walk_stop_target_rad = np.deg2rad(target)
+
+
 def idle_travel_floor_charge(env, along, info, reward, s_ref):
     # Anti-park TRAVEL FLOOR charge (operator order 2026-08-21,
     # from-scratch anti-slip walking): every prior from-scratch
@@ -153,7 +184,8 @@ def stop_charges(env, goal, info, reward, s_ref, v):
     # the guard identical to the pre-current-charge code).
     k_stopcur = float(cfg_get(env.cfg, "reward",
                               "k_walk_stop_current", default=0.0))
-    if k_stopc > 0.0 or k_stopcur > 0.0:
+    k_target = env._walk_stop_target_k
+    if k_stopc > 0.0 or k_stopcur > 0.0 or k_target > 0.0:
         # Elapsed time since the current stop segment began
         # (reset the instant translation is commanded again).
         # Tracked whenever the charge is active at all so the
@@ -256,6 +288,24 @@ def stop_charges(env, goal, info, reward, s_ref, v):
                 np.max(np.abs(cur_sc)))
             info["reward_walk_stop_current"] = r_stopcur
             info["walk_stop_current_grace_mult"] = gm_cur
+    # Price the actual applied motor target, not an encoder pose or action
+    # center. This is reward only: inference, decoding and commands are unchanged.
+    # Units: reward.k_walk_stop_target * summed rad^2 per control tick (no dt).
+    if (k_target > 0.0 and s_ref <= 1e-3
+            and not (env._yaw_cmd
+                     and abs(float(getattr(goal, "wz_ref", 0.0) or 0.0)) > 1e-3)):
+        target_error = np.asarray(env._cmd) - env._walk_stop_target_rad
+        encoder_error = np.asarray(env._state.joint_position) - env._walk_stop_target_rad
+        grace_s = float(cfg_get(env.cfg, "reward", "walk_stop_grace_s", default=0.0))
+        grace = min(max(env._walk_stop_cmd_s / grace_s, 0.0), 1.0) if grace_s > 1e-6 else 1.0
+        charge = -k_target * grace * float(np.sum(target_error ** 2))
+        reward = float(reward) + charge
+        info["reward_walk_stop_target"] = charge
+        info["walk_stop_target_grace_mult"] = grace
+        for name, error in (("target", target_error), ("encoder", encoder_error)):
+            degrees = np.rad2deg(error)
+            info[f"walk_stop_{name}_error_max_deg"] = float(np.max(np.abs(degrees)))
+            info[f"walk_stop_{name}_error_rms_deg"] = float(np.sqrt(np.mean(degrees ** 2)))
     return reward
 
 

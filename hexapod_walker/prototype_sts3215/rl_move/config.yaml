@@ -124,6 +124,9 @@ safety:
   limp_on_terminate: true      # torque-off on tilt/estop (stop fighting)
 
 reward:
+  # Optional stopped-walk motor-target objective, summed rad^2 per tick.
+  # When enabled, supply walk_stop_target_deg as 18 explicit robot_abs degrees.
+  k_walk_stop_target: 0.0
   # 2026-08-07 redesign: the only substantial POSITIVE term is the task
   # kernel — k_track * exp(-err²/2σ²), a product of Gaussians over every
   # objective the goal specifies (tilt, height, leg unload). Perfect

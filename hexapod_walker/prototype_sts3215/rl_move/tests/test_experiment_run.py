@@ -291,3 +291,59 @@ def test_fixture_benchmark_removes_model_bookkeeping_without_removing_safety_sam
     assert result["automated"] == {"decision_calls": 0, "summary_calls": 1,
                                    "safety_samples": 151, "fresh_safety_samples": 151, "elapsed_s": 30.}
     assert result["safety_samples_removed"] == result["network_calls"] == result["camera_owners_created"] == 0
+
+
+def test_timing_uses_monotonic_and_separates_planned_work_and_unknown(tmp_path, monkeypatch):
+    clock = FixtureClock()
+    monkeypatch.setattr(journal_module.time, "monotonic", clock.monotonic)
+    journal = journal_module.RunJournal(tmp_path, run_id="timing")
+    clock.now = 31.
+    journal.timing_phase("planned_dwell", expected_s=60.)
+    clock.now = 91.
+    journal.timing_phase("simulation", expected_s=10.)
+    clock.now = 132.
+    journal.timing_phase("controller_active", expected_s=33.)
+    journal.controller_progress({"running": True, "progress": 0})
+    clock.now = 165.
+    journal.controller_progress({"running": True, "progress": 1})
+    journal.timing_phase("camera_evidence")
+    clock.now = 205.
+    journal.review()
+    timing = json.loads((tmp_path / "efficiency_review.json").read_text())["timing"]
+    assert timing["seconds_by_reason"] == {"unknown": 31., "planned_dwell": 60.,
+        "simulation": 41., "controller_active": 33., "camera_evidence": 40.}
+    assert [item["reason"] for item in timing["unexpected_gaps"]] == [
+        "unknown", "simulation", "camera_evidence"]
+    assert timing["intervals"][2]["expected_s"] == 10.
+    assert timing["last_controller_progress"]["elapsed_s"] == 165.
+    assert timing["diagnostic_only"] and not timing["physical_motion_verified"]
+
+
+def test_controller_read_is_not_progress_and_invalid_annotation_cannot_control(tmp_path, monkeypatch):
+    clock = FixtureClock()
+    monkeypatch.setattr(journal_module.time, "monotonic", clock.monotonic)
+    journal = journal_module.RunJournal(tmp_path, run_id="timing")
+    journal.timing_phase("controller_active")
+    journal.controller_progress({"running": True, "progress": 0})
+    clock.now = 31.
+    journal.controller_progress({"running": True, "progress": 0})
+    journal.timing_phase("private invented reason")
+    assert journal.timing_scorecard()["controller_progress_stale"]
+    assert journal.timing_scorecard()["last_controller_progress"]["elapsed_s"] == 0.
+    assert journal.errors and journal.state["motion_authority"] is False
+    journal.controller_progress({"running": False, "progress": 1})
+    journal.timing_phase("camera_evidence")
+    assert journal.timing_scorecard()["controller_progress_gaps"][0]["actual_s"] == 31.
+    assert not journal.timing_scorecard()["controller_progress_stale"]
+
+
+def test_request_timeout_preserves_command_uncertainty(tmp_path, monkeypatch):
+    clock = FixtureClock()
+    monkeypatch.setattr(journal_module.time, "monotonic", clock.monotonic)
+    journal = journal_module.RunJournal(tmp_path, run_id="timeout")
+    clock.now = 3.
+    journal.request_timing("/cmd", 0., write=True, succeeded=False)
+    assert journal.state["last_http_request"]["command_outcome_unknown"]
+    assert journal.state["last_http_request"]["actual_s"] == 3.
+    journal.request_timing("/api/robot", 1., write=False, succeeded=False)
+    assert not journal.state["last_http_request"]["command_outcome_unknown"]

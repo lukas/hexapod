@@ -540,6 +540,10 @@ class Trial:
             "temperatures_c", "voltages_v",
         ])
 
+    def timing_phase(self, reason: str, *, expected_s: float | None = None) -> None:
+        if getattr(self, "journal", None):
+            self.journal.timing_phase(reason, expected_s=expected_s)
+
     def close(self) -> None:
         self.events_file.close()
         self.telemetry_file.close()
@@ -585,10 +589,12 @@ class Trial:
         """
         job_request = single_job_request(self.args)
         self.phase = f"job_{self.args.job}"
+        self.timing_phase("telemetry")
         guard = JobHealthGuard(temp_c=self.args.temp_trip_c,
                                current_a=self.args.job_current_a,
                                tilt_deg=self.args.job_tilt_deg)
         if self.args.job == "assess":
+            self.timing_phase("recovery", expected_s=self.args.assessment_s)
             self.event("assessment_started", {"required_elapsed_s": self.args.assessment_s})
             assessment = read_only_assessment(
                 lambda: self.request("/api/feedback"), lambda: self.request("/api/robot"),
@@ -634,6 +640,7 @@ class Trial:
                 if active:
                     observed_running = True
                     active_started = time.monotonic()
+                    self.timing_phase("controller_active", expected_s=getattr(self.args, "expected_active_s", None))
             print("MONITOR_READY", flush=True)
             deadline = time.monotonic() + self.args.job_timeout_s
             while time.monotonic() < deadline:
@@ -658,9 +665,14 @@ class Trial:
                     continue
                 state_failures = 0
                 demo = robot["demo"]
+                if getattr(self, "journal", None):
+                    self.journal.controller_progress(demo)
                 running = bool(demo.get("running"))
                 if running and active_started is None:
                     active_started = time.monotonic()
+                    self.timing_phase("controller_active", expected_s=(
+                        getattr(self.args, "expected_active_s", None)
+                        or (self.args.duration_s if self.args.job == "walk" else None)))
                 observed_running = observed_running or running
                 self.motion_started = self.motion_started or running
                 if (not running and observation is not None and observation["healthy"]
@@ -676,6 +688,7 @@ class Trial:
                                          "observed_active_s": (time.monotonic() - active_started
                                                                if active_started is not None else None),
                                          "result": result})
+                    self.timing_phase("camera_evidence")
                     self.event("job_terminal", self.results[-1])
                     self.motion_started = False
                     if self.args.job != "observe" and not learned_complete:
@@ -752,15 +765,20 @@ class Trial:
         journal = getattr(self, "journal", None)
         if journal:
             journal.usage["http_reads" if body is None else "http_writes"] += 1
+        request_started, succeeded = time.monotonic(), False
         try:
             result = _request(
                 self.base, path, json_body=body,
                 timeout=8.0 if body is not None else 5.0,
             )
+            succeeded = True
         except Exception:
             if journal:
                 journal.usage["http_request_errors"] += 1
             raise
+        finally:
+            if journal:
+                journal.request_timing(path, request_started, write=body is not None, succeeded=succeeded)
         if journal:
             journal.response(path, body, result)
         return result
@@ -800,43 +818,60 @@ class Trial:
         self.event("communication_capture_started", self.communication_capture)
 
     def collect_communication_capture(self) -> None:
-        """Copy evidence after motion; leave service-wide recording active."""
+        """Copy the exact trial marker range; keep full source logs on the robot."""
+        self.timing_phase("camera_evidence")
         marker = self.communication_mark("run_end")
         try:
-            state = self.request("/api/telemetry")
             marker_id = marker.get("marker_id")
+            if not marker_id:
+                raise RuntimeError("run_end marker missing; source logs retained on robot")
+            query = "/api/telemetry?" + urllib.parse.urlencode({"marker_id": marker_id})
+            state = self.request(query)
             deadline = time.monotonic() + 2.0
-            while (marker_id is not None
-                   and state.get("flushed_marker") != marker_id
-                   and time.monotonic() < deadline):
+            while not state.get("marker_ack") and time.monotonic() < deadline:
                 time.sleep(0.05)
-                state = self.request("/api/telemetry")
+                state = self.request(query)
             self.communication_capture["end"] = state
-            self.communication_capture["end_marker_flushed"] = bool(
-                marker_id is not None
-                and state.get("flushed_marker") == marker_id)
+            self.communication_capture["source_paths"] = state.get("paths", [])
+            end_ack = state.get("marker_ack") or {}
+            self.communication_capture["end_marker_flushed"] = end_ack.get("marker_id") == marker_id
             if not self.communication_capture["end_marker_flushed"]:
-                self.communication_capture["errors"].append(
-                    "end marker was not confirmed flushed; capture may be incomplete")
-            # Keep the part active at run start and any parts created during
-            # the run, preserving the shared service session.
-            start = self.communication_capture.get("start") or {}
-            paths = [start["path"]] if start.get("path") else []
-            earlier_parts = set(start.get("paths") or []) - set(paths)
-            paths.extend(path for path in state.get("paths", [])
-                         if path not in earlier_parts)
-            if state.get("path"):
-                paths.append(state["path"])
+                raise RuntimeError("end marker was not confirmed flushed; capture may be incomplete; "
+                                   "source logs retained on robot, inspect marker acknowledgement")
+            begin_id = (self.communication_capture["markers"].get("run_begin") or {}).get("marker_id")
+            if not begin_id:
+                raise RuntimeError("run_begin marker missing; source logs retained on robot")
+            begin_state = self.request("/api/telemetry?" + urllib.parse.urlencode({"marker_id": begin_id}))
+            begin_ack = begin_state.get("marker_ack") or {}
+            if begin_ack.get("marker_id") != begin_id:
+                raise RuntimeError("run_begin acknowledgement unavailable; source logs retained on robot")
+            paths = end_ack.get("paths") or []
+            first, last = begin_ack.get("path"), end_ack.get("path")
+            if first not in paths or last not in paths or paths.index(first) > paths.index(last):
+                raise RuntimeError("marker part order is unavailable; source logs retained on robot")
+            paths = paths[paths.index(first):paths.index(last) + 1]
+            self.communication_capture["range"] = {"from_marker": begin_id, "through_marker": marker_id,
+                                                    "source_paths": paths}
             opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
             for name in dict.fromkeys(Path(path).name for path in paths):
+                download_started = time.monotonic()
                 try:
-                    url = f"{self.base}/api/logs/{urllib.parse.quote(name)}"
+                    bounds = {}
+                    if name == Path(first).name:
+                        bounds["from_marker"] = begin_id
+                    if name == Path(last).name:
+                        bounds["through_marker"] = marker_id
+                    suffix = "?" + urllib.parse.urlencode(bounds) if bounds else ""
+                    url = f"{self.base}/api/logs/{urllib.parse.quote(name)}{suffix}"
                     with opener.open(url, timeout=15.0) as response:
                         destination = self.output_dir / f"robot_{name}"
                         with destination.open("wb") as output:
                             while chunk := response.read(1024 * 1024):
                                 output.write(chunk)
                     self.communication_capture["artifacts"].append(destination.name)
+                    self.communication_capture.setdefault("downloads", []).append({
+                        "artifact": destination.name, "bytes": destination.stat().st_size,
+                        "actual_s": time.monotonic() - download_started, "bounds": bounds})
                 except Exception as error:
                     self.communication_capture["errors"].append(f"{name}: {error}")
         except Exception as error:
@@ -968,6 +1003,7 @@ class Trial:
     def wait_job(self, label: str, timeout_s: float) -> dict[str, Any]:
         deadline = time.monotonic() + timeout_s
         saw_running = False
+        self.timing_phase("telemetry")
         last: dict[str, Any] = {}
         while time.monotonic() < deadline:
             state = self.request("/api/rl/state")
@@ -978,10 +1014,15 @@ class Trial:
             robot = state.get("robot") or {}
             demo = robot.get("demo") or calibrate.get("demo") or {}
             running = bool(calibrate.get("running") or demo.get("running"))
+            if running and not saw_running:
+                self.timing_phase("controller_active")
+            if getattr(self, "journal", None):
+                self.journal.controller_progress(demo)
             saw_running = saw_running or running
             self.sample()
             result = calibrate.get("result")
             if not running and (saw_running or result is not None):
+                self.timing_phase("camera_evidence")
                 self.event(f"{label}_terminal", result or calibrate)
                 return result if isinstance(result, dict) else {"ok": False, "error": "no result"}
             time.sleep(0.35)
@@ -1843,6 +1884,8 @@ def main() -> int:
               "selected v2 artifact; requires --job walk --recover-from-present. "
               "This is command intent, not policy or hardware certification"),
     )
+    parser.add_argument("--expected-active-s", type=float,
+                        help="diagnostic expected controller-active duration; does not change motion or timeout")
     parser.add_argument("--job-timeout-s", type=float, default=60.0)
     parser.add_argument("--job-current-a", type=float, default=2.4)
     parser.add_argument("--job-tilt-deg", type=float, default=30.0)
@@ -1902,6 +1945,9 @@ def main() -> int:
               "transition during a recoverable retry"),
     )
     args = parser.parse_args()
+    if args.expected_active_s is not None and (
+            not math.isfinite(args.expected_active_s) or not 0 < args.expected_active_s <= 3600):
+        parser.error("--expected-active-s must be finite and in (0, 3600]")
     if not 5.0 <= args.job_timeout_s <= 180.0:
         parser.error("--job-timeout-s must be in [5, 180]")
     if not 0.5 <= args.job_current_a <= 3.0 or not 5.0 <= args.job_tilt_deg <= 30.0:
@@ -1943,8 +1989,10 @@ def main() -> int:
         trial.event("run_started", {"job": args.job})
         if args.job != "assess":
             trial.start_communication_capture()
+        trial.journal.timing_phase("camera_evidence")
         trial.recorder.start()
         trial.event("recorder_ready")
+        trial.timing_phase("unknown")
         if args.job:
             trial.single_job()
             return 0
@@ -1966,6 +2014,7 @@ def main() -> int:
         trial.event("trial_complete")
         return 0
     except Exception as issue:
+        trial.timing_phase("recovery")
         error = str(issue)
         trial.event("trial_error", error)
         if args.job:
@@ -2012,6 +2061,7 @@ def main() -> int:
             trial.event("failure_health_error", str(health_error))
         return 1
     finally:
+        trial.journal.timing_phase("camera_evidence")
         trial.recorder.stop()
         trial.event("recorder_stopped", {
             "frames": trial.recorder.frames, "error": trial.recorder.error,

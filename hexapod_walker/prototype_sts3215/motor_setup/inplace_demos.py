@@ -956,7 +956,8 @@ def ease_to_pose(bus: FeetechBus, goal: list[float], *,
                  contact_current_a: float | None = None,
                  log: MotionLog | None = None,
                  _admitted_start: list[float] | None = None,
-                 _arrival_read=None) -> bool:
+                 _arrival_read=None,
+                 _arrival_check=None) -> bool:
     """Slow glide to ``goal`` with ONE SyncWrite (servo-side trapezoid).
 
     Host-streamed intermediate poses restart each servo's profile every
@@ -972,12 +973,17 @@ def ease_to_pose(bus: FeetechBus, goal: list[float], *,
     ``_arrival_read`` opts that API path into verified arrival: it returns
     fresh complete robot_abs positions or None. Three distinct samples must
     reach the servo-relative tolerance; timeout raises without another write.
+    A stage with its own existing entry condition can supply ``_arrival_check``
+    on those robot_abs samples. It retains the same duration floor, fresh
+    three-sample confirmation, abort and timeout behavior.
     That API path retains its acknowledged goal on abort: rebasing all
     joints to encoders can remove loaded preload and drop the body. Ending
     polling does not prove that the retained servo-side profile stopped.
     """
     if _arrival_read is not None and (_admitted_start is None or contact_current_a is not None):
         raise ValueError("verified arrival requires an admitted start and no contact-stop shortcut")
+    if _arrival_check is not None and _arrival_read is None:
+        raise ValueError("a stage arrival condition requires verified fresh arrival reads")
     check = abort_check or (lambda: False)
     if _admitted_start is None:
         live = _live_robot_ids(bus)
@@ -1053,20 +1059,26 @@ def ease_to_pose(bus: FeetechBus, goal: list[float], *,
         if present is None:
             settled = 0
             continue
-        arrival_goal = goal
-        if _arrival_read is not None:
-            arrival_goal = robot_abs_to_servo_relative(goal)
-            present = robot_abs_to_servo_relative(present)
-        worst = 0.0
-        for joint, (g, p) in enumerate(zip(arrival_goal, present)):
-            if joint_to_servo_id(joint) not in live:
-                continue
-            worst = max(worst, abs(g - p))
+        if _arrival_check is not None:
+            reached = _arrival_check(goal, present)
+        else:
+            arrival_goal = goal
+            if _arrival_read is not None:
+                arrival_goal = robot_abs_to_servo_relative(goal)
+                present = robot_abs_to_servo_relative(present)
+            worst = 0.0
+            for joint, (g, p) in enumerate(zip(arrival_goal, present)):
+                if joint_to_servo_id(joint) not in live:
+                    continue
+                worst = max(worst, abs(g - p))
+            reached = worst <= SETTLE_DEG
         elapsed = time.monotonic() - t0
-        if worst <= SETTLE_DEG and elapsed >= min_before_settle:
+        if reached and elapsed >= min_before_settle:
             settled += 1
             if settled >= settle_needed:
-                print(f"  At {label} (settled, err ≤ {SETTLE_DEG}°).")
+                condition = ("stage entry verified" if _arrival_check is not None
+                             else f"settled, err ≤ {SETTLE_DEG}°")
+                print(f"  At {label} ({condition}).")
                 return True
         else:
             settled = 0

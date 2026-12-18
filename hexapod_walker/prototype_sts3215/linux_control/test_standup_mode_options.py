@@ -159,16 +159,59 @@ def test_lower_alignment_accepts_captured_servo_errors_without_timeout(lower_ali
     assert "align 5.00s" in result["timing"]
 
 
-@pytest.mark.parametrize("fault", ["hinge", "repeated", "stale", "partial", "abort"])
+@pytest.mark.parametrize("already_in_entry", [False, True])
+def test_lower_accepts_captured_entry_before_or_after_alignment(
+        lower_alignment, already_in_entry):
+    bench, trace, _, goal = lower_alignment
+    # 2026-12-18 09:16:46Z snapshot, after the MLP canary's alignment timeout.
+    # The raw W command selected the narrow penultimate frame: hip20.04,
+    # hinge83.23 (robot_abs tibia103.27), not the raw file's wide endpoint.
+    trace.arrival = [
+        -.17578125, 17.2265625, 100.458984375,
+        .17578125, 19.951171875, 103.095703125,
+        -.087890625, 18.896484375, 102.392578125,
+        -.17578125, 19.16015625, 102.12890625,
+        .263671875, 18.369140625, 101.337890625,
+        -.17578125, 19.951171875, 103.095703125,
+    ]
+    if already_in_entry:
+        bench.drive._max_delta_vs_present = lambda q: (
+            max(abs(g - p) for g, p in zip(q, trace.arrival)), 1)
+    result = bench.standup(mode="test", direction="down", speed=.25,
+                           force=True, sync_gen=1)
+    assert result["ok"], result
+    assert trace.starts == [goal]
+    assert trace.torques == [700, 1000]
+    if already_in_entry:
+        assert not trace.reads  # ordinary entry requires no alignment command
+        assert trace.stream[0][0] == 0.
+    else:
+        assert trace.writes[0] == (goal, {"speed": 40, "acc": 8})
+        assert len(trace.reads) == 51  # three fresh confirmations after the floor
+        assert trace.stream[0][0] == pytest.approx(5.)
+
+
+def test_lower_entry_uses_absolute_band_without_changing_pose_servo_tolerance(lower_alignment):
+    bench, trace, _, goal = lower_alignment
+    trace.arrival[1] += 2.
+    trace.arrival[2] -= 2.  # abs2deg meets entry; hinge4deg fails ordinary pose
+    result = bench.standup(mode="test", direction="down", speed=.25,
+                           force=True, sync_gen=1)
+    assert result["ok"], result
+    assert trace.starts == [goal]
+    assert trace.stream[0][0] == pytest.approx(5.)
+    assert demos.SETTLE_DEG == 2.5
+
+
+@pytest.mark.parametrize("fault", ["outside_entry", "repeated", "stale", "partial", "abort"])
 @pytest.mark.parametrize("final_read_failure", [False, True])
 def test_lower_alignment_failure_keeps_goal_without_stream_rewrite_or_limp(
         lower_alignment, fault, final_read_failure):
     bench, trace, _, goal = lower_alignment
 
     def corrupt(state, index):
-        if fault == "hinge":
-            state.joint_position[1] += np.deg2rad(2.)
-            state.joint_position[2] -= np.deg2rad(2.)  # abs2deg, hinge4deg
+        if fault == "outside_entry":
+            state.joint_position[1] += np.deg2rad(5.01)
         elif fault == "repeated":
             state.timing["snapshot_seq"] = 1
         elif fault == "stale":

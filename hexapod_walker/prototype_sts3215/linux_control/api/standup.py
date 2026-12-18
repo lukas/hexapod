@@ -34,6 +34,11 @@ def _standup_frames(keyframes):
     return [(servo_relative_to_robot_abs(q), seconds) for q, seconds in frames]
 
 
+def _entry_pose_reached(worst_robot_abs_deg: float) -> bool:
+    """The same robot_abs entry band before and after lower alignment."""
+    return 0.0 <= worst_robot_abs_deg <= 5.0
+
+
 def _continued_hold(drive, first):
     """Read independent command provenance under the caller's drive lock.
 
@@ -488,7 +493,7 @@ class StandupApi:
                             raise RuntimeError(error)
                         result["continued_hold_revision"] = proof["revision"]
                     worst0, _ = self.drive._max_delta_vs_present(q0)
-                if worst0 > 5.0 and not aborted and not continue_held:
+                if not _entry_pose_reached(worst0) and not aborted and not continue_held:
                     with self._lock:
                         self._cal_progress = {
                             "msg": f"{mode} {verb}: aligning"}
@@ -504,9 +509,10 @@ class StandupApi:
                         if down:
                             from .core import _pose_arrival_reader
                             from rl_move.robot_state import RobotStateEstimator
-                            # Replace the legacy position read with the same
-                            # coherent, fresh admission/arrival used by pose.
-                            # No additional health audit or loaded-goal rebase.
+                            # Use pose's fresh evidence, but the same entry
+                            # band as a lower that starts here. Requiring pose's
+                            # tighter servo arrival made an unchanged retry
+                            # succeed where this alignment timed out.
                             alignment_unverified = True
                             arrival_read = _pose_arrival_reader(RobotStateEstimator(d.bus))
                             start = arrival_read()
@@ -514,8 +520,12 @@ class StandupApi:
                                 raise RuntimeError(
                                     "lower alignment requires fresh complete positions; "
                                     "last goal retained, motion unverified")
-                            arrival = {"_admitted_start": start,
-                                       "_arrival_read": arrival_read}
+                            arrival = {
+                                "_admitted_start": start,
+                                "_arrival_read": arrival_read,
+                                "_arrival_check": lambda goal, present: _entry_pose_reached(
+                                    max(abs(g - p) for g, p in zip(goal, present))),
+                            }
                         ok = ease_to_pose(
                             d.bus, q0,
                             abort_check=self._demo_abort.is_set,

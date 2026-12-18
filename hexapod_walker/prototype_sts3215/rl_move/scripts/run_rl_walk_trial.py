@@ -1054,24 +1054,26 @@ class Trial:
         self.timing_phase("telemetry")
         last: dict[str, Any] = {}
         while time.monotonic() < deadline:
-            state = self.request("/api/rl/state")
+            # The worker endpoint already includes demo progress and results.
+            # The dashboard aggregate also scans every joint's pose and builds
+            # plant/IMU/robot state again; health is sampled separately below.
+            state = self.request("/api/calibrate")
             if not isinstance(state, dict):
                 raise RuntimeError(f"invalid RL state: {state}")
             last = state
-            calibrate = state.get("calibrate") or {}
             robot = state.get("robot") or {}
-            demo = robot.get("demo") or calibrate.get("demo") or {}
-            running = bool(calibrate.get("running") or demo.get("running"))
+            demo = robot.get("demo") or state.get("demo") or {}
+            running = bool(state.get("running") or demo.get("running"))
             if running and not saw_running:
                 self.timing_phase("controller_active")
             if getattr(self, "journal", None):
                 self.journal.controller_progress(demo)
             saw_running = saw_running or running
             self.sample()
-            result = calibrate.get("result")
+            result = state.get("result")
             if not running and (saw_running or result is not None):
                 self.timing_phase("camera_evidence")
-                self.event(f"{label}_terminal", result or calibrate)
+                self.event(f"{label}_terminal", result or state)
                 return result if isinstance(result, dict) else {"ok": False, "error": "no result"}
             time.sleep(0.35)
         raise RuntimeError(f"{label} timed out; last state: {last}")

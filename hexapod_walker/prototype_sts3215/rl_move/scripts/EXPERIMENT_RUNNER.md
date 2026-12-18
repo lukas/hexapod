@@ -1,4 +1,4 @@
-# Bounded experiment execution and review
+# Experiment execution and ownership
 
 `run_rl_walk_trial` keeps the existing controller, recorder and health guard.
 One process owns the bounded execution and writes a compact `checkpoint.json`;
@@ -9,6 +9,40 @@ evidence, never authority to resume motion after a pause or restart.
 
 Campaign authorization comes from the current operator instructions. A saved
 checkpoint or this implementation guide does not grant motion admission.
+
+## Component boundaries
+
+| Responsibility | Existing owner | Boundary |
+| --- | --- | --- |
+| Select a hypothesis and experiment | Interactive assessment owner, or the RL campaign orchestrator for simulation training | Chooses bounded work; does not implement a second servo loop |
+| Run a physical trial | This runner, or Robot Lab v2's queued runner | Owns the requested sequence, monitoring and final artifacts |
+| Admit and execute robot motion | Onboard controller worker and bus guards | Owns live robot state, stop behavior and physical protection |
+| Capture camera input | Existing preview service, or runner-owned native capture | `--vision-frame-url` reuses the service; omitting it selects native capture |
+| Publish evidence | Local run files, then the independent Labbook ingester | Recording, ingestion and review do not authorize motion |
+| Review progress and costs | Offline efficiency review and the advisory metaagent | Reports findings; does not dispatch hardware work |
+
+The cloud RL orchestrator, Robot Lab v2's experiment queue, and the fleet/pose
+service in `robot-lab` are different components. A paused queue does not stop an
+independently launched assessment runner. Labbook and W&B preserve different
+evidence: physical source-timed records and training metrics respectively.
+
+The normal command path is experiment owner → bounded runner → onboard
+controller → servo bus. This guide describes that path; it does not introduce a
+new coordinator or prerequisite for an experiment.
+
+## Status reads
+
+`wait_job()` reads the existing `/api/calibrate` worker result/progress endpoint
+and separately samples health. It does not poll the dashboard aggregate
+`/api/rl/state`, whose `pose()` scans all 18 joint positions and which also
+rebuilds plant, IMU and robot metadata already included in `/api/calibrate`.
+The dashboard endpoint remains available for its UI callers.
+
+Drive, course and joystick trials use the stop response's terminal result when
+the controller explicitly reports an inactive session and a valid result.
+Pending or incomplete responses use the existing worker wait. A failed terminal
+result remains a failure. Camera checks, health sampling, source freshness and
+original-error precedence are retained.
 
 ## Assessment and support
 
@@ -30,6 +64,8 @@ created at the runner's event time, never restamped by ingestion. The independen
 Labbook ingester owns delivery and receipts. Outbox/checkpoint write failures are
 reported and counted; they do not remove physical support. No additional live
 preflight reads or camera owners are added, and no clip is implicitly requested.
+Without an outbox the runner writes its local checkpoint without constructing
+an unused publication event.
 The local Labbook observer consumes `/Users/lukas/.hexapod/labbook-outbox`; that
 directory can be supplied as the outbox for an authorized runner. Lifecycle
 records link to existing local checkpoint/review/audit files.
@@ -54,12 +90,11 @@ HEAD is not proof of deployed code. The run defaults to its unique output name;
 from controller results or their bound, already downloaded debug header. Missing
 identity stays unknown. Summaries no longer reread a generic configured slot.
 
-The checkpoint separates HTTP response bytes from review response bytes. Review
-budgets default to 6 decisions, 8 summaries, 64 KiB responses and 48,000 context
-tokens per run. These are workflow budgets, not thresholds that terminate safety
-sampling or control. The runner records its own summary and request counters;
-external model usage must come from measured public execution metadata. Zero
-runner decision calls does not claim that the surrounding chat used no model.
+The checkpoint separates HTTP response bytes from review response bytes. Its
+default review budgets (6 decisions, 8 summaries, 64 KiB responses and 48,000
+context tokens) are diagnostic counters; they do not terminate safety sampling
+or control. External model usage comes from measured execution metadata. Zero
+runner decision calls does not mean the surrounding chat used no model.
 High-rate drive samples remain in `events.csv`; stdout emits bounded transition
 messages, not one full telemetry dump per poll. `stdout_bytes` and suppressed
 sample-summary counts make that reduction inspectable without deleting evidence.
@@ -90,26 +125,13 @@ more than 2,000 events. Runner metadata collection also caps at 2,000 events,
 counts dropped metadata, and marks report coverage; it never drops safety reads.
 Review has no network/model invocation or automatic edit.
 
-Each backlog item has a stable rule ID, count, bounded evidence IDs, affected
-runs and a reusable-code or best-practice proposal. Repeated unchanged reads,
-plans, unnecessary polling, duplicate documentation and budget overruns are
-deduplicated. Safety observations are exempt from polling/read deduplication.
-
-Machine-owned routine work is health sampling/voting, elapsed assessment,
-checkpoint updates, lifecycle timestamps, outbox persistence, identity extraction,
-usage arithmetic and deduplication. A model is needed at a new hypothesis or
-interpretation boundary, not for each read, unchanged plan or copied summary.
-
-Run the review once after a bounded batch. Three identical non-safety reads or
-plans, four consecutive polls with unchanged state, two copies of a document,
-or any per-run budget overrun qualify an item for one small refactor task.
-Review the evidence IDs first; implement a reusable function for repeated
-operations or one canonical best-practice entry for a repeated procedural rule.
-Future edits stay in an isolated offline branch with fixture replay and ordinary
-review. The reviewer does not create recursive model tasks, auto-edit the live
-controller, deploy, or change campaign authorization. The elapsed assessment,
-compact checkpoint, local lifecycle outbox and local policy-summary extraction
-are the concrete simplifications implemented in this change.
+Backlog entries contain stable rule IDs and bounded evidence references.
+Repeated reads, plans and documentation are advisory findings, not new trial
+gates or automatically queued repair tasks. Safety observations are exempt from
+polling deduplication. The review does not create model tasks, edit the live
+controller, deploy, or change campaign authorization. Routine sampling,
+checkpoints and ingestion stay in code; interpretation belongs at experiment
+boundaries.
 
 The synthetic benchmark compares the same 151 fresh safety acquisitions over
 30 seconds. Its explicit per-sample external-bookkeeping baseline has 151

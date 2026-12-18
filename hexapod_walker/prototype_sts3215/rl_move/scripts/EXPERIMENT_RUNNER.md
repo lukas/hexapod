@@ -15,6 +15,11 @@ HTTP counts, measured response bytes, and up to three deterministic improvement
 recommendations. `stdout_bytes` counts event messages, excluding readiness and
 result-path markers. Missing observations and external model usage stay unknown.
 The recorded last observation is historical, not a fresh claim about the robot.
+Walking trials automatically reuse `hardware_walk_benchmark.analyze_trial` after
+recording ends. `walk_metrics.json` retains full bound-trace analysis; `result.json`
+includes cadence, current and body-motion measurements for up to eight episodes.
+Missing or damaged evidence stays explicit. These descriptive measurements do
+not establish calibrated foot slip, impact, displacement or hardware qualification.
 
 Finalization stops the existing recording owner, collects communication evidence,
 closes files and publishes one final lifecycle event. Repeated finalization on

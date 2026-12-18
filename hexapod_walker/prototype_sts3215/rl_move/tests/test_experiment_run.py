@@ -383,7 +383,7 @@ def test_usage_zero_is_scoped_to_reviewer_and_external_campaign_remains_unknown(
 
 
 @pytest.mark.parametrize("ok,error,status", [(True, None, "completed"),
-    (False, "controller timeout", "failed"), (False, None, "incomplete")])
+    (False, "controller timeout", "failed"), (False, "", "failed"), (False, None, "incomplete")])
 def test_compact_final_result_preserves_unknowns_and_finalizes_once(tmp_path, ok, error, status):
     journal = journal_module.RunJournal(tmp_path, run_id="one-run", outbox=tmp_path / "outbox")
     summary = {"execution": {"ok": ok}, "error": error, "results": []}
@@ -421,7 +421,8 @@ def test_completed_assessment_does_not_hide_hardware_fault_or_missing_evidence(t
     assert result["hardware"]["success"] is None
 
 
-def test_cleanup_failure_still_collects_and_closes_once_without_commands(tmp_path, monkeypatch):
+@pytest.mark.parametrize("original_error", ["original controller error", ""])
+def test_cleanup_failure_still_collects_and_closes_once_without_commands(tmp_path, monkeypatch, original_error):
     calls = []
     trial = runner.Trial.__new__(runner.Trial)
     trial.args = SimpleNamespace(job="walk", phases=["forward"], speed_m_s=.08,
@@ -435,10 +436,15 @@ def test_cleanup_failure_still_collects_and_closes_once_without_commands(tmp_pat
     trial.collect_communication_capture = lambda: calls.append("collect")
     trial.close = lambda: calls.append("close")
     trial.request = lambda *_: pytest.fail("finalization must not control hardware")
-    result = trial.finalize(error="original controller error")
+    def broken_stdout(*args, **kwargs):
+        raise BrokenPipeError("closed stdout")
+    monkeypatch.setattr("builtins.print", broken_stdout)
+    result = trial.finalize(error=original_error)
     assert trial.finalize() is result
     assert calls == ["stop recorder", "collect", "close"]
-    assert result["execution"]["error"] == "original controller error"
+    assert result["execution"]["error"] == original_error
+    assert result["execution"]["status"] == "failed"
+    assert any("closed stdout" in item for item in result["logging_errors"])
     assert any("camera writer failed" in item for item in result["logging_errors"])
     assert (tmp_path / "summary.json").is_file()
 
@@ -458,3 +464,45 @@ def test_failed_labbook_publication_is_visible_and_not_retried_by_finalization(t
     assert len(attempts) == 1
     assert result["labbook"]["status"] == "publication_unverified"
     assert result["logging_errors"] == ["OSError: outbox unavailable"]
+
+
+def test_finalization_scores_only_bound_walk_trace_and_keeps_support_unknown(tmp_path):
+    trace = tmp_path / "robot_rl_drive_fixture.csv"
+    with trace.open("w") as stream:
+        writer = csv.DictWriter(stream, fieldnames=["phase", "t_s", "mono_s", "learned_policy_active",
+            "gyro_x_dps", "gyro_y_dps", "gyro_z_dps", "body_roll_deg", "body_pitch_deg"])
+        writer.writeheader()
+        for index, pitch in enumerate((-1, 1, -.5)):
+            writer.writerow(dict(phase="walk", t_s=index*.02, mono_s=5+index*.02,
+                learned_policy_active=True, gyro_x_dps=3, gyro_y_dps=4, gyro_z_dps=0,
+                body_roll_deg=0, body_pitch_deg=pitch))
+    summary = {"execution": {"ok": True}, "error": None,
+        "policy": [{"phase": "forward", "name": "fixture"}], "results": [
+            {"phase": "forward", "result": {"mode": "drive", "ok": True, "max_current_a": .2},
+             "robot_logs": [trace.name], "request": {"vx": .08, "vy": 0}},
+            {"phase": "planned_lower", "result": {"mode": "lower", "ok": True},
+             "robot_logs": [trace.name]}]}
+    journal = journal_module.RunJournal(tmp_path, run_id="metrics")
+    result = journal.finalize(summary, phase="done")
+    assert len(result["walking"]["episodes"]) == 1
+    metrics = result["walking"]["episodes"][0]
+    assert metrics["gyro_vector_dps"]["rms"] == 5
+    assert metrics["body_tilt"]["pitch"]["peak_to_peak_deg"] == 2
+    assert metrics["tick_p95_ms"] == pytest.approx(20)
+    assert result["hardware"]["support_verified"] is None
+    assert result["walking"]["hardware_qualification"] is False
+    assert (tmp_path / "walk_metrics.json").is_file()
+
+
+def test_analysis_failure_preserves_result_and_reports_unknown_metrics(tmp_path, monkeypatch):
+    from rl_move.scripts import hardware_walk_benchmark
+    def unavailable(_):
+        raise ValueError("damaged bound trace")
+    monkeypatch.setattr(hardware_walk_benchmark, "analyze_trial", unavailable)
+    journal = journal_module.RunJournal(tmp_path, run_id="metrics-error")
+    result = journal.finalize({"execution": {"ok": False}, "error": "original control error",
+        "results": [{"result": {"mode": "drive"}}]}, phase="done")
+    assert result["execution"]["error"] == "original control error"
+    assert result["walking"]["status"] == "analysis_error"
+    assert result["walking"]["episodes"] == []
+    assert (tmp_path / "brief.md").is_file()

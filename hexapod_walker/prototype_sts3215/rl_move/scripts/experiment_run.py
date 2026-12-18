@@ -304,6 +304,33 @@ class RunJournal:
             self.state["efficiency_review_error"] = str(error)[:300]
         self.checkpoint(force=True)
 
+    def walking_metrics(self, summary: dict) -> dict:
+        """Reuse the bound-trace analyzer after motion and recording end."""
+        from rl_move.scripts.hardware_walk_benchmark import analyze_trial, is_walk_entry
+        if not any(is_walk_entry(item) for item in summary.get("results", [])):
+            return {"status": "not_requested", "episodes": []}
+        try:
+            report = analyze_trial(self.path.parent)
+            atomic_json(self.path.parent / "walk_metrics.json", report)
+            episodes = []
+            for item in report["episodes"][:8]:
+                attitude = item["attitude"]
+                episodes.append({"phase": item["phase"], "request": item["request"],
+                    "policy": item["policy"],
+                    "continuous_sample_span_s": item["engaged_wall"]["seconds"],
+                    "tick_p95_ms": item["wall_tick_interval_ms"]["p95"],
+                    "peak_servo_current_a": item["recorded_peak_servo_current_a"],
+                    "attitude_available": attitude["available"],
+                    "gyro_vector_dps": attitude.get("gyro_vector_dps"),
+                    "body_tilt": attitude.get("body_tilt")})
+            return {"status": "analyzed" if episodes else "missing_bound_evidence",
+                    "episodes": episodes, "omitted_episodes": max(0, len(report["episodes"]) - 8),
+                    "report": "walk_metrics.json", "hardware_qualification": False,
+                    "limits": "Descriptive trace metrics only; no calibrated slip, impact, displacement or smoothness qualification."}
+        except Exception as error:
+            self.error(error)
+            return {"status": "analysis_error", "error": str(error)[:300], "episodes": []}
+
     def finalize(self, summary: dict, *, phase: str,
                  external_audit: Path | None = None, usage_receipt: Path | None = None) -> dict:
         """Publish one local outcome and one final lifecycle event, without hardware I/O.
@@ -315,7 +342,7 @@ class RunJournal:
         if self.final_result is not None:
             return self.final_result
         execution = summary["execution"]
-        status = "completed" if execution["ok"] else "failed" if summary.get("error") else "incomplete"
+        status = "completed" if execution["ok"] else "failed" if summary.get("error") is not None else "incomplete"
         self.state.update(phase=phase, status=status)
         self.usage["summary_calls"] += 1
         self.audit_event("usage", "final_summary", summary_calls=1)
@@ -325,13 +352,13 @@ class RunJournal:
         output = self.path.parent
         evidence_names = ("summary.json", "checkpoint.json", "efficiency_review.json",
                           "efficiency_audit.jsonl", "camera_raw.mp4", "camera_timestamps.csv",
-                          "telemetry.csv", "feedback.jsonl", "events.csv")
+                          "telemetry.csv", "feedback.jsonl", "events.csv", "walk_metrics.json")
         receipt = str(usage_receipt.resolve()) if usage_receipt else None
         review = self.review_report or {}
         health = self.state.get("last_health")
         hardware = {
             "status": "requires_evidence_review" if execution["ok"] else "not_assessed_after_runner_error"
-                      if summary.get("error") else "evidence_incomplete",
+                      if summary.get("error") is not None else "evidence_incomplete",
             "success": None, "support_verified": None, "torque_release_authorized": False,
             "last_observation_at": self.state.get("last_source_at"),
             "last_observation_healthy": health.get("healthy") if health else None,
@@ -377,6 +404,7 @@ class RunJournal:
         self.final_result = result
         try:
             atomic_json(output / "summary.json", summary)
+            result["walking"] = self.walking_metrics(summary)
             result["evidence"] = [str((output / name).resolve()) for name in evidence_names
                                   if (output / name).is_file()]
             atomic_json(output / "result.json", result)

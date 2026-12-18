@@ -2023,18 +2023,23 @@ class Trial:
                 })
             except Exception as issue:
                 self.journal.error(issue)
-                error = error or f"recorder cleanup failed: {issue}"
+                if error is None:
+                    error = f"recorder cleanup failed: {issue}"
             if self.args.job != "assess":
                 try:
                     self.collect_communication_capture()
                 except Exception as issue:
                     self.journal.error(issue)
-                    error = error or f"communication capture cleanup failed: {issue}"
+                    if error is None:
+                        error = f"communication capture cleanup failed: {issue}"
             result = self.write_summary(error=error)
             if result is not None:
-                print(f"RESULT={self.output_dir / 'result.json'} "
-                      f"execution={result['execution']['status']} "
-                      f"hardware={result['hardware']['status']}", flush=True)
+                try:
+                    print(f"RESULT={self.output_dir / 'result.json'} "
+                          f"execution={result['execution']['status']} "
+                          f"hardware={result['hardware']['status']}", flush=True)
+                except OSError as issue:
+                    self.journal.error(issue)
             return result
         finally:
             self.close()

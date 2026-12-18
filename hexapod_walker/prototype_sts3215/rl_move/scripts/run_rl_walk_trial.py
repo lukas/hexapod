@@ -5,7 +5,9 @@ The timed legs use ``/api/rl/walk``. The optional course uses the persistent
 drive API with translation-only heartbeats; it never sends yaw. A
 normal trial starts from verified logical zero, runs the known STEP transition
 to the simulator walk-ready pose, records each policy episode, then performs a
-planned STEP lower and limps. Robot-side policy guards remain authoritative.
+planned STEP lower. ``--learned-rise`` selects learned rise and lower roles
+together. Job completion preserves the controller output; it does not verify
+landing or request limp. Robot-side policy guards remain authoritative.
 
 ``--job stand|lower|walk --recover-from-present`` explicitly requests the
 selected role's evaluated measured-entry path, with no automatic transition.
@@ -1658,10 +1660,16 @@ class Trial:
 
     def planned_lower(self) -> None:
         self.phase = "planned_lower"
+        learned_lower = self.args.learned_rise
         lower_preflight = self.request("/api/rl/preflight?mode=lower")
         self.event("lower_preflight", lower_preflight)
         if (not isinstance(lower_preflight, dict)
                 or not lower_preflight.get("ok")):
+            if learned_lower:
+                raise RuntimeError(
+                    f"learned lower preflight refused; no STEP re-settle: "
+                    f"{lower_preflight}"
+                )
             # A drive stop hands off to the learned hold policy, whose quiet
             # pose can be a few tenths outside the STEP lower's walk-ready
             # envelope.  Re-settle through the established STEP stand route
@@ -1701,15 +1709,22 @@ class Trial:
                     f"lower preflight still failed after re-settle: "
                     f"{lower_preflight}"
                 )
-        reply = self.request("/api/rl/lower", {})
+        reply = self.request("/api/rl/lower", {"learned": True} if learned_lower else {})
         self.event("lower_start", reply)
         if not isinstance(reply, dict) or not reply.get("ok"):
             raise RuntimeError(f"lower refused: {reply}")
         result = self.wait_job("lower", 45.0)
         if not result.get("ok"):
             raise RuntimeError(f"lower failed: {result}")
-        limp = _request(self.base, "/cmd", text_body="X", timeout=5.0)
-        self.event("planned_limp", limp)
+        # A timed worker completing does not establish foot contact or a
+        # supported landing. Preserve its output; ordinary completion does not
+        # authorize dropping torque. Confirmed-fault stops remain unchanged.
+        completion = {
+            "phase": self.phase, "learned": learned_lower, "result": result,
+            "landing_verified": False, "limp_requested": False,
+        }
+        self.results.append(completion)
+        self.event("planned_lower_complete", completion)
         self.motion_started = False
         self.completed = True
 
@@ -1796,8 +1811,8 @@ def main() -> int:
     )
     parser.add_argument(
         "--learned-rise", action="store_true",
-        help=("opt in to the explicit stand-role RL rise instead of the "
-              "known STEP rise; requires a runnable stand role"),
+        help=("opt in to learned rise and planned lower instead of STEP; "
+              "requires runnable stand and lower roles"),
     )
     parser.add_argument(
         "--learned-rise-tilt-trip-deg", type=float, default=8.0,

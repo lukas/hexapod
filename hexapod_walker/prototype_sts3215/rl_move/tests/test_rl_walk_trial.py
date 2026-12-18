@@ -43,6 +43,64 @@ def test_single_job_requests_preserve_ordinary_defaults(job):
         assert actual == (f"/api/rl/{job}", body)
 
 
+@pytest.mark.parametrize("learned", [False, True])
+def test_planned_lower_pairs_learned_rise_without_timer_authorized_limp(monkeypatch, learned):
+    trial = walk_trial.Trial.__new__(walk_trial.Trial)
+    trial.args = _job_args(None, learned_rise=learned)
+    trial.base = "http://offline.invalid"
+    trial.motion_started, trial.completed = True, False
+    trial.results = []
+    calls, events = [], []
+    trial.event = lambda name, detail: events.append((name, detail))
+
+    def request(path, body=None):
+        calls.append((path, body))
+        assert path in ("/api/rl/preflight?mode=lower", "/api/rl/lower")
+        return {"ok": True}
+
+    trial.request = request
+    # A worker's successful timed result deliberately contains no landing proof.
+    terminal = {"ok": True, "mode": "lower", "duration_s": 6.0}
+    trial.wait_job = lambda *_: terminal
+    monkeypatch.setattr(walk_trial, "_request", lambda *a, **k: pytest.fail("no HTTP or torque-off"))
+
+    trial.planned_lower()
+
+    assert calls == [("/api/rl/preflight?mode=lower", None),
+                     ("/api/rl/lower", {"learned": True} if learned else {})]
+    assert trial.completed and not trial.motion_started
+    assert trial.results[-1] == {
+        "phase": "planned_lower", "learned": learned, "result": terminal,
+        "landing_verified": False, "limp_requested": False,
+    }
+    assert events[-1] == ("planned_lower_complete", trial.results[-1])
+
+
+@pytest.mark.parametrize("preflight", [{"ok": False, "error": "start pose outside envelope"}, None])
+def test_learned_lower_preflight_refusal_never_falls_back_to_step(monkeypatch, preflight):
+    trial = walk_trial.Trial.__new__(walk_trial.Trial)
+    trial.args = _job_args(None, learned_rise=True)
+    trial.motion_started, trial.completed = True, False
+    trial.results = []
+    trial.event = lambda *a: None
+    calls = []
+
+    def request(path, body=None):
+        calls.append((path, body))
+        assert path == "/api/rl/preflight?mode=lower" and body is None
+        return preflight
+
+    trial.request = request
+    trial.wait_job = lambda *_: pytest.fail("no posture job after refusal")
+    monkeypatch.setattr(walk_trial, "_request", lambda *a, **k: pytest.fail("no HTTP or torque-off"))
+
+    with pytest.raises(RuntimeError, match="learned lower preflight refused"):
+        trial.planned_lower()
+
+    assert calls == [("/api/rl/preflight?mode=lower", None)]
+    assert not trial.completed and trial.results == []
+
+
 @pytest.mark.parametrize("job,speed,version,phase", [
     ("stand", .08, 1, "forward"), ("lower", .08, 1, "forward"),
     ("walk", .08, 1, "forward"), ("walk", .02, 1, "forward"),

@@ -20,7 +20,10 @@ def playback(monkeypatch):
     monkeypatch.setattr(stand, "_emit_servo_fb", lambda *a, **kw: None)
     monkeypatch.setattr("event_log.emit", lambda *a, **kw: None)
     trace = SimpleNamespace(writes=[], stream=[], starts=[], torques=[], guards=0,
-                            feedback_deg=None)
+                            feedback_deg=None, snapshots=[], health=[])
+    def read_snapshot():
+        trace.snapshots.append(clock.now)
+        return {"seq": len(trace.snapshots)}
     monkeypatch.setattr(demos, "_enable_torque", lambda *a: None)
     monkeypatch.setattr(demos, "_live_robot_ids", lambda bus: set(range(18)))
     monkeypatch.setattr(demos, "_set_torque_limit",
@@ -37,6 +40,7 @@ def playback(monkeypatch):
         telemetry_fault_joint = None
         last_fb = []
         def sample(self, bus, live):
+            trace.health.append(clock.now)
             self.last_fb = ([] if trace.feedback_deg is None else
                             [{"joint": 0, "deg": trace.feedback_deg}])
         def sweep_peak_a(self):
@@ -71,7 +75,8 @@ def playback(monkeypatch):
             self._demo_thread = None
             self._demo_status = ""
             self.drive = SimpleNamespace(
-                dry_run=False, bus=object(), armed=True, _lock=RLock(),
+                dry_run=False, bus=SimpleNamespace(read_snapshot=read_snapshot),
+                armed=True, _lock=RLock(),
                 gait=SimpleNamespace(stop=lambda: None),
                 _max_delta_vs_present=lambda q: (2.0, 0))
         def _load_standup(self):
@@ -169,3 +174,26 @@ def test_no_replant_refuses_sagged_down_before_motor_writes(playback):
     assert result["ok"] is False
     assert "mode disables replant" in result["error"]
     assert trace.writes == trace.stream == trace.torques == []
+
+
+def test_stand_worker_refreshes_snapshot_with_each_sparse_health_sweep(playback):
+    Bench, trace, _ = playback
+    bench = Bench({"replant": False, "adaptive_timing": False})
+    for frame in bench.mode["keyframes"]:
+        frame["s"] = 4.0
+    result = bench.standup(mode="test", force=True, sync_gen=1)
+    assert result["ok"], result
+    assert trace.snapshots == trace.health
+    assert len(trace.snapshots) > 20
+    assert max(b - a for a, b in zip(trace.snapshots, trace.snapshots[1:])) < 0.31
+    assert len(trace.snapshots) < len(trace.stream) / 3  # sparse, not every tick
+
+
+def test_direct_servo_bus_keeps_existing_health_path(playback):
+    Bench, trace, _ = playback
+    bench = Bench({"replant": False})
+    bench.drive.bus = object()  # direct USB bus has no MCU snapshot capability
+    result = bench.standup(mode="test", force=True, sync_gen=1)
+    assert result["ok"], result
+    assert trace.snapshots == []
+    assert trace.health

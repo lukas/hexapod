@@ -319,6 +319,17 @@ class StandupApi:
                 def stall_trip() -> bool:
                     return guard.check()
 
+                def sample_feedback() -> None:
+                    # MCU health reads do not refresh the position/IMU
+                    # snapshot. This worker owns the bus during demo mode,
+                    # so acquire that source alongside its existing sparse
+                    # sweep. Busy HTTP observers only consume this cache;
+                    # failed reads must leave its original timestamp intact.
+                    read_snapshot = getattr(d.bus, "read_snapshot", None)
+                    if callable(read_snapshot):
+                        read_snapshot()
+                    tracker.sample(d.bus, live)
+
                 def _replant(target_q: list[float]) -> bool:
                     """Re-seat all six feet at target_q, one tripod
                     at a time. Loaded feet cannot slide sideways
@@ -520,7 +531,7 @@ class StandupApi:
                         # feedback sweep costs real bus time —
                         # sample sparsely, mid-motion
                         s0 = time.monotonic()
-                        tracker.sample(d.bus, live)
+                        sample_feedback()
                         sample_s += time.monotonic() - s0
                         _emit_servo_fb(
                             f"{mode} {verb} t={t:.1f}s r={rate:.1f}",
@@ -631,7 +642,7 @@ class StandupApi:
                         _set_torque_limit(d.bus, live, 1000)
                         _write_pose(d.bus, qs[-1], live,
                                     speed=300, acc=40)
-                    tracker.sample(d.bus, live)
+                    sample_feedback()
                     _emit_servo_fb(f"{mode} {verb} settle",
                                    tracker, target=qs[-1])
                     settle_s = time.monotonic() - st0

@@ -526,7 +526,7 @@ def test_hold_write_failure_falls_back_to_limp(monkeypatch, tmp_path):
 
 
 def _fault_cleanup_run(monkeypatch, tmp_path, fault, *, torque_off_fails=False,
-                       n_ticks=6, throttle_feedback=False):
+                       n_ticks=6, throttle_feedback=False, feedback_failures=()):
     """Exercise real confirmation counters and a single ordered bus journal."""
     import sysid_runner
 
@@ -534,6 +534,7 @@ def _fault_cleanup_run(monkeypatch, tmp_path, fault, *, torque_off_fails=False,
 
     class FaultBus:
         feedback_polls = 0
+        fresh_runtime_feedback = 0
         position_reads = 0
         missing_reads = 0
         goals = 0
@@ -544,15 +545,21 @@ def _fault_cleanup_run(monkeypatch, tmp_path, fault, *, torque_off_fails=False,
             feedback = {j: {"volt": 12.0, "temp_c": 25.0, "current_a": 0.0}
                         for j in range(18)}
             if poll > 0:
+                if poll in feedback_failures:
+                    events.append(("feedback_exception", poll))
+                    raise OSError("feedback read failed")
+                self.fresh_runtime_feedback += 1
                 if fault == "hard_current":
                     feedback[0]["current_a"] = 4.0
-                    confirmed = poll == sysid_runner.HARD_CURRENT_TRIP_POLLS
+                    confirmed = (self.fresh_runtime_feedback
+                                 == sysid_runner.HARD_CURRENT_TRIP_POLLS)
                 elif fault == "overcurrent":
                     feedback[0]["current_a"] = 2.0
-                    confirmed = poll == 3
+                    confirmed = self.fresh_runtime_feedback == 3
                 elif fault == "temperature":
                     feedback[0]["temp_c"] = 60.0
-                    confirmed = poll == sysid_runner.TEMP_TRIP_POLLS
+                    confirmed = (self.fresh_runtime_feedback
+                                 == sysid_runner.TEMP_TRIP_POLLS)
                 else:
                     confirmed = False
                 if confirmed:
@@ -618,6 +625,34 @@ def _fault_cleanup_run(monkeypatch, tmp_path, fault, *, torque_off_fails=False,
     }, log_dir=tmp_path,
         abort_check=lambda: fault == "abort" and bus.goals >= 2)
     return result, events
+
+
+@pytest.mark.parametrize("fault", [None, "hard_current", "temperature"])
+def test_repeated_feedback_exceptions_preserve_fresh_confirmation_and_cleanup(
+        monkeypatch, tmp_path, capsys, fault):
+    # Successful fault samples arrive on attempts 1, 4 and 5. The two actual
+    # read exceptions must be counted, not raise UnboundLocalError or let the
+    # retained frame cast two more votes. Healthy position reads still flow.
+    result, events = _fault_cleanup_run(
+        monkeypatch, tmp_path, fault, feedback_failures=(2, 3))
+
+    assert result["feedback_read_errors"] == 2
+    assert [event for event in events if event[0] == "feedback_exception"] == [
+        ("feedback_exception", 2), ("feedback_exception", 3)]
+    warnings = capsys.readouterr().out
+    assert "reusing last frame (count 1)" in warnings
+    assert "reusing last frame (count 2)" in warnings
+    if fault is None:
+        assert result["ok"] is True
+        assert result["hard_fault"] is None
+        assert events[-2:] == [("limit", 1000), ("hold",)]
+    else:
+        assert result["hard_fault"] == {"kind": fault}
+        assert result["ticks_done"] == 4
+        assert sum(event[0] == "goal" for event in events) == 5
+        confirmed = events.index(("confirm", fault))
+        assert events[confirmed + 1:] == [("torque", False)]
+        assert result["torque_off_acknowledged"] is True
 
 
 @pytest.mark.parametrize("fault", ["hard_current", "temperature"])

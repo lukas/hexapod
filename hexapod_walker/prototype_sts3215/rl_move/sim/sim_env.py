@@ -256,6 +256,7 @@ class SimHexapodBalanceEnv(_GymBase):
         self._leg_mount_flex = leg_mount_flex_from_cfg(self.cfg)
         self._joint_series_flex = joint_series_flex_from_cfg(self.cfg)
         self._struct_comp = StructCompliance.from_cfg(self.cfg)
+        self._experimental_force_controller = None  # explicit offline replay scope only
         compliance_models = [
             name for name, enabled in (
                 ("struct_comp", self._struct_comp is not None),
@@ -1393,7 +1394,10 @@ class SimHexapodBalanceEnv(_GymBase):
                 target = self._backlash.apply(
                     target, self._backlash_prev_force)
             q = self.data.qpos[self._qadr]
-            if limp:
+            force_controller = self._experimental_force_controller
+            if force_controller is not None:
+                eff = force_controller.before_substep(target, torque_off=limp)
+            elif limp:
                 # Torque-off settling (reset only): the actuator reference
                 # follows q, leaving pure kv damping — how an operator
                 # lays the robot down before enabling hold.
@@ -1446,6 +1450,8 @@ class SimHexapodBalanceEnv(_GymBase):
                         self.data.xfrc_applied[self._pad_bids[i], 0:3] = (
                             0.0, 0.0, 0.0)
             mujoco.mj_step(self.model, self.data)
+            if force_controller is not None:
+                force_controller.after_substep()
             # Unconditional (was gated on self._backlash is not None):
             # the load-coupled latency mechanism (ServoProfile.tick's
             # load_nm) also reads this lagged reading, and computing it
@@ -1992,6 +1998,8 @@ class SimHexapodBalanceEnv(_GymBase):
         return self._logical_to_mujoco_q(q_start)
 
     def reset(self, *, seed: int | None = None, options: dict | None = None):
+        if self._experimental_force_controller is not None:
+            raise RuntimeError("detach experimental force controller before reset")
         del options
         q_start = self._reset_begin(seed)
 

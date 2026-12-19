@@ -259,3 +259,184 @@ def test_invalid_completion_rejected_before_preemption_or_motion(monkeypatch, co
     result = api.sysid_run(protocol)
     assert result["ok"] is False and "invalid sysid completion" in result["error"]
     assert bus.calls == [] and not api.drive.armed
+
+
+def _held_protocol():
+    return {'sysid_protocol': 1, 'name': 'held_entry', 'hz': 10,
+            'entry': {'kind': 'continue_held'},
+            'segments': [{'kind': 'rel_traj', 'active': [2], 't_s': [0., .1],
+                          'q_deg': [[0.] * 18, [0.] * 18]}]}
+
+
+def _held_api(monkeypatch):
+    from copy import deepcopy
+    from feetech_bus import robot_pose_to_raw_degrees, raw_degree_to_count
+    bus = _PoseBus(STAND)
+    bus.trims = [0.] * 18
+    bus.write_joint = lambda *a, **k: bus.calls.append(('joint', a, k))
+    raw = robot_pose_to_raw_degrees(STAND, bus.trims)
+    proof = dict(source='mcu_acknowledged_commands', revision=4, goal_deg=list(STAND),
+                 goal_counts=[raw_degree_to_count(j, value) for j, value in enumerate(raw)])
+    bus.acknowledged_hold = lambda: deepcopy(proof)
+    drive = _Drive(bus)
+    drive.armed = True
+    api = BenchAPI(drive)
+    monkeypatch.setattr(api, '_preempt_demo_thread', lambda **k: pytest.fail('held entry preempted a job'))
+    return api, bus, proof
+
+
+@pytest.mark.parametrize('refusal', ['disarmed', 'busy', 'pending', 'mode', 'hot', 'missing',
+                                     'foreign', 'malformed', 'counts', 'revision', 'no_force',
+                                     'caller_pose', 'belly'])
+def test_held_api_refuses_before_claim_or_write(monkeypatch, refusal):
+    import sysid_runner
+    api, bus, proof = _held_api(monkeypatch)
+    protocol = _held_protocol()
+    monkeypatch.setattr(sysid_runner, 'run_sysid_protocol', lambda *a, **k: pytest.fail('runner entered'))
+    if refusal == 'disarmed': api.drive.armed = False
+    elif refusal in ('busy', 'pending'):
+        api._demo_thread = threading.Thread(target=lambda: None)
+        if refusal == 'busy': monkeypatch.setattr(api._demo_thread, 'is_alive', lambda: True)
+    elif refusal == 'mode': api.drive.mode = 'demo'
+    elif refusal == 'hot': api._bus_hot = 1
+    elif refusal == 'missing': bus.acknowledged_hold = lambda: None
+    elif refusal == 'foreign': proof['source'] = 'encoders'
+    elif refusal == 'malformed': proof['goal_deg'] = [0.] * 17
+    elif refusal == 'counts': proof['goal_counts'][2] += 1
+    elif refusal == 'revision': proof['revision'] = None
+    elif refusal == 'caller_pose': protocol['entry']['goal_deg'] = list(STAND)
+    elif refusal == 'belly':
+        from feetech_bus import robot_pose_to_raw_degrees, raw_degree_to_count
+        proof['goal_deg'] = list(BELLY)
+        proof['goal_counts'] = [raw_degree_to_count(j, v) for j, v in enumerate(
+            robot_pose_to_raw_degrees(BELLY, bus.trims))]
+    generation, hot = api._demo_gen, api._bus_hot
+    result = api.sysid_run(protocol, force=refusal != 'no_force')
+    assert not result['ok'], result
+    assert not bus.calls and api._demo_gen == generation and api._bus_hot == hot
+
+
+@pytest.mark.parametrize('handoff', ['early_refusal', 'setup_abort', 'setup_disarm',
+                                    'setup_revision', 'setup_generation'])
+def test_held_api_rechecks_handoff_and_never_limps_refused_entry(monkeypatch, handoff):
+    import sysid_runner
+    api, bus, proof = _held_api(monkeypatch)
+    # A historical, completed driving command is not an active owner.
+    api._drive_cmd = object()
+
+    def runner(*a, held_entry, **k):
+        if handoff == 'early_refusal':
+            return {'ok': False, 'error': 'telemetry admission failed'}
+        try:
+            with held_entry() as (_proof, recheck):
+                if handoff == 'setup_abort': api._demo_abort.set()
+                elif handoff == 'setup_disarm': api.drive.armed = False
+                elif handoff == 'setup_revision': proof['revision'] += 1
+                elif handoff == 'setup_generation': api._demo_gen += 1
+                recheck()
+                pytest.fail('changed handoff was accepted')
+        except RuntimeError:
+            return {'ok': False, 'error': 'entry refused', 'entry_started': False}
+
+    monkeypatch.setattr(sysid_runner, 'run_sysid_protocol', runner)
+    assert api.sysid_run(_held_protocol(), force=True)['ok']
+    api._demo_thread.join(2.)
+    assert not api._demo_thread.is_alive()
+    assert not bus.calls and api._bus_hot == 0
+    if handoff != 'setup_generation':
+        assert not api._cal_result['ok']
+        assert api._cal_result['torque_state'] == ('unverified' if handoff == 'setup_disarm' else 'on')
+        assert not api._cal_result['limped']
+
+
+@pytest.mark.parametrize('outcome', ['success', 'abort', 'hard_fault', 'unknown'])
+def test_held_api_preserves_selected_completion_and_fault_semantics(monkeypatch, outcome):
+    import sysid_runner
+    api, bus, proof = _held_api(monkeypatch)
+    monkeypatch.setattr(api, '_load_standup', lambda: {'modes': {
+        'step_margin2': {'keyframes': [{'q_deg': BELLY, 's': 1.}]}}})
+    lowers = []
+
+    def lower(**kwargs):
+        lowers.append(kwargs)
+        api._cal_result = {'ok': True, 'csv': 'lower.csv'}
+        return {'ok': True}
+
+    monkeypatch.setattr(api, 'standup', lower)
+    def runner(*a, **k):
+        result = dict(ok=outcome == 'success', entry_started=True, torque_left_on=True,
+                      csv='original-probe.csv', ticks_done=350)
+        if outcome == 'abort': result.update(aborted=True, error='aborted')
+        elif outcome == 'hard_fault': result.update(hard_fault={'kind': 'overcurrent'}, torque_left_on=False)
+        elif outcome == 'unknown':
+            bus.acknowledged_hold = lambda: None
+            result.update(ok=True, torque_left_on=None)
+        return result
+    monkeypatch.setattr(sysid_runner, 'run_sysid_protocol', runner)
+    protocol = _held_protocol()
+    if outcome != 'unknown': protocol['completion'] = dict(COMPLETION)
+    assert api.sysid_run(protocol, force=True)['ok']
+    api._demo_thread.join(2.)
+    assert not api._demo_thread.is_alive()
+    result = api._cal_result
+    assert result['csv'] == 'original-probe.csv' and result['ticks_done'] == 350
+    if outcome == 'success':
+        assert len(lowers) == 1 and not bus.calls
+        assert lowers[0]['mode'] == 'step_margin2' and lowers[0]['speed'] == .25
+        assert result['ok'] and result['torque_state'] == 'on'
+    elif outcome == 'hard_fault':
+        assert not lowers and bus.calls == [('enable_all_torque', False)]
+    elif outcome == 'unknown':
+        assert not result['ok'] and result['torque_state'] == 'unverified'
+        assert not lowers and not bus.calls
+    else:
+        assert not lowers and not bus.calls and result['torque_state'] == 'on'
+
+
+@pytest.mark.parametrize('replace_owner', [False, True])
+def test_held_api_reserves_pending_owner_and_rechecks_before_drive_mutation(monkeypatch, replace_owner):
+    api, bus, _ = _held_api(monkeypatch)
+    monkeypatch.setattr(threading.Thread, 'start', lambda thread: None)
+    monkeypatch.setattr(api.drive.gait, 'stop', lambda: pytest.fail('stale worker changed gait'))
+    assert api.sysid_run(_held_protocol(), force=True)['ok']
+    pending = api._demo_thread
+    assert pending.ident is None
+    assert not api.sysid_run(_held_protocol(), force=True)['ok']
+    if replace_owner:
+        api._demo_gen += 1
+    else:
+        api._demo_abort.set()
+    pending.run()
+    assert api.drive.mode == 'idle' and api.drive.armed
+    assert api._bus_hot == 0 and not bus.calls
+
+
+@pytest.mark.parametrize('starts_during_stop', [False, True])
+def test_stop_demo_revokes_pending_held_worker_before_start(monkeypatch, starts_during_stop):
+    from api.demos import DemosApi
+    api, bus, _ = _held_api(monkeypatch)
+    monkeypatch.setattr(api, '_preempt_demo_thread', DemosApi._preempt_demo_thread.__get__(api))
+    start = threading.Thread.start
+    monkeypatch.setattr(threading.Thread, 'start', lambda thread: None)
+    monkeypatch.setattr(api.drive.gait, 'stop', lambda: pytest.fail('cancelled worker changed gait'))
+    # State rendering is unrelated to cancelling the actual reserved owner.
+    monkeypatch.setattr(api, 'robot_state', lambda **k: {'armed': api.drive.armed})
+    assert api.sysid_run(_held_protocol(), force=True)['ok']
+    pending = api._demo_thread
+    if starts_during_stop:
+        is_alive = pending.is_alive
+        def release_during_liveness_check():
+            monkeypatch.setattr(pending, 'is_alive', is_alive)
+            start(pending)
+            return False  # The pre-start liveness result raced with start().
+        monkeypatch.setattr(pending, 'is_alive', release_during_liveness_check)
+    stopped = api.stop_demo()
+    assert stopped['ok'] and stopped['worker_stopped']
+    if starts_during_stop:
+        pending.join(2.)
+        assert not pending.is_alive()
+    else:
+        assert api._demo_thread is None
+        pending.run()  # Release paused start after the real Stop action returned.
+    assert api.drive.mode == 'idle' and api.drive.armed
+    assert api._bus_hot == 0 and not bus.calls

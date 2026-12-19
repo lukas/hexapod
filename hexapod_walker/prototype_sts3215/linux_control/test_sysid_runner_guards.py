@@ -723,3 +723,114 @@ def test_healthy_completion_and_software_abort_retain_hold(monkeypatch, tmp_path
     assert result["torque_off_acknowledged"] is False
     assert events[-2:] == [("limit", 1000), ("hold",)]
     assert not any(event[0] in ("torque", "legacy_limp") for event in events)
+
+
+@pytest.mark.parametrize('stop', ['complete', 'abort', 'hard_write', 'changed_admission',
+                                 'changed_setup', 'unknown_cleanup'])
+def test_held_entry_preserves_targets_and_canonical_knee_boundary(monkeypatch, tmp_path, stop):
+    from contextlib import contextmanager
+    from copy import deepcopy
+    import csv
+    import sysid_runner
+    from hexapod_core.joint_frame import robot_abs_to_servo_relative, servo_relative_to_robot_abs
+    from feetech_bus import robot_pose_to_raw_degrees, raw_degree_to_count
+
+    held = [0., 20., 100.] * 6
+    measured = [0., 18., 93.] * 6  # Loaded lag must never become the support target.
+    calls = []
+
+    class HeldBus:
+        revision = 1
+        polls = 0
+        goals = robot_abs_to_servo_relative(held)
+        writes = 0
+        on = True
+
+        def acknowledged_hold(self):
+            if not self.on or (stop == 'unknown_cleanup' and self.writes == 3):
+                return None
+            degrees = servo_relative_to_robot_abs(self.goals)
+            raw = robot_pose_to_raw_degrees(degrees, [0.] * 18)
+            return dict(source='mcu_acknowledged_commands', revision=self.revision,
+                        goal_deg=degrees,
+                        goal_counts=[raw_degree_to_count(j, v) for j, v in enumerate(raw)])
+
+        def read_snapshot(self):
+            return _snap(dict(enumerate(measured)))
+
+        def read_all_feedback(self):
+            self.polls += 1
+            if stop == 'changed_admission' and self.polls == 3:
+                self.revision += 1
+            return {j: {'volt': 12., 'temp_c': 25., 'current_a': .1} for j in range(18)}
+
+        def write_joint(self, joint, value, **kwargs):
+            calls.append(('joint', joint, value, kwargs))
+            if stop == 'hard_write':
+                raise RuntimeError('lost write acknowledgement')
+            self.goals[joint] = value
+            self.writes += 1
+            self.revision += 1
+
+        def enable_all_torque(self, on):
+            calls.append(('torque', on))
+            self.on = on
+
+    bus = HeldBus()
+    initial = deepcopy(bus.acknowledged_hold())
+
+    @contextmanager
+    def owner():
+        def check():
+            if bus.acknowledged_hold() != initial:
+                raise RuntimeError('held owner changed')
+            return deepcopy(initial)
+        yield check(), check
+
+    def torque_limit(_bus, _ids, value):
+        calls.append(('limit', value))
+        if stop == 'changed_setup':
+            bus.revision += 1
+
+    monkeypatch.setitem(sys.modules, 'inplace_demos', types.SimpleNamespace(
+        _live_robot_ids=lambda bus: {sysid_runner.joint_to_servo_id(j) for j in range(18)},
+        _set_torque_limit=torque_limit,
+        _enable_torque=lambda *a: calls.append(('unexpected_enable',)),
+        _limp_all=lambda *a: calls.append(('unexpected_limp',)),
+        _write_pose=lambda *a, **k: calls.append(('unexpected_pose',)),
+    ))
+    monkeypatch.setattr(sysid_runner.time, 'sleep', lambda seconds: None)
+    rows = [[0.] * 18 for _ in range(3)]
+    rows[1][2] = 2.
+    protocol = dict(sysid_protocol=1, name='held', hz=10, soft_torque=700,
+                    entry={'kind': 'continue_held'}, segments=[dict(
+                    kind='rel_traj', active=[2], t_s=[0., .1, .2], q_deg=rows)])
+    result = run_sysid_protocol(bus, protocol, force=True, held_entry=owner, log_dir=tmp_path,
+                               abort_check=lambda: stop == 'abort' and bus.writes >= 2)
+    assert not any(c[0].startswith('unexpected') for c in calls)
+    joint_calls = [c for c in calls if c[0] == 'joint']
+    original_hinges = robot_abs_to_servo_relative(initial['goal_deg'])
+    assert bus.goals[:2] + bus.goals[3:] == original_hinges[:2] + original_hinges[3:]
+    if stop.startswith('changed'):
+        assert not joint_calls and not result['entry_started']
+        assert not result['ok'] and result['hard_fault'] is None
+        assert not any(c[0] == 'torque' for c in calls)
+    elif stop == 'hard_write':
+        assert result['hard_fault']['kind'] == 'bus_write'
+        assert calls[-1] == ('torque', False)
+        assert result['torque_off_acknowledged'] is True
+    else:
+        assert joint_calls[0][1:3] == (2, 80.)  # Held tibia100 - held hip20, never measured hip18.
+        assert joint_calls[1][1:3] == (2, 82.)
+        assert not any(c[0] == 'torque' for c in calls)
+        if stop == 'abort':
+            assert result['aborted'] and bus.goals[2] == 82.
+            assert result['hold_pose_deg'][2] == 102.
+        elif stop == 'unknown_cleanup':
+            assert not result['ok'] and result['torque_left_on'] is None
+        else:
+            assert result['ok'] and result['ticks_done'] == 3
+        with open(result['csv']) as handle:
+            logged = list(csv.DictReader(handle))
+        assert all(float(r['cmd1_deg']) == 20. for r in logged)
+        assert all(float(r['q1_deg']) == 18. for r in logged)

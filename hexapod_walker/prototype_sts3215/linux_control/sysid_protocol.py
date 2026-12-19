@@ -21,6 +21,9 @@ Schema (top level)::
       "home_deg": [0.0, ...],      # optional 18-joint start pose: the
                                    # runner GLIDES there slowly before
                                    # the first segment (no hand-posing)
+      "entry": {"kind": "continue_held"}, # opt-in alternative to recapture:
+                                   # armed idle standing hold, one single-joint
+                                   # rel_traj starting at zero; no home_deg
       "segments": [ ... ]
     }
 
@@ -44,7 +47,9 @@ Segment kinds (all command values in logical degrees):
        "start_tol_deg": 12.0, "label": "..."}
 
 - ``rel_traj`` — RELATIVE multi-joint stream, anchored to the measured pose
-  at segment admission.  This is the safe representation for synchronized
+  at segment admission by default. Explicit ``continue_held`` entry instead
+  anchors its sole single-joint segment to independently acknowledged goals.
+  This is the safe representation for synchronized
   comparisons which must not assume an absolute logical-zero pose::
 
       {"kind": "rel_traj", "t_s": [...],
@@ -117,6 +122,33 @@ def validate(protocol: dict) -> list[str]:
     segs = protocol.get("segments")
     if not isinstance(segs, list) or not segs:
         errs.append("no segments")
+        return errs
+    if "entry" in protocol:
+        if protocol["entry"] != {"kind": "continue_held"}:
+            errs.append("entry must be exactly {kind: 'continue_held'}")
+        if "home_deg" in protocol:
+            errs.append("continue_held entry does not accept home_deg")
+        if (len(segs) != 1 or segs[0].get("kind") != "rel_traj"
+                or not isinstance(segs[0].get("active"), list)
+                or len(segs[0]["active"]) != 1
+                or type(segs[0]["active"][0]) is not int
+                or not 0 <= segs[0]["active"][0] < N_JOINTS):
+            errs.append("continue_held entry requires one single-joint rel_traj")
+        else:
+            try:
+                times = [float(t) for t in segs[0]["t_s"]]
+                rows = segs[0]["q_deg"]
+                if (not times or times[0] != 0.0
+                        or any(not math.isfinite(t) for t in times)
+                        or any(b <= a for a, b in zip(times, times[1:]))
+                        or len(rows) != len(times)
+                        or any(len(row) != N_JOINTS for row in rows)
+                        or any(not math.isfinite(float(v)) for row in rows for v in row)
+                        or any(float(v) != 0.0 for v in rows[0])):
+                    raise ValueError
+            except (KeyError, TypeError, ValueError, OverflowError):
+                errs.append("continue_held rel_traj requires finite ordered samples and a zero first row at t=0")
+    if errs and "entry" in protocol:
         return errs
     for i, s in enumerate(segs):
         kind = s.get("kind")

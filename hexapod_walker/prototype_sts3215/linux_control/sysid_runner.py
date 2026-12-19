@@ -224,10 +224,18 @@ def run_sysid_protocol(
     voltage_bounds_v: tuple[float, float] = (
         DEFAULT_MIN_VOLTAGE_V, DEFAULT_MAX_VOLTAGE_V),
     runtime_state_clock: Callable[[], float] = time.monotonic,
+    held_entry: Callable | None = None,
 ) -> dict:
-    """Execute a sysid protocol. Returns a result/summary dict."""
+    """Execute a sysid protocol. Returns a result/summary dict.
+
+    ``held_entry`` is the controller-only locked context yielding its verified
+    hold proof and a lock-local recheck. It is never taken from protocol JSON.
+    """
     abort_check = abort_check or (lambda: False)
-    errs = validate(protocol)
+    try:
+        errs = validate(protocol)
+    except (TypeError, ValueError, KeyError, AttributeError, OverflowError) as error:
+        return {"ok": False, "mode": "sysid", "error": f"invalid protocol: {error}"}
     if errs:
         return {"ok": False, "mode": "sysid",
                 "error": "invalid protocol: " + "; ".join(errs)}
@@ -237,6 +245,17 @@ def run_sysid_protocol(
         return {"ok": False, "mode": "sysid",
                 "error": "traj (whole-body) segments require force=true "
                          "and live camera/guarded-runner supervision"}
+    preserve_hold = protocol.get("entry") == {"kind": "continue_held"}
+    held_proof = None
+    if preserve_hold:
+        if held_entry is None or not callable(getattr(bus, "write_joint", None)):
+            return {"ok": False, "mode": "sysid",
+                    "error": "continue_held requires the armed controller entry owner and single-joint bus writes"}
+        try:
+            with held_entry() as (held_proof, _recheck):
+                held_pose = list(held_proof["goal_deg"])
+        except Exception as error:
+            return {"ok": False, "mode": "sysid", "error": str(error)}
 
     try:
         from inplace_demos import (
@@ -251,6 +270,13 @@ def run_sysid_protocol(
     hz = mat["hz"]
     dt = 1.0 / hz
     ticks = mat["ticks"]
+    if preserve_hold:
+        for tick in ticks:
+            j = tick["active"][0]
+            lo, hi = AXIS_LIMITS[axis_of(j)]
+            if not lo <= held_pose[j] + tick["cmd"][j] <= hi:
+                return {"ok": False, "mode": "sysid",
+                        "error": "continue_held target exceeds the existing axis limits"}
     name = str(protocol.get("name", "unnamed"))
     phash = protocol_hash(protocol)
     write_speed = int(protocol.get("write_speed", DEFAULT_WRITE_SPEED))
@@ -359,8 +385,9 @@ def run_sysid_protocol(
               f"soft torque {soft_torque}; telemetry admission "
               f"{telemetry_admission['samples']}x"
               f"{telemetry_admission['servos_per_sample']} passed")
-    _set_torque_limit(bus, live_ids, soft_torque)
-    _enable_torque(bus, live_ids)
+    if not preserve_hold:
+        _set_torque_limit(bus, live_ids, soft_torque)
+        _enable_torque(bus, live_ids)
 
     # Hold pose from successful reads only (motor_dynamics pattern).
     base_pose = [0.0] * N_JOINTS
@@ -368,9 +395,11 @@ def run_sysid_protocol(
     for j, d in pose0.items():
         base_pose[j] = float(d)
         hold_ids.add(joint_to_servo_id(j))
-    if hold_ids:
+    if hold_ids and not preserve_hold:
         _write_pose(bus, base_pose, hold_ids, speed=HOLD_SPEED, acc=25)
-    time.sleep(0.3)
+    if not preserve_hold:
+        time.sleep(0.3)
+    entry_started = False
 
     def _write_active(tick: dict, cmd_abs: list[float]) -> None:
         if len(tick["active"]) == 1 and hasattr(bus, "write_joint"):
@@ -680,8 +709,8 @@ def run_sysid_protocol(
                             f"{worst:.1f} deg at joint {worst_j} (tol "
                             f"{tol:.0f}) — protocol discontinuity; limped")
                         break
-                seg_home[cur_seg] = [pose.get(j, 0.0)
-                                     for j in range(N_JOINTS)]
+                seg_home[cur_seg] = (list(held_pose) if preserve_hold else
+                                    [pose.get(j, 0.0) for j in range(N_JOINTS)])
                 seg_stats.append({"seg": cur_seg,
                                   "label": mat["seg_labels"][cur_seg],
                                   "ticks": 0, "peak_current_a": 0.0})
@@ -706,9 +735,21 @@ def run_sysid_protocol(
             # -- send, then read -------------------------------------------
             t_send = time.monotonic() - t0
             try:
-                _write_active(tick, cmd_abs)
+                if preserve_hold and not entry_started:
+                    # The controller owns the lock/proof check through tick0.
+                    # Health/position reads above never become command anchors.
+                    with held_entry() as (_proof, recheck):
+                        _set_torque_limit(bus, live_ids, soft_torque)
+                        recheck()
+                        entry_started = True
+                        _write_active(tick, cmd_abs)
+                else:
+                    _write_active(tick, cmd_abs)
             except Exception as e:
-                _hard_trip("bus_write", f"bus write failed: {e}")
+                if preserve_hold and not entry_started:
+                    tripped_error = f"continue_held entry refused: {e}"
+                else:
+                    _hard_trip("bus_write", f"bus write failed: {e}")
                 break
             pose, miss, runtime_error = _read_runtime_pose()
             t_recv = time.monotonic() - t0
@@ -784,6 +825,22 @@ def run_sysid_protocol(
         except Exception as e:
             cleanup_errors.append(f"hard_fault_torque_off: {e!r}")
             torque_left_on = None  # Unknown; do not report a successful limp.
+    elif preserve_hold:
+        # Never replace loaded support with encoder lag, on completion or abort.
+        # Keep the last independently acknowledged targets until planned sit.
+        try:
+            proof = bus.acknowledged_hold()
+        except Exception as error:
+            proof = None
+            cleanup_errors.append(f"held provenance read: {error}")
+        if proof is not None:
+            hold_pose = list(proof["goal_deg"])
+            torque_left_on = True
+        else:
+            torque_left_on = None
+            error = "held target/torque provenance unavailable; no cleanup write issued"
+            cleanup_errors.append(error)
+            tripped_error = tripped_error or error
     else:
         try:
             _set_torque_limit(bus, live_ids, 1000)
@@ -809,6 +866,10 @@ def run_sysid_protocol(
     result = {
         "ok": tripped_error is None and not aborted,
         "mode": "sysid",
+        **({"entry_started": entry_started,
+            "entry_hold_revision": held_proof["revision"],
+            "entry_hold_goal_counts": held_proof["goal_counts"]}
+           if preserve_hold else {}),
         "name": name,
         **({"cleanup_errors": cleanup_errors} if cleanup_errors else {}),
         **({"feedback_read_errors": feedback_read_errors}

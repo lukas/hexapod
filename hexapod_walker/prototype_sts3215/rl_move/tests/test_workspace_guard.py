@@ -129,3 +129,83 @@ def test_stale_timestamp_reports_distinct_but_not_fresh(scene, tmp_path):
     result = guard.observe(scene[0](), 10.2, received_unix_s=12.)
     assert result['distinct_source'] and not result['source_fresh'] and not result['fresh']
     assert guard.last_ts == 10.
+
+
+def continuous(scene, tmp_path, *, review_changes=None):
+    from rl_move.scripts.workspace_guard import ReviewedWorkspaceObserver
+    frame, polygon = scene
+    review = dict(reviewed=True, review_capture_unix_s=10.,
+                  center_px=[240, 180], lid_polygon_px=polygon.tolist())
+    review.update(review_changes or {})
+    return ReviewedWorkspaceObserver(tmp_path, frame(),
+        dict(capture_unix_s=10., received_unix_s=10.01), review,
+        bounds_px=(100, 380, 80, 280), max_track_s=60.)
+
+
+@pytest.mark.parametrize('changes', [dict(reviewed=False), dict(review_capture_unix_s=9.)])
+def test_continuous_observer_requires_exact_owner_review(scene, tmp_path, changes):
+    with pytest.raises(ValueError, match='exact reference'):
+        continuous(scene, tmp_path, review_changes=changes)
+
+
+def test_continuous_observer_carries_one_seed_and_refuses_noncurrent_evidence(scene, tmp_path):
+    draw, polygon = scene
+    texture = np.random.default_rng(20).integers(30, 180, (80, 80, 3), dtype=np.uint8)
+    texture = cv2.GaussianBlur(texture, (3, 3), 0)
+    def textured(dx=0, dy=0):
+        frame = draw(dx=dx, dy=dy)
+        frame[140+dy:220+dy, 200+dx:280+dx] = texture
+        return frame
+    scene = textured, polygon
+    observer = continuous(scene, tmp_path)
+    observer(scene[0](), 10.2, 10.21)
+    original_seed = (tmp_path/'workspace-seed.json').read_bytes()
+    previous_x = observer.require_current(10.22)['point']['x']
+    for i in range(1, 6):
+        stamp = 10.2+i*.2
+        observer(scene[0](dx=2*i, dy=i), stamp, stamp+.01)
+        current = observer.require_current(stamp+.02)
+        assert current['capture_unix_s'] == stamp
+        assert current['point']['x'] > previous_x
+        previous_x = current['point']['x']
+        assert observer.guard.seed_ts == 10.2
+    assert (tmp_path/'workspace-seed.json').read_bytes() == original_seed
+    # Same-source publication is explicitly the same evidence, not a fresh vote.
+    observer(scene[0](dx=10, dy=5), 11.2, 11.24)
+    assert observer.require_current(11.25)['capture_unix_s'] == 11.2
+    with pytest.raises(WorkspaceTrackingFault, match='current accepted'):
+        observer.require_current(12.21)
+    observer.close()
+    with pytest.raises(WorkspaceTrackingFault):
+        observer.require_current(11.25)
+
+
+def test_continuous_observer_never_substitutes_old_point_after_rejection(scene, tmp_path):
+    observer = continuous(scene, tmp_path)
+    observer(scene[0](), 10.2, 10.21)
+    blank = np.zeros_like(scene[0]())
+    for stamp in [10.3, 10.4]:
+        observer(blank, stamp, stamp+.01)
+        with pytest.raises(WorkspaceTrackingFault, match='no reseed'):
+            observer.require_current(stamp+.02)
+    with pytest.raises(WorkspaceTrackingFault, match='three distinct'):
+        observer(blank, 10.5, 10.51)
+    with pytest.raises(WorkspaceTrackingFault, match='latched'):
+        observer(scene[0](), 10.6, 10.61)
+
+
+def test_review_handoff_is_stationary_not_a_new_locator(scene, tmp_path):
+    observer = continuous(scene, tmp_path)
+    with pytest.raises(ValueError, match='stationary lid changed'):
+        observer(scene[0](dx=7), 10.2, 10.21)
+    assert not observer.seeded
+    with pytest.raises(WorkspaceTrackingFault):
+        observer.require_current(10.22)
+
+
+def test_continuous_current_gate_rejects_out_of_order_publication(scene, tmp_path):
+    observer = continuous(scene, tmp_path)
+    observer(scene[0](), 10.2, 10.21)
+    observer(scene[0](), 10.1, 10.22)
+    with pytest.raises(WorkspaceTrackingFault):
+        observer.require_current(10.23)

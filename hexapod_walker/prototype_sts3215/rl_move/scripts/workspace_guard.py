@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import math
+import threading
 from collections import deque
 from pathlib import Path
 
@@ -24,6 +25,90 @@ import numpy as np
 
 class WorkspaceTrackingFault(RuntimeError):
     """Three distinct rejected frames; caller must use its controlled stop."""
+
+
+class ReviewedWorkspaceObserver:
+    """Carry one reviewed stationary seed through a bounded recorded sequence.
+
+    Reuses the existing review-to-current stationary fit, then never reseeds.
+    The recorder owns error latching; the runner retains health, worker and
+    motion admission. No camera, network, motion or automatic recovery calls.
+    """
+
+    def __init__(self, output: Path, reference_frame, reference_meta: dict,
+                 review: dict, *, bounds_px, max_track_s: float,
+                 max_review_delay_s: float = 60.):
+        if (review.get('reviewed') is not True
+                or review.get('review_capture_unix_s') != reference_meta['capture_unix_s']):
+            raise ValueError('review must approve the exact reference source timestamp')
+        if not math.isfinite(max_review_delay_s) or not 0 < max_review_delay_s <= 60:
+            raise ValueError('review handoff must be bounded to at most sixty seconds')
+        self.output, self.reference_meta, self.review = Path(output), reference_meta, review
+        self.max_review_delay_s = max_review_delay_s
+        self.lock = threading.Lock()
+        self.active, self.seeded = True, False
+        self.latest_result = None
+        self.latest_source = self.latest_received = None
+        self.reference = WorkspaceGuard(None, bounds_px=bounds_px, max_track_s=max_track_s)
+        self.reference.seed(reference_frame, reference_meta['capture_unix_s'],
+            received_unix_s=reference_meta['received_unix_s'],
+            lid_polygon_px=review['lid_polygon_px'], center_px=review['center_px'])
+        self.guard = WorkspaceGuard(self.output / 'workspace-observations.jsonl',
+                                    bounds_px=bounds_px, max_track_s=max_track_s)
+
+    def __call__(self, frame, captured, received):
+        with self.lock:
+            if not self.active:
+                return
+            self.latest_source, self.latest_received = captured, received
+            if not self.seeded:
+                if not 0 <= captured-self.reference_meta['capture_unix_s'] <= self.max_review_delay_s:
+                    raise ValueError('current seed is outside the reviewed handoff interval')
+                gray = self.reference._gray(frame)
+                if gray.shape != self.reference.seed_gray.shape:
+                    raise ValueError('review/current source dimensions differ')
+                matched = self.reference._candidate(gray, captured)
+                matrix = matched['transform']
+                center = (matrix @ np.r_[self.reference.center, 1])[:2]
+                movement = float(np.linalg.norm(center-self.reference.center))
+                angle = math.degrees(math.atan2(matrix[1, 0], matrix[0, 0]))
+                if movement > 2.5 or abs(angle) > 3 or not .98 <= matched['scale'] <= 1.02:
+                    raise ValueError('reviewed stationary lid changed geometry; obtain a new reviewed seed')
+                polygon = self.reference.polygon @ matrix[:2, :2].T + matrix[:2, 2]
+                result = self.guard.seed(frame, captured, received_unix_s=received,
+                                        lid_polygon_px=polygon, center_px=center)
+                if not cv2.imwrite(str(self.output / 'workspace-seed.png'), frame):
+                    raise OSError('could not save the current workspace seed image')
+                metadata = dict(capture_unix_s=captured, received_unix_s=received,
+                    review_capture_unix_s=self.reference_meta['capture_unix_s'],
+                    source_image='workspace-seed.png', review=self.review,
+                    current_lid_polygon_px=polygon.tolist(), current_center_px=center.tolist(),
+                    review_to_seed_transform=matrix.tolist(), center_shift_px=movement,
+                    rotation_deg=angle, fit_rms_px=matched['residual'],
+                    inliers=matched['inliers'], max_track_s=self.guard.max_track_s)
+                (self.output / 'workspace-seed.json').write_text(json.dumps(metadata, indent=2)+'\n')
+                self.seeded = True
+            else:
+                result = self.guard.observe(frame, captured, received_unix_s=received)
+            if result.get('distinct_source'):
+                self.latest_result = result
+
+    def require_current(self, now_unix_s: float) -> dict:
+        """Decision-boundary evidence only; never refresh, reseed or authorize motion."""
+        with self.lock:
+            result = self.latest_result
+            if (not self.active or not self.seeded or self.guard.stopped
+                    or result is None or not result.get('accepted')
+                    or self.latest_source != result['capture_unix_s']
+                    or not math.isfinite(now_unix_s)
+                    or any(not 0 <= now_unix_s-stamp <= self.guard.max_age_s
+                           for stamp in (self.latest_source, self.latest_received))):
+                raise WorkspaceTrackingFault('current accepted workspace identity required; no reseed permitted')
+            return dict(result)
+
+    def close(self):
+        with self.lock:
+            self.active = False
 
 
 class WorkspaceGuard:

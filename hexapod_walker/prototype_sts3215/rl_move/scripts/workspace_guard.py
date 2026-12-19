@@ -16,6 +16,7 @@ from __future__ import annotations
 import json
 import math
 import threading
+import time
 from collections import deque
 from pathlib import Path
 
@@ -92,6 +93,45 @@ class ReviewedWorkspaceObserver:
                 result = self.guard.observe(frame, captured, received_unix_s=received)
             if result.get('distinct_source'):
                 self.latest_result = result
+
+    def attach_stationary(self, recorder, *, require_disarmed, timeout_s: float = 1.) -> dict:
+        """Bound initial attachment only; caller must keep the robot disarmed.
+
+        A successful recorder attachment installs this observer exactly once.
+        Subsequent loss never enters this method or reuses the reviewed image.
+        """
+        if not math.isfinite(timeout_s) or not 0 < timeout_s <= 1.:
+            raise ValueError('stationary attachment budget must be at most one second')
+        if self.seeded or not self.active:
+            raise ValueError('stationary attachment requires an unused active observer')
+        deadline = time.monotonic() + timeout_s
+        attempts = []
+        try:
+            while True:
+                if time.monotonic() >= deadline:
+                    raise TimeoutError('stationary seed attachment expired; no motion permitted')
+                require_disarmed()
+                if time.monotonic() >= deadline:
+                    raise TimeoutError('stationary seed attachment expired; no motion permitted')
+                try:
+                    recorder.observe_frames(self)
+                except ValueError as issue:
+                    attempts.append(dict(capture_unix_s=self.latest_source, reason=str(issue)))
+                    # Only corner renewal flicker before attachment is retryable.
+                    # Identity, geometry, source freshness and recorder errors propagate.
+                    if self.seeded or str(issue) != 'fewer than eight rigid-lid features':
+                        raise
+                    remaining = deadline-time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError('stationary seed attachment expired; no motion permitted') from issue
+                    time.sleep(min(.05, remaining))
+                else:
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError('stationary seed attachment expired; no motion permitted')
+                    return self.require_current(time.time())
+        finally:
+            (self.output / 'workspace-handoff.json').write_text(json.dumps(dict(
+                timeout_s=timeout_s, attached=self.seeded, rejected_attempts=attempts), indent=2)+'\n')
 
     def require_current(self, now_unix_s: float) -> dict:
         """Decision-boundary evidence only; never refresh, reseed or authorize motion."""

@@ -25,6 +25,7 @@ import argparse
 import csv
 import json
 import math
+import re
 import threading
 import time
 import urllib.error
@@ -71,6 +72,8 @@ def reviewed_standup_payload(args: argparse.Namespace, direction: str) -> dict |
     mode = getattr(args, "standup_mode", None)
     speed = getattr(args, "standup_speed", None)
     if mode is None:
+        if getattr(args, "continue_held_lower", False):
+            raise ValueError("--continue-held-lower requires --standup-mode")
         if speed is not None:
             raise ValueError("--standup-speed requires --standup-mode")
         return None
@@ -928,10 +931,10 @@ class Trial:
         if getattr(self, "journal", None):
             self.journal.observation(feedback, observation)
 
-    def observe_feedback(self, guard, feedback):
+    def observe_feedback(self, guard, feedback, *, now=None):
         observation = None
         try:
-            observation = guard.observe(feedback, time.time())
+            observation = guard.observe(feedback, time.time() if now is None else now)
             return observation
         except ConfirmedHealthTrip as error:
             observation = {"t_unix": guard.last_stamp, "healthy": False,
@@ -1071,9 +1074,11 @@ class Trial:
         })
         return path
 
-    def sample(self) -> dict[str, Any]:
+    def sample(self, health_guard=None) -> dict[str, Any]:
         self.recorder.assert_live()
         feedback = self.request("/api/feedback")
+        if health_guard is not None:
+            self.observe_feedback(health_guard, feedback)
         if not isinstance(feedback, dict) or not feedback.get("ok"):
             raise RuntimeError(f"bad feedback: {feedback}")
         joints = feedback.get("joints") or []
@@ -1183,7 +1188,7 @@ class Trial:
         self.event("three_fresh_health_samples", samples)
         return samples
 
-    def wait_job(self, label: str, timeout_s: float) -> dict[str, Any]:
+    def wait_job(self, label: str, timeout_s: float, *, health_guard=None) -> dict[str, Any]:
         deadline = time.monotonic() + timeout_s
         saw_running = False
         self.timing_phase("telemetry")
@@ -1207,7 +1212,7 @@ class Trial:
             result = state.get("result")
             terminal = not running and (saw_running or result is not None)
             try:
-                self.sample()
+                self.sample() if health_guard is None else self.sample(health_guard)
             except Exception as issue:
                 if terminal and isinstance(result, dict):
                     # Keep the original fault type for hold versus hard-stop
@@ -1931,6 +1936,79 @@ class Trial:
             raise RuntimeError(f"joystick response failed: {result}")
         self.three_fresh_health_samples(require_armed=True)
 
+    def continue_reviewed_lower(self, result: dict, reviewed: dict | None, *, clock=time) -> dict:
+        """Own a retained STEP hold through one explicitly enabled continuation.
+
+        Only the native alignment-timeout receipt admits this path. The native
+        controller independently proves all acknowledged goal counts and owns
+        the remaining path; the runner never infers a pose from encoders.
+        """
+        if not getattr(self.args, "continue_held_lower", False):
+            return result
+        expected = reviewed_standup_payload(self.args, "down")
+        if reviewed is None or reviewed != expected:
+            raise ValueError("held lower continuation requires the reviewed lower payload")
+        signature = (
+            result.get("ok") is False
+            and result.get("mode") == reviewed["mode"]
+            and result.get("direction") == "down"
+            and result.get("alignment_verified") is False
+            and result.get("limped") is False
+            and result.get("motion_state") == "unverified"
+            and not result.get("aborted")
+            and re.fullmatch(
+                re.escape(reviewed["mode"]) + r" align arrival unverified after [0-9]+\.[0-9]+s; last goal retained, motion unverified",
+                str(result.get("error") or "")) is not None
+        )
+        if not signature:
+            return result
+        self.motion_started = True  # own the retained loaded hold, even with no worker
+        guard = JobHealthGuard(temp_c=self.args.temp_trip_c,
+                               current_a=self.args.job_current_a,
+                               tilt_deg=self.args.job_tilt_deg)
+        try:
+            self.event("lower_continuation_assessment_started", {"required_elapsed_s": 30.0, "result": result})
+            started = clock.monotonic()
+            healthy_streak = 0
+            while True:
+                self.recorder.assert_live()
+                try:
+                    feedback = self.request("/api/feedback")
+                except Exception as error:
+                    feedback = {"ok": False, "error": str(error)}
+                observation = self.observe_feedback(guard, feedback, now=clock.time())
+                robot = self.request("/api/robot")
+                if isinstance(robot, dict) and (robot.get("servo") or {}).get("tripped"):
+                    raise ConfirmedHealthTrip("controller thermal latch during held lower assessment")
+                if (not isinstance(robot, dict)
+                        or (robot.get("demo") or {}).get("running") is not False
+                        or robot.get("armed") is not True):
+                    raise RuntimeError("held lower assessment requires a stopped worker and armed support")
+                elapsed = clock.monotonic() - started
+                if elapsed >= 30.0:
+                    healthy_streak = (healthy_streak + 1 if observation is not None
+                                      and observation["healthy"] and observation["live"] == 18 else 0)
+                    if healthy_streak == 3:
+                        break
+                    if elapsed >= 38.0:
+                        raise TelemetryLost("held lower assessment lacks three fresh healthy armed 18-ID samples")
+                clock.sleep(min(0.2, 30.0 - elapsed) if elapsed < 30.0 else 0.2)
+            self.recorder.assert_live()
+            payload = dict(reviewed, force=True, continue_held=True)
+            self.event("lower_continuation_request", {"elapsed_s": elapsed, "body": payload})
+            reply = self.request("/api/standup", payload)
+            self.event("lower_continuation_start", reply)
+            if not isinstance(reply, dict) or reply.get("ok") is not True:
+                raise RuntimeError(f"lower continuation refused: {reply}")
+            continued = self.wait_job("lower_continuation", self.args.job_timeout_s, health_guard=guard)
+            if continued.get("ok") is not True:
+                raise RuntimeError(f"lower continuation failed: {continued}")
+            return continued
+        except Exception as issue:
+            self.stop_monitored_job(issue)
+            issue.runner_stop_handled = True
+            raise
+
     def planned_lower(self) -> None:
         self.phase = "planned_lower"
         learned_lower = self.args.learned_rise
@@ -1995,6 +2073,7 @@ class Trial:
         if not isinstance(reply, dict) or not reply.get("ok"):
             raise RuntimeError(f"lower refused: {reply}")
         result = self.wait_job("lower", self.args.job_timeout_s if reviewed else 45.0)
+        result = self.continue_reviewed_lower(result, reviewed)
         if not result.get("ok"):
             raise RuntimeError(f"lower failed: {result}")
         # A timed worker completing does not establish foot contact or a
@@ -2148,6 +2227,8 @@ def main() -> int:
                         help="reviewed deployed STEP variant for both rise and lower; normal zero-start cycle only")
     parser.add_argument("--standup-speed", type=float,
                         help="tempo in [0.25, 1] for both transitions; requires --standup-mode (default 1)")
+    parser.add_argument("--continue-held-lower", action="store_true",
+                        help="opt in to one native held-goal continuation after a reviewed STEP lower alignment timeout and 30 s monitored assessment")
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--run-id", help="stable identity for this execution, not a resume command")
     parser.add_argument("--campaign-id")
@@ -2319,8 +2400,9 @@ def main() -> int:
         trial.event("trial_error", error)
         if args.job:
             return 1  # single_job already selected hold versus hard stop
-        limped_for_confirmed_health = False
-        if isinstance(issue, ConfirmedHealthTrip):
+        stop_handled = bool(getattr(issue, "runner_stop_handled", False))
+        limped_for_confirmed_health = stop_handled and isinstance(issue, ConfirmedHealthTrip)
+        if isinstance(issue, ConfirmedHealthTrip) and not stop_handled:
             try:
                 limped = _request(
                     trial.base, "/cmd", text_body="X", timeout=5.0,
@@ -2329,7 +2411,7 @@ def main() -> int:
                 trial.event("confirmed_health_limp", limped)
             except Exception as limp_error:
                 trial.event("confirmed_health_limp_error", str(limp_error))
-        elif trial.motion_started:
+        elif trial.motion_started and not stop_handled:
             try:
                 stopped = trial.request("/api/rl/stop", {})
                 trial.event("failure_pause", stopped)

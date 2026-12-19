@@ -151,7 +151,128 @@ def test_reviewed_lower_controller_refusal_never_selects_another_transition():
                                       "speed": .25, "torque": 700})]
 
 
+def _held_lower_fixture(monkeypatch, *, enabled=True):
+    from rl_move.scripts.benchmark_experiment_runner import FixtureClock
+    clock = FixtureClock()
+    trial = walk_trial.Trial.__new__(walk_trial.Trial)
+    trial.args = _job_args(None, standup_mode="step_margin2", standup_speed=.25,
+                           continue_held_lower=enabled)
+    trial.motion_started = False  # a stopped worker still retains loaded support
+    trial.event = lambda *a: None
+    trial.record_observation = lambda *a: None
+    trial.recorder = SimpleNamespace(assert_live=lambda: None)
+    calls, stops, waits = [], [], []
+    trial.stop_monitored_job = lambda issue: stops.append((clock.monotonic(), issue))
+
+    def request(path, body=None):
+        calls.append((clock.monotonic(), path, body))
+        if path == "/api/feedback":
+            return _complete_job_feedback(clock.time())
+        if path == "/api/robot":
+            return {"armed": True, "demo": {"running": False}}
+        assert path == "/api/standup"
+        return {"ok": True}
+
+    trial.request = request
+    trial.wait_job = lambda *a, **kw: waits.append((a, kw)) or {"ok": True}
+    monkeypatch.setattr(walk_trial, "_request", lambda *a, **kw: pytest.fail("no hardware"))
+    result = {"ok": False, "mode": "step_margin2", "direction": "down",
+              "alignment_verified": False, "limped": False, "motion_state": "unverified",
+              "error": "step_margin2 align arrival unverified after 12.5s; last goal retained, motion unverified"}
+    return trial, clock, result, calls, stops, waits
+
+
+def test_held_lower_continues_once_after_elapsed_assessment_preserving_payload(monkeypatch):
+    trial, clock, result, calls, stops, waits = _held_lower_fixture(monkeypatch)
+    reviewed = walk_trial.reviewed_standup_payload(trial.args, "down")
+    assert trial.continue_reviewed_lower(result, reviewed, clock=clock) == {"ok": True}
+    writes = [call for call in calls if call[2] is not None]
+    assert len(writes) == 1
+    assert writes[0][0] == pytest.approx(30.4)
+    assert writes[0][1:] == ("/api/standup", dict(reviewed, force=True, continue_held=True))
+    assert "force" not in reviewed and "continue_held" not in reviewed
+    assert not stops
+    assert waits[0][0] == ("lower_continuation", 60.)
+    assert isinstance(waits[0][1]["health_guard"], walk_trial.JobHealthGuard)
+    assert trial.motion_started
+
+
+@pytest.mark.parametrize("change", [
+    {"error": "unrelated timeout"}, {"alignment_verified": True}, {"limped": True},
+    {"motion_state": "held"}, {"mode": "other"}, {"direction": "up"},
+    {"aborted": True}, {"ok": True}, {"alignment_verified": None},
+])
+def test_held_lower_other_receipts_never_retry(monkeypatch, change):
+    trial, clock, result, calls, stops, waits = _held_lower_fixture(monkeypatch)
+    result.update(change)
+    assert trial.continue_reviewed_lower(
+        result, walk_trial.reviewed_standup_payload(trial.args, "down"), clock=clock) is result
+    assert not calls and not stops and not waits
+
+
+def test_held_lower_disabled_preserves_no_automatic_motion(monkeypatch):
+    trial, clock, result, calls, stops, waits = _held_lower_fixture(monkeypatch, enabled=False)
+    assert trial.continue_reviewed_lower(result, None, clock=clock) is result
+    assert not calls and not stops and not waits
+
+
+@pytest.mark.parametrize("failure", ["camera", "hot", "incomplete", "disarmed", "duplicate", "latched"])
+def test_held_lower_lost_supervision_stops_retained_hold_without_continuation(monkeypatch, failure):
+    trial, clock, result, calls, stops, waits = _held_lower_fixture(monkeypatch)
+    original = trial.request
+
+    def request(path, body=None):
+        response = original(path, body)
+        if path == "/api/feedback":
+            if failure == "hot":
+                response["joints"][0]["temp_c"] = 60.
+            elif failure == "incomplete":
+                response["joints"][0] = None
+                response["live"] = 17
+            elif failure == "duplicate":
+                response["t_unix"] = 1000.
+        if path == "/api/robot" and failure == "disarmed":
+            response["armed"] = False
+        if path == "/api/robot" and failure == "latched":
+            response["servo"] = {"tripped": [1]}
+        return response
+
+    trial.request = request
+    if failure == "camera":
+        def camera():
+            raise RuntimeError("camera lost")
+        trial.recorder.assert_live = camera
+    with pytest.raises(RuntimeError) as raised:
+        trial.continue_reviewed_lower(result, walk_trial.reviewed_standup_payload(trial.args, "down"), clock=clock)
+    assert len(stops) == 1 and stops[0][1] is raised.value
+    assert raised.value.runner_stop_handled
+    assert not any(body is not None for _, _, body in calls)
+    assert not waits
+    if failure in ("hot", "incomplete"):
+        assert isinstance(raised.value, walk_trial.ConfirmedHealthTrip)
+        assert stops[0][0] == pytest.approx(.4)
+
+
+@pytest.mark.parametrize("worker_refusal", [False, True])
+def test_held_lower_native_proof_refusal_is_reported_without_retry(monkeypatch, worker_refusal):
+    trial, clock, result, calls, stops, waits = _held_lower_fixture(monkeypatch)
+    original = trial.request
+    refusal = {"ok": False, "error": "all 18 acknowledged goal counts required"}
+    if worker_refusal:
+        trial.wait_job = lambda *a, **kw: refusal
+    else:
+        trial.request = lambda path, body=None: (original(path, body) and refusal
+                                                 if path == "/api/standup" else original(path, body))
+    with pytest.raises(RuntimeError, match="acknowledged goal counts"):
+        trial.continue_reviewed_lower(result, walk_trial.reviewed_standup_payload(trial.args, "down"), clock=clock)
+    assert len([body for _, _, body in calls if body is not None]) == 1
+    assert len(stops) == 1
+
+
 @pytest.mark.parametrize("options", [
+    ["--continue-held-lower"],
+    ["--continue-held-lower", "--learned-rise"],
+    ["--continue-held-lower", "--standup-mode", "step_margin2", "--learned-rise"],
     ["--standup-speed", "0.25"],
     ["--standup-mode", ""],
     *[["--standup-mode", "step_margin2", "--standup-speed", speed]
@@ -793,6 +914,27 @@ def test_job_wait_accepts_completion_before_first_poll(monkeypatch):
         monkeypatch, lambda: {"running": False, "demo": demo, "result": result})
     assert trial.wait_job("stand", 1.0) is result
     assert len(calls) == len(samples) == 1 and progress == [demo]
+
+
+def test_job_wait_retains_assessment_guard_for_continuation(monkeypatch):
+    trial, _, _, _, _ = _waiting_trial(
+        monkeypatch, lambda: {"running": True, "result": None})
+    guard = walk_trial.JobHealthGuard()
+    guard.observe(_complete_job_feedback(100.), 100.)
+    fault = _complete_job_feedback(100.1)
+    fault["joints"][0]["temp_c"] = 60.
+    guard.observe(fault, 100.1)
+    fault["t_unix"] = 100.2
+    guard.observe(fault, 100.2)
+
+    def sample(retained):
+        assert retained is guard
+        fault["t_unix"] = 100.3
+        retained.observe(fault, 100.3)
+
+    trial.sample = sample
+    with pytest.raises(walk_trial.ConfirmedHealthTrip, match="hot"):
+        trial.wait_job("lower_continuation", 1., health_guard=guard)
 
 
 @pytest.mark.parametrize("running", [False, True])

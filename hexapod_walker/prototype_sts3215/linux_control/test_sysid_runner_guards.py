@@ -123,6 +123,91 @@ def test_relative_multi_joint_trajectory_retains_force_guard():
     assert "require force=true" in result["error"]
 
 
+@pytest.mark.parametrize("outcome", ["ack", "rejected", "partial", "abort"])
+def test_cold_entry_acknowledges_measured_pose_before_enabling(
+        monkeypatch, tmp_path, outcome):
+    """Actual pose conversion and MCU W ACK precede enable, including L3 displacement."""
+    import inplace_demos
+    import sysid_runner
+    from feetech_bus import robot_pose_to_raw_degrees, raw_degree_to_count
+    from hexapod_core.joint_frame import N_JOINTS, SERVO_IDS, joint_index, servo_id
+    from mcu_feetech_bus import _PktProxy, decode_motion_frame
+    from test_mcu_stream import _mk_bus
+
+    pose = [0.0] * N_JOINTS
+    pose[joint_index(3, "yaw")] = -15.64
+    pose[joint_index(3, "hip")] = 19.95
+    pose[joint_index(3, "knee")] = 21.45
+    bus = _mk_bus(b"ERR\n" * 2 if outcome == "rejected" else b"OK\n")
+    bus._pending = []
+    bus.pkt = _PktProxy(bus)
+    bus.read_snapshot = lambda: _snap(dict(enumerate(pose)))
+    bus.read_all_feedback = lambda: _sample()
+    calls = []
+    raw = robot_pose_to_raw_degrees(pose, bus.trims)
+    expected = [raw_degree_to_count(j, raw[j]) for j in range(N_JOINTS)]
+
+    class ReachedEnable(Exception):
+        pass
+
+    def enable(_bus, live):
+        calls.append("enable")
+        assert calls[0] == "limit"
+        assert live == set(SERVO_IDS)
+        frame = decode_motion_frame(bytes(bus._ser.tx))
+        assert [g.servo_id for g in frame.goals] == list(SERVO_IDS)
+        assert [g.position_counts for g in frame.goals] == expected
+        # Off-state goal provenance is populated only by the actual MCU ACK.
+        assert [bus._held_counts[sid] for sid in SERVO_IDS] == expected
+        assert bus.acknowledged_hold() is None  # Goals acknowledged; torque still off.
+        raise ReachedEnable
+
+    if outcome == "partial":
+        enqueue = bus.pkt.SyncWritePosEx
+
+        def partial(sid, *args):
+            if sid == servo_id(joint_index(3, "knee")):
+                raise OSError("partial pose queue failed")
+            enqueue(sid, *args)
+
+        bus.pkt.SyncWritePosEx = partial
+    monkeypatch.setitem(sys.modules, "inplace_demos", types.SimpleNamespace(
+        _live_robot_ids=lambda _bus: set(SERVO_IDS),
+        _set_torque_limit=lambda *args: calls.append("limit"),
+        _enable_torque=enable,
+        _write_pose=inplace_demos._write_pose,
+        _limp_all=lambda *args: calls.append("limp"),
+    ))
+    monkeypatch.setattr(sysid_runner.time, "sleep", lambda _seconds: None)
+    protocol = dict(sysid_protocol=1, name="cold_entry", hz=50, segments=[
+        dict(kind="step", joint=joint_index(1, "yaw"), amp_deg=1.,
+             pre_s=0., hold_s=.02, rest_s=0.)])
+
+    def run():
+        return run_sysid_protocol(bus, protocol, log_dir=tmp_path,
+            abort_check=lambda: outcome == "abort" and bool(getattr(bus, "_held_counts", {})))
+
+    if outcome == "ack":
+        with pytest.raises(ReachedEnable):
+            run()
+        assert calls == ["limit", "enable"]
+    elif outcome == "abort":
+        result = run()
+        assert result["aborted"] and not result["ok"]
+        assert "before torque enable" in result["error"]
+        assert calls == ["limit"]
+        assert len(decode_motion_frame(bytes(bus._ser.tx)).goals) == N_JOINTS
+    else:
+        error, message = ((OSError, "partial pose queue") if outcome == "partial"
+                          else (RuntimeError, "SyncWrite failed"))
+        with pytest.raises(error, match=message):
+            run()
+        assert calls == ["limit"]
+        assert bus._pending == []
+        if outcome == "partial":
+            assert not bus._ser.tx
+
+
 @pytest.mark.parametrize("axes", [("knee",), ("yaw",), ("hip",), ("hip", "knee")])
 def test_command_boundary_matches_robot_absolute_feedback(monkeypatch, tmp_path, axes):
     """At hip 20/tibia 95, a four-degree knee step must reach tibia 99."""
@@ -225,7 +310,7 @@ def test_remote_abort_ends_holding_the_present_pose_not_limp(monkeypatch, tmp_pa
     result = run_sysid_protocol(
         bus,
         {"name": "abort_guard", "segments": [{"kind": "step"}]},
-        abort_check=lambda: True,
+        abort_check=lambda: "enable" in calls,
         log_dir=tmp_path,
     )
 
@@ -519,7 +604,7 @@ def test_hold_write_failure_falls_back_to_limp(monkeypatch, tmp_path):
     bus.read_snapshot = lambda: _snap({joint: 0.0 for joint in range(18)})
     result = run_sysid_protocol(
         bus, {"name": "hold_fail", "segments": [{"kind": "step"}]},
-        abort_check=lambda: True, log_dir=tmp_path)
+        abort_check=lambda: "enable" in calls, log_dir=tmp_path)
     assert result["torque_left_on"] is False
     assert result["hold_pose_deg"] is None
     assert calls[-1] == "limp"

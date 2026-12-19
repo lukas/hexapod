@@ -387,7 +387,6 @@ def run_sysid_protocol(
               f"{telemetry_admission['servos_per_sample']} passed")
     if not preserve_hold:
         _set_torque_limit(bus, live_ids, soft_torque)
-        _enable_torque(bus, live_ids)
 
     # Hold pose from successful reads only (motor_dynamics pattern).
     base_pose = [0.0] * N_JOINTS
@@ -396,8 +395,21 @@ def run_sysid_protocol(
         base_pose[j] = float(d)
         hold_ids.add(joint_to_servo_id(j))
     if hold_ids and not preserve_hold:
-        _write_pose(bus, base_pose, hold_ids, speed=HOLD_SPEED, acc=25)
+        # A displaced, disarmed servo can still store an old goal. The MCU
+        # sync-write must acknowledge the measured targets before any enable.
+        try:
+            _write_pose(bus, base_pose, hold_ids, speed=HOLD_SPEED, acc=25)
+        except Exception:
+            # A conversion/queueing failure may precede the flush that normally
+            # clears these entries. Do not leave a partial pose for a later owner.
+            bus.pkt.groupSyncWrite.clearParam()
+            raise
     if not preserve_hold:
+        if abort_check and abort_check():
+            return {"ok": False, "mode": "sysid", "aborted": True,
+                    "hard_fault": None,
+                    "error": "sysid startup aborted before torque enable"}
+        _enable_torque(bus, live_ids)
         time.sleep(0.3)
     entry_started = False
 

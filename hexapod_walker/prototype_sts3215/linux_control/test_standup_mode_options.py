@@ -407,11 +407,11 @@ def test_failed_terminal_acquisition_cannot_publish_fresh_health_or_success(play
     assert bench.drive.armed and bench.drive.mode == 'idle'
 
 
-def held_entry(bench):
+def held_entry(bench, index=0):
     """Independent wire goals, including trims, not measured encoder angles."""
     from feetech_bus import robot_pose_to_raw_degrees, raw_degree_to_count
     bench.drive.bus.trims = [0.17578125, -0.087890625, 0.263671875] * 6
-    q0 = stand._standup_frames(bench.mode["keyframes"])[0][0]
+    q0 = stand._standup_frames(bench.mode["keyframes"])[index][0]
     raw = robot_pose_to_raw_degrees(q0, bench.drive.bus.trims)
     proof = {"source": "mcu_acknowledged_commands", "revision": 1723,
              "goal_counts": [raw_degree_to_count(j, v) for j, v in enumerate(raw)]}
@@ -436,6 +436,96 @@ def test_continue_held_preserves_goal_seed_despite_encoder_lag(playback, monkeyp
     assert trace.guards > 0 and trace.snapshots == trace.health
     assert trace.writes[-1][1] == {"speed": 300, "acc": 40}
     assert trace.torques == [1000, 1000, 1000]
+
+
+@pytest.mark.parametrize("adaptive_timing", [False, True])
+@pytest.mark.parametrize("start_keyframe", [0, 1])
+def test_continue_narrow_down_keeps_native_stream_without_mode_copy(
+        playback, adaptive_timing, start_keyframe):
+    Bench, trace, clock = playback
+
+    def run(continued):
+        clock.now = 0.
+        for field in ("writes", "stream", "starts", "torques", "snapshots", "health"):
+            getattr(trace, field).clear()
+        trace.guards = 0
+        bench = Bench({"adaptive_timing": adaptive_timing})
+        bench.mode["keyframes"] = [
+            {"q_deg": [0., hip, hinge] * 6, "s": seconds}
+            for hip, hinge, seconds in [(0., 0., .8), (11.89, 93.09, .4),
+                                        (20.04, 83.23, .4), (20.87, 82.17, 2.16)]]
+        q0, proof = held_entry(bench, -2)
+        # The real blocked lower was 5.273deg from its held narrow goal.
+        # Pretend it is closer to wide: continuation must use command proof,
+        # never re-select the path from measured lag or call a replant.
+        bench.drive._max_delta_vs_present = lambda q: (
+            5.273 if continued and not trace.stream and q == q0 else 0., 1)
+        result = bench.standup(mode="test", direction="down", force=True,
+                               continue_held=continued, start_keyframe=start_keyframe,
+                               speed=.25, sync_gen=1)
+        assert result["ok"], result
+        assert trace.starts == [q0]
+        assert trace.guards > 0 and trace.health == trace.snapshots
+        if continued:
+            assert result["continued_hold_revision"] == proof["revision"]
+            assert "worst0 5.3deg" in result["timing"]
+        return list(trace.stream), list(trace.writes), list(trace.torques)
+
+    ordinary = run(False)
+    assert run(True) == ordinary  # exact targets, timestamps and write profiles
+
+
+@pytest.mark.parametrize("fault", ["wide_goal", "foreign_goal", "stale", "measured",
+                                  "bad_revision", "disarmed", "no_narrow_frame"])
+def test_continue_narrow_down_refuses_bad_entry_before_any_write(playback, fault):
+    Bench, trace, _ = playback
+    bench = Bench({})
+    _, proof = held_entry(bench, -1 if fault == "wide_goal" else -2)
+    if fault == "foreign_goal":
+        proof["goal_counts"][17] += 1  # all eighteen counts must agree
+    elif fault == "stale":
+        bench.drive.bus.acknowledged_hold = lambda: None
+    elif fault == "measured":
+        proof["source"] = "measured_preload"
+    elif fault == "bad_revision":
+        proof["revision"] = True
+    elif fault == "disarmed":
+        bench.drive.armed = False
+    bench._drive_active = lambda: pytest.fail("refusal must precede preemption")
+    result = bench.standup(mode="test", direction="down", force=True,
+                           continue_held=True,
+                           start_keyframe=2 if fault == "no_narrow_frame" else 0)
+    assert not result["ok"] and "continue_held" in result["error"]
+    assert trace.writes == trace.stream == trace.torques == []
+
+
+@pytest.mark.parametrize("proof_call", [2, 3, 4, 5])
+@pytest.mark.parametrize("fault", ["foreign_goal", "stale", "bad_revision"])
+def test_continue_narrow_down_rechecks_before_first_goal_write(playback, proof_call, fault):
+    Bench, trace, _ = playback
+    bench = Bench({})
+    _, proof = held_entry(bench, -2)
+    calls = 0
+
+    def current_proof():
+        nonlocal calls
+        calls += 1
+        if calls >= proof_call:
+            if fault == "stale":
+                return None
+            if fault == "bad_revision":
+                return {**proof, "revision": None}
+            return {**proof, "goal_counts": [proof["goal_counts"][0] + 1,
+                                             *proof["goal_counts"][1:]]}
+        return proof
+
+    bench.drive.bus.acknowledged_hold = current_proof
+    result = bench.standup(mode="test", direction="down", force=True,
+                           continue_held=True, sync_gen=1)
+    assert not result["ok"] and "continue_held" in result["error"]
+    assert trace.writes == trace.stream == []
+    # Setup may already have happened; a failed proof never restores/increases torque.
+    assert trace.torques == ([] if proof_call <= 3 else [700])
 
 
 def test_encoder_lag_still_aligns_without_explicit_continuation(playback, monkeypatch):

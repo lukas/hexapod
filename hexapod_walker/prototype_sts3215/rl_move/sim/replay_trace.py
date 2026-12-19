@@ -55,8 +55,8 @@ from .joint_series_flex import (
     from_cfg as joint_series_flex_from_cfg,
 )
 from hexapod_core.joint_frame import (
-    joint_index, mujoco_rel_rad_to_robot_abs_rad,
-    robot_abs_rad_to_mujoco_rel_rad,
+    N_JOINTS, joint_index, mujoco_rel_rad_to_robot_abs_rad,
+    robot_abs_rad_to_mujoco_rel_rad, robot_abs_to_servo_relative,
 )
 
 DEG2RAD = math.pi / 180.0
@@ -194,6 +194,15 @@ def load_trace(csv_path: Path, *, phase: str = "auto") -> dict:
     tr["max_current_a"] = optional_scalar("max_cur_a")
     tr["logger_lag_ms"] = optional_scalar("lag_ms")
     tr["period_ms"] = optional_scalar("period_ms")
+    # _EpisodeLog already adds host snapshot age to MCU position age.
+    # Subtract once from the same row clock; t_s may be nominal policy time.
+    age_ms = optional_scalar("position_age_ms")
+    tr["position_age_ms"] = age_ms
+    available = np.isfinite(age_ms) & (age_ms >= 0.0)
+    if time_source != "mono_s":
+        available[:] = False
+    tr["position_acquisition_t_s"] = np.where(
+        available, trace_t - age_ms / 1000.0, np.nan)
     tr["accel_g"] = np.column_stack([
         optional_scalar("ax_g"), optional_scalar("ay_g"),
         optional_scalar("az_g")])
@@ -546,6 +555,88 @@ class _ReplaySim:
 # ---------------------------------------------------------------------------
 # Divergence analysis
 # ---------------------------------------------------------------------------
+
+def compare_encoder_timing(tr: dict, *, sim_time_s: np.ndarray,
+                           sim_encoder_hinge_deg: np.ndarray) -> dict:
+    """Compare instantaneous model encoders at row and acquisition times.
+
+    ``sim_time_s`` must contain actual simulation elapsed times relative to
+    the first trace row, excluding any pre-entry settle. Do not relabel
+    rounded physics samples with the hardware row timestamps. Model input
+    is canonical hinge degrees, including compliance if modeled; ``tr['q']``
+    is the logger's robot-absolute degrees and is converted here.
+
+    Missing acquisition times remain unavailable, never zero-age. Both
+    comparisons preserve row order, exclude out-of-range queries and expose
+    interpolation neighbors. Those neighbors bound the linear interpolant,
+    not unobserved sub-frame dynamics. Existing ``analyze`` metrics retain
+    their original indexed comparison semantics.
+    """
+    time = np.asarray(sim_time_s, dtype=float)
+    q = np.asarray(sim_encoder_hinge_deg, dtype=float)
+    row_time = np.asarray(tr["t"], dtype=float)
+    robot_q = np.asarray(tr["q"], dtype=float)
+    if (time.ndim != 1 or len(time) < 2 or not np.isfinite(time).all()
+            or np.any(np.diff(time) <= 0.0)):
+        raise ValueError("sim_time_s must be finite and strictly increasing, with >=2 samples")
+    if q.shape != (len(time), N_JOINTS) or not np.isfinite(q).all():
+        raise ValueError("sim_encoder_hinge_deg must be finite with shape (samples, 18)")
+    if (row_time.ndim != 1 or not len(row_time)
+            or not np.isfinite(row_time).all()
+            or robot_q.shape != (len(row_time), N_JOINTS)
+            or not np.isfinite(robot_q).all()):
+        raise ValueError("trace requires finite t (rows,) and robot-absolute q (rows, 18)")
+    acquisition_time = np.asarray(tr.get(
+        "position_acquisition_t_s", np.full(len(row_time), np.nan)), dtype=float)
+    if acquisition_time.shape != row_time.shape:
+        raise ValueError("position_acquisition_t_s must have one value per trace row")
+    hardware = np.asarray([robot_abs_to_servo_relative(row) for row in robot_q])
+
+    def rmse(error, valid):
+        return float(np.sqrt(np.mean(error[valid] ** 2))) if valid.any() else None
+
+    def sample(query):
+        available = np.isfinite(query)
+        before = available & (query < time[0])
+        after = available & (query > time[-1])
+        valid = available & ~before & ~after
+        indices = np.full((len(query), 2), -1, dtype=int)
+        # Exact samples (including endpoints) have identical neighbors.
+        right = np.searchsorted(time, query[valid], side="left")
+        left = np.where(time[right] == query[valid], right, right - 1)
+        indices[valid] = np.column_stack([left, right])
+        neighbor_t = np.full((len(query), 2), np.nan)
+        neighbors = np.full((len(query), 2, N_JOINTS), np.nan)
+        neighbor_t[valid] = time[indices[valid]]
+        neighbors[valid] = q[indices[valid]]
+        weight = np.full(len(query), np.nan)
+        span = time[right] - time[left]
+        weight[valid] = np.divide(query[valid] - time[left], span,
+                                  out=np.zeros_like(span), where=span > 0.0)
+        interpolated = (neighbors[:, 0]
+                        + weight[:, None] * (neighbors[:, 1] - neighbors[:, 0]))
+        error = interpolated - hardware
+        return {"query_time_s": query, "valid_mask": valid,
+                "encoder_hinge_deg": interpolated, "error_hinge_deg": error,
+                "neighbor_indices": indices, "neighbor_time_s": neighbor_t,
+                "neighbor_hinge_deg": neighbors, "interpolation_weight": weight,
+                "rmse_deg": rmse(error, valid),
+                "coverage": {"total_rows": len(query),
+                             "unavailable_time_rows": int((~available).sum()),
+                             "before_simulation_rows": int(before.sum()),
+                             "after_simulation_rows": int(after.sum()),
+                             "valid_rows": int(valid.sum())}}
+
+    unaligned = sample(row_time)
+    aligned = sample(acquisition_time)
+    paired = unaligned["valid_mask"] & aligned["valid_mask"]
+    return {"hardware_encoder_hinge_deg": hardware,
+            "unaligned": unaligned, "acquisition_aligned": aligned,
+            "paired_valid_mask": paired,
+            "paired_rmse_deg": {
+                "unaligned": rmse(unaligned["error_hinge_deg"], paired),
+                "acquisition_aligned": rmse(aligned["error_hinge_deg"], paired)}}
+
 
 def _first_sustained(mask: np.ndarray, sustain: int = SUSTAIN_TICKS) -> int:
     """First index where ``mask`` stays True for ``sustain`` ticks; -1."""

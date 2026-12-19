@@ -62,6 +62,41 @@ def test_three_distinct_losses_latch_and_never_return_old_safe_point(scene, tmp_
         guard.observe(scene[0](), 10.4, received_unix_s=10.41)
 
 
+def test_sparse_renewal_retains_current_support_but_never_lost_support(
+        scene, tmp_path, monkeypatch):
+    guard = seeded(scene, tmp_path)
+    detect = cv2.goodFeaturesToTrack
+
+    def sparse(*args, **kwargs):
+        points = detect(*args, **kwargs)
+        return None if points is None else points[:7]
+
+    monkeypatch.setattr(cv2, 'goodFeaturesToTrack', sparse)
+    previous = guard.points.copy()
+    # Real flow, fitting, mask, keyframe, background and workspace checks run.
+    # Cross a keyframe refresh while the replacement detector stays sparse.
+    for i in range(1, 6):
+        stamp = 10.+i*.2
+        result = guard.observe(scene[0](dx=2*i), stamp, received_unix_s=stamp+.01)
+        assert result['accepted'], result
+        assert result['feature_source'] == 'tracked_inliers'
+        assert result['feature_count'] >= 8
+        assert result['point']['x'] == pytest.approx(240+2*i, abs=.7)
+    assert guard.points[:, 0, 0].mean() > previous[:, 0, 0].mean()+8
+
+    monkeypatch.setattr(cv2, 'goodFeaturesToTrack', detect)
+    result = guard.observe(scene[0](dx=12), 11.2, received_unix_s=11.21)
+    assert result['accepted'] and result['feature_source'] == 'replenished'
+
+    monkeypatch.setattr(cv2, 'goodFeaturesToTrack', sparse)
+    blank = np.zeros_like(scene[0]())
+    for stamp in [11.3, 11.4]:
+        result = guard.observe(blank, stamp, received_unix_s=stamp+.01)
+        assert not result['accepted'] and result['point'] is None
+    with pytest.raises(WorkspaceTrackingFault, match='three distinct'):
+        guard.observe(blank, 11.5, received_unix_s=11.51)
+
+
 def test_good_identity_after_single_loss_resets_confirmations(scene, tmp_path):
     guard = seeded(scene, tmp_path)
     guard.observe(np.zeros_like(scene[0]()), 10.1, received_unix_s=10.11)

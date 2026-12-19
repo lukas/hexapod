@@ -326,11 +326,30 @@ class WorkspaceGuard:
             raise ValueError('current rigid-lid center outside workspace margin')
         mask = cv2.warpAffine(self.seed_mask, transform[:2], (gray.shape[1], gray.shape[0]),
                              flags=cv2.INTER_NEAREST)
-        points = self._features(gray, mask)
+        feature_source = 'replenished'
+        try:
+            points = self._features(gray, mask)
+        except ValueError as error:
+            if str(error) != 'fewer than eight rigid-lid features':
+                raise
+            # A corner detector can flicker despite valid current-frame flow.
+            # Retain only fitted current points still inside the reviewed mask;
+            # the eight-point and spatial-spread requirements remain unchanged.
+            pixels = np.rint(inliers).astype(int)
+            inside = ((pixels[:, 0] >= 0) & (pixels[:, 0] < gray.shape[1])
+                      & (pixels[:, 1] >= 0) & (pixels[:, 1] < gray.shape[0]))
+            indices = np.flatnonzero(inside)
+            indices = indices[mask[pixels[indices, 1], pixels[indices, 0]] != 0]
+            points = inliers[indices].reshape(-1, 1, 2)
+            if (len(points) < 8
+                    or abs(cv2.contourArea(cv2.convexHull(points))) < .12 * self.area):
+                raise
+            feature_source = 'tracked_inliers'
         return dict(transform=transform, points=points, position=position,
                     residual=residual, inliers=len(inliers), key_inliers=len(key_inliers),
                     anchor_error=anchor_error,
-                    background_rms=bg_residual, scale=scale_total)
+                    background_rms=bg_residual, scale=scale_total,
+                    feature_source=feature_source)
 
     def observe(self, frame, capture_unix_s: float, *, received_unix_s: float):
         if not self.seeded:
@@ -387,6 +406,7 @@ class WorkspaceGuard:
             accepted=True, point=dict(x=float(pos[0]), y=float(pos[1])),
             confirmations=0, inliers=candidate['inliers'], fit_rms_px=candidate['residual'],
             keyframe_inliers=candidate['key_inliers'],
+            feature_source=candidate['feature_source'], feature_count=len(candidate['points']),
             support='limited' if min(candidate['inliers'], candidate['key_inliers']) < 8 else 'strong',
             keyframe_center_disagreement_px=candidate['anchor_error'], scale=candidate['scale'],
             image_rotation_deg=math.degrees(math.atan2(self.transform[1, 0], self.transform[0, 0])),

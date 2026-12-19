@@ -452,6 +452,7 @@ def run_sysid_protocol(
             """
             soft_cur = max_cur if soft_a is None else soft_a
             nonlocal last_fb, last_fb_t, tripped_error, wild_current_reads
+            nonlocal feedback_read_errors
             t_now = time.monotonic()
             fresh = False
             if t_now - last_fb_t >= 1.0 / FEEDBACK_HZ:

@@ -95,6 +95,37 @@ def playback(monkeypatch):
     return Bench, trace, clock
 
 
+@pytest.mark.parametrize("failed", [False, True])
+def test_cold_stand_uses_shared_admission_before_motion(playback, monkeypatch, failed):
+    import rl_policy
+    from rl_move import robot_state
+
+    Bench, trace, _ = playback
+    bench = Bench({"adaptive_timing": False})
+    bench.drive.armed = False
+    bench.drive._torque_all = lambda value: pytest.fail("direct cold torque enable")
+    admitted = []
+    monkeypatch.setattr(robot_state, "RobotStateEstimator", lambda bus: object())
+
+    def arm(bus, drive, est, **kw):
+        assert not trace.writes and not trace.stream
+        assert kw["torque_limit"] == 700 and kw["require_held_if_armed"]
+        assert not kw["abort_check"]()
+        admitted.append(True)
+        if failed:
+            raise RuntimeError("preload rejected")
+        drive.armed = True
+
+    monkeypatch.setattr(rl_policy, "_arm_present_pose", arm)
+    result = bench.standup(mode="test", torque=700, force=True, sync_gen=1)
+    assert admitted == [True]
+    assert result["ok"] is not failed
+    if failed:
+        assert result["error"] == "preload rejected"
+        assert not trace.writes and not trace.stream and not bench.drive.armed
+        assert trace.torques == []  # failed admission cannot restore a larger limit
+
+
 @pytest.fixture
 def lower_alignment(playback, monkeypatch):
     from api import core

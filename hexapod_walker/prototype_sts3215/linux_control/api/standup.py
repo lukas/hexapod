@@ -336,6 +336,7 @@ class StandupApi:
             d = self.drive
             continued_stream_started = False
             alignment_unverified = False
+            entry_admitted = bool(d.armed)
             result: dict = {"ok": False, "mode": mode,
                             "direction": direction}
             with d._lock:
@@ -343,9 +344,6 @@ class StandupApi:
                 if not error:
                     d.mode = "demo"
                     d.gait.stop()
-                    if not d.armed:
-                        d._torque_all(True)
-                        d.armed = True
             if error:
                 result["error"] = error
                 if gen == self._demo_gen:
@@ -383,6 +381,17 @@ class StandupApi:
                 pass
             try:
                 self._bus_hot_begin()
+                if not d.armed:
+                    from rl_move.robot_state import RobotStateEstimator
+                    from rl_policy import _arm_present_pose
+
+                    _arm_present_pose(
+                        d.bus, d, RobotStateEstimator(d.bus),
+                        write_speed=180, write_acc=25,
+                        abort_check=lambda: self._demo_abort.is_set() or gen != self._demo_gen,
+                        status=f"{verb}: measured-pose entry", torque_limit=torque,
+                        require_held_if_armed=True)
+                    entry_admitted = True
 
                 def _acq_prog(p: dict) -> None:
                     with self._lock:
@@ -855,7 +864,7 @@ class StandupApi:
                 try:
                     if gen != self._demo_gen:
                         return
-                    if not continue_held or continued_stream_started:
+                    if entry_admitted and (not continue_held or continued_stream_started):
                         try:
                             # Retain the restore retry: the helper suppresses
                             # individual write failures, so it is not proven

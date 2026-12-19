@@ -742,6 +742,26 @@ def _supported_bus(extra_reply=b""):
     return bus
 
 
+@pytest.mark.parametrize("failure", ["partial_queue", "rejected_ack"])
+def test_failed_full_pose_discards_queued_goals(monkeypatch, failure):
+    bus = _mk_bus(b"ERR\n" * SYNC_WRITE_ATTEMPTS)
+    bus._pending = []
+    bus.pkt = mcu_feetech_bus._PktProxy(bus)
+    original = bus.pkt.SyncWritePosEx
+    if failure == "partial_queue":
+        def queue(*args):
+            if len(bus._pending) == 5:
+                raise RuntimeError("sixth joint could not be queued")
+            original(*args)
+        monkeypatch.setattr(bus.pkt, "SyncWritePosEx", queue)
+    with pytest.raises((RuntimeError, McuBridgeError)):
+        bus.write_all([0., 20., 100.] * 6)
+    assert bus._pending == []
+    assert bus.acknowledged_hold() is None
+    if failure == "partial_queue":
+        assert not bus._ser.tx  # a partial pose was never transmitted
+
+
 def test_acknowledged_hold_preserves_exact_wire_targets_and_trims():
     bus = _supported_bus(b"OK\nOK\n")
     before = bytes(bus._ser.tx)

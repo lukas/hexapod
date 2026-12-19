@@ -1,7 +1,9 @@
 """Zero jobs own their terminal receipt, never a historical calibration report."""
 from threading import Event, RLock
 from types import SimpleNamespace
+import time
 
+import numpy as np
 import pytest
 
 import api.zero as zero
@@ -30,6 +32,24 @@ def zero_job(monkeypatch):
 
     monkeypatch.setattr(zero, "threading", SimpleNamespace(Thread=DeferredWorker))
 
+    from rl_move import robot_state
+    state = SimpleNamespace(
+        joint_position=np.deg2rad([0., 0., 0.] * 3 + [-15.56, 19.86, 21.36]
+                                 + [0., 0., 0., -26.98, 9.4, 11.34]),
+        bus_ok=True, imu_ok=True, servo_current=np.zeros(18),
+        servo_temperature=np.full(18, 29.), servo_load=np.zeros(18),
+        timing={"full_feedback": True, "full_feedback_complete": True,
+                "full_feedback_count": 18, "full_feedback_ids": list(range(18)),
+                "feedback_sample_fresh": True, "pos_age_ms": 1., "imu_age_ms": 1.,
+                "snapshot_seq": 1})
+
+    def update(**kwargs):
+        state.timestamp = time.monotonic()
+        return state
+
+    estimator = SimpleNamespace(update=update, set_commanded=lambda q: None)
+    monkeypatch.setattr(robot_state, "RobotStateEstimator", lambda bus: estimator)
+
     class Bench(zero.ZeroApi, CalibrateApi):
         def __init__(self):
             self._lock = RLock()
@@ -38,10 +58,23 @@ def zero_job(monkeypatch):
             self._cal_result = {"ok": True, "old_experiment": "calibration", "temp_c": 37}
             self._cal_progress = {"msg": "old calibration"}
             self.torques, self.activities = [], []
+            self.entry_order = []
+            self.entry_state = state
             self.hot = 0
+            bus = SimpleNamespace(
+                acknowledged_hold=lambda: None, torque_command_state=lambda: "off",
+                pkt=SimpleNamespace(write2ByteTxRx=lambda *a: (0, 0, 0)),
+                scs=SimpleNamespace(COMM_SUCCESS=0),
+                write_all=lambda q, **kw: self.entry_order.append(("preload", list(q))))
+
+            def torque(enabled):
+                self.entry_order.append(("torque", enabled))
+                self.torques.append(enabled)
+
             self.drive = SimpleNamespace(
-                dry_run=False, bus=object(), _lock=RLock(), armed=False,
-                mode="idle", _torque_all=self.torques.append)
+                dry_run=False, bus=bus, _lock=RLock(), armed=False,
+                gait=SimpleNamespace(stop=lambda: None),
+                mode="idle", _torque_all=torque)
 
         def _running_calibration_name(self):
             return None
@@ -87,6 +120,43 @@ def zero_job(monkeypatch):
             return {"demo": self.demo_state()}
 
     return Bench()
+
+
+def test_zero_preloads_displaced_pose_before_enabling_or_recovery(zero_job):
+    bench = zero_job
+
+    def recover(**kwargs):
+        assert bench.entry_order[0][0] == "preload"
+        np.testing.assert_allclose(bench.entry_order[0][1],
+                                   np.rad2deg(bench.entry_state.joint_position))
+        assert bench.entry_order[1:] == [("torque", True)]
+        return {"ok": True}
+
+    bench._zero_sync = recover
+    bench.go_zero()
+    bench._demo_thread.finish()
+    assert bench._cal_result == {"ok": True}
+
+
+@pytest.mark.parametrize("fault", ["incomplete", "stale", "write", "stop_after_write"])
+def test_zero_bad_entry_never_enables_or_starts_recovery(zero_job, fault):
+    bench = zero_job
+    if fault == "incomplete":
+        bench.entry_state.timing["full_feedback_complete"] = False
+    elif fault == "stale":
+        bench.entry_state.timing["pos_age_ms"] = 500.
+    else:
+        def write(q, **kw):
+            if fault == "write":
+                raise RuntimeError("preload rejected")
+            bench._demo_abort.set()
+        bench.drive.bus.write_all = write
+    bench._zero_sync = lambda **kw: pytest.fail("recovery after failed admission")
+    bench.go_zero()
+    bench._demo_thread.finish()
+    assert not bench._cal_result["ok"]
+    assert not bench.torques and not bench.drive.armed
+    assert bench.drive.mode == "idle" and bench.hot == 0
 
 
 @pytest.mark.parametrize("pose", ["sit", "stand"])

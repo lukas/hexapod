@@ -1660,11 +1660,14 @@ class McuFeetechBus:
         speed = normalize_speed(speed, allow_max=allow_max_speed)
         acc = normalize_acc(acc)
         raw = robot_pose_to_raw_degrees(degrees, self.trims)   # servo boundary
-        for joint, deg in enumerate(raw):
-            self.pkt.SyncWritePosEx(
-                joint_to_servo_id(joint), raw_degree_to_count(joint, deg), speed, acc)
-        self.pkt.groupSyncWrite.txPacket()
-        self.pkt.groupSyncWrite.clearParam()
+        try:
+            for joint, deg in enumerate(raw):
+                self.pkt.SyncWritePosEx(
+                    joint_to_servo_id(joint), raw_degree_to_count(joint, deg), speed, acc)
+            self.pkt.groupSyncWrite.txPacket()
+        finally:
+            # A failed partial preload must not leak into a later pose write.
+            self.pkt.groupSyncWrite.clearParam()
 
     def step_all(self, degrees, speed: int = 1500, acc: int = 30, *,
                  allow_max_speed: bool = False, apply_calib: bool = True

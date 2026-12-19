@@ -84,13 +84,23 @@ class ZeroApi:
             result: dict = {}
             bus_hot = False
             try:
+                self._bus_hot_begin()
+                bus_hot = True
                 with d._lock:
                     d.mode = "demo"
                     if not d.armed:
-                        d._torque_all(True)
-                        d.armed = True
-                self._bus_hot_begin()
-                bus_hot = True
+                        from rl_move.robot_state import RobotStateEstimator
+                        from rl_policy import _arm_present_pose
+
+                        # TA1 retains the old goal registers. Reuse the pose
+                        # admission contract before this recovery can enable.
+                        _arm_present_pose(
+                            d.bus, d, RobotStateEstimator(d.bus),
+                            write_speed=180, write_acc=25,
+                            abort_check=lambda: self._demo_abort.is_set() or gen != self._demo_gen,
+                            status="zero: measured-pose entry",
+                            torque_limit=self.ZERO_SETTLE_TORQUES[0],
+                            require_held_if_armed=True)
 
                 def _prog(p: dict) -> None:
                     with self._lock:

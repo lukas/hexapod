@@ -62,25 +62,33 @@ def test_three_distinct_losses_latch_and_never_return_old_safe_point(scene, tmp_
         guard.observe(scene[0](), 10.4, received_unix_s=10.41)
 
 
-def test_sparse_renewal_retains_current_support_but_never_lost_support(
-        scene, tmp_path, monkeypatch):
+@pytest.mark.parametrize('renewal', ['sparse', 'clustered'])
+def test_invalid_renewal_retains_current_support_but_never_lost_support(
+        scene, tmp_path, monkeypatch, renewal):
     guard = seeded(scene, tmp_path)
     detect = cv2.goodFeaturesToTrack
 
-    def sparse(*args, **kwargs):
+    def invalid_renewal(*args, **kwargs):
         points = detect(*args, **kwargs)
-        return None if points is None else points[:7]
+        if points is None or renewal == 'sparse':
+            return None if points is None else points[:7]
+        nearest = np.argsort(np.linalg.norm(points[:, 0]-points[0, 0], axis=1))
+        clustered = points[nearest[:8]]
+        assert len(clustered) == 8
+        assert abs(cv2.contourArea(cv2.convexHull(clustered))) < .12 * guard.area
+        return clustered
 
-    monkeypatch.setattr(cv2, 'goodFeaturesToTrack', sparse)
+    monkeypatch.setattr(cv2, 'goodFeaturesToTrack', invalid_renewal)
     previous = guard.points.copy()
     # Real flow, fitting, mask, keyframe, background and workspace checks run.
-    # Cross a keyframe refresh while the replacement detector stays sparse.
+    # Cross a keyframe refresh while the replacement detector stays invalid.
     for i in range(1, 6):
         stamp = 10.+i*.2
         result = guard.observe(scene[0](dx=2*i), stamp, received_unix_s=stamp+.01)
         assert result['accepted'], result
         assert result['feature_source'] == 'tracked_inliers'
         assert result['feature_count'] >= 8
+        assert abs(cv2.contourArea(cv2.convexHull(guard.points))) >= .12 * guard.area
         assert result['point']['x'] == pytest.approx(240+2*i, abs=.7)
     assert guard.points[:, 0, 0].mean() > previous[:, 0, 0].mean()+8
 
@@ -88,13 +96,35 @@ def test_sparse_renewal_retains_current_support_but_never_lost_support(
     result = guard.observe(scene[0](dx=12), 11.2, received_unix_s=11.21)
     assert result['accepted'] and result['feature_source'] == 'replenished'
 
-    monkeypatch.setattr(cv2, 'goodFeaturesToTrack', sparse)
+    monkeypatch.setattr(cv2, 'goodFeaturesToTrack', invalid_renewal)
     blank = np.zeros_like(scene[0]())
     for stamp in [11.3, 11.4]:
         result = guard.observe(blank, stamp, received_unix_s=stamp+.01)
         assert not result['accepted'] and result['point'] is None
     with pytest.raises(WorkspaceTrackingFault, match='three distinct'):
         guard.observe(blank, 11.5, received_unix_s=11.51)
+
+
+@pytest.mark.parametrize('retained_failure', ['count', 'spread'])
+def test_clustered_renewal_cannot_replace_invalid_masked_support(
+        scene, tmp_path, monkeypatch, retained_failure):
+    guard = seeded(scene, tmp_path)
+    nearest = np.argsort(np.linalg.norm(guard.points[:, 0]-guard.points[0, 0], axis=1))
+    clustered = guard.points[nearest[:8]].copy()
+    assert abs(cv2.contourArea(cv2.convexHull(clustered))) < .12 * guard.area
+    monkeypatch.setattr(guard, '_features', lambda *args: clustered.copy())
+    # Incoming real-image flow remains well spread. Only its current points
+    # inside the transported mask may be retained when renewal is invalid.
+    guard.seed_mask.fill(0)
+    kept = clustered[:7] if retained_failure == 'count' else clustered
+    for point in kept[:, 0]:
+        cv2.circle(guard.seed_mask, tuple(np.rint(point).astype(int)), 1, 255, -1)
+    for stamp in [10.1, 10.2]:
+        result = guard.observe(scene[0](), stamp, received_unix_s=stamp+.01)
+        assert not result['accepted'] and result['point'] is None
+        assert result['reason'] == 'renewed rigid-lid features are spatially clustered'
+    with pytest.raises(WorkspaceTrackingFault, match='three distinct'):
+        guard.observe(scene[0](), 10.3, received_unix_s=10.31)
 
 
 def test_good_identity_after_single_loss_resets_confirmations(scene, tmp_path):

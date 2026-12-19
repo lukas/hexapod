@@ -329,10 +329,13 @@ class WorkspaceGuard:
         feature_source = 'replenished'
         try:
             points = self._features(gray, mask)
+            if abs(cv2.contourArea(cv2.convexHull(points))) < .12 * self.area:
+                raise ValueError('renewed rigid-lid features are spatially clustered')
         except ValueError as error:
-            if str(error) != 'fewer than eight rigid-lid features':
+            if str(error) not in ('fewer than eight rigid-lid features',
+                                  'renewed rigid-lid features are spatially clustered'):
                 raise
-            # A corner detector can flicker despite valid current-frame flow.
+            # Renewal can lose coverage despite valid current-frame flow.
             # Retain only fitted current points still inside the reviewed mask;
             # the eight-point and spatial-spread requirements remain unchanged.
             pixels = np.rint(inliers).astype(int)

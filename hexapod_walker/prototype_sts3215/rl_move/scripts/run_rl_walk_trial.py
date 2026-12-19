@@ -257,6 +257,9 @@ class HttpFrameRecorder:
         self.latest_lock = threading.Lock()
         self.latest_frame: Any | None = None
         self.latest_frame_unix_s: float | None = None
+        self.latest_received_unix_s: float | None = None
+        self.frame_observer = None
+        self.frame_observer_error: Exception | None = None
 
     def start(self) -> None:
         self.thread.start()
@@ -275,11 +278,55 @@ class HttpFrameRecorder:
                 raise RuntimeError("camera has not produced a frame")
             return self.latest_frame.copy(), self.latest_frame_unix_s
 
+    def observe_frames(self, observer) -> None:
+        """Seed once, then observe every recorded publication on its capture thread.
+
+        The callback receives (BGR copy, source time, receive time). Save that
+        seed and its times: the ready image can precede the first video frame.
+        Seed runs on the caller thread under the publication lock; callbacks
+        must not call back into this recorder. Later calls use the capture thread.
+        A fault
+        latches for assert_live(); recording continues to preserve evidence.
+        This subscribes to the existing recorder, never opens another camera.
+        """
+        with self.latest_lock:
+            if self.frame_observer is not None:
+                raise RuntimeError("frame observer already installed; use a new recording")
+            if not callable(observer) or self.latest_frame is None:
+                raise RuntimeError("start the recorder before installing a frame observer")
+            if self.error or self.stop_event.is_set():
+                raise RuntimeError(f"cannot observe a failed or stopped recorder: {self.error}")
+            now = time.time()
+            stamps = (self.latest_frame_unix_s, self.latest_received_unix_s)
+            if any(stamp is None or not math.isfinite(stamp)
+                   or not -.25 <= now - stamp <= self.MAX_CAPTURE_AGE_S
+                   for stamp in stamps):
+                raise RuntimeError("frame observer needs a fresh source and receive timestamp")
+            observer(self.latest_frame.copy(), self.latest_frame_unix_s,
+                     self.latest_received_unix_s)
+            self.frame_observer = observer
+
+    def _publish_frame(self, frame, captured_unix_s, received_unix_s) -> None:
+        with self.latest_lock:
+            self.latest_frame = frame
+            self.latest_frame_unix_s = captured_unix_s
+            self.latest_received_unix_s = received_unix_s
+            observer = self.frame_observer if self.frame_observer_error is None else None
+        if observer is not None:
+            try:
+                observer(frame.copy(), captured_unix_s, received_unix_s)
+            except Exception as issue:
+                with self.latest_lock:
+                    self.frame_observer_error = issue
+
     def assert_live(self, max_age_s: float = 2.0) -> None:
         if self.error:
             raise RuntimeError(f"recorder failed: {self.error}")
         with self.latest_lock:
             latest_unix_s = self.latest_frame_unix_s
+            observer_error = self.frame_observer_error
+        if observer_error is not None:
+            raise observer_error
         if latest_unix_s is None:
             raise RuntimeError("recorder has not produced its first frame")
         age_s = time.time() - latest_unix_s
@@ -315,6 +362,7 @@ class HttpFrameRecorder:
         csv_file = None
         try:
             frame, frame_unix_s = self._read_frame()
+            received_unix_s = time.time()
             height, width = frame.shape[:2]
             for codec in ("avc1", "mp4v"):
                 candidate = cv2.VideoWriter(
@@ -334,9 +382,7 @@ class HttpFrameRecorder:
                 "width", "height",
             ])
             started_monotonic = time.monotonic()
-            with self.latest_lock:
-                self.latest_frame = frame
-                self.latest_frame_unix_s = frame_unix_s
+            self._publish_frame(frame, frame_unix_s, received_unix_s)
             self.ready.set()
             next_frame = started_monotonic
             while not self.stop_event.is_set():
@@ -345,14 +391,12 @@ class HttpFrameRecorder:
                     self.stop_event.wait(next_frame - now)
                     continue
                 frame, frame_unix_s = self._read_frame()
-                with self.latest_lock:
-                    self.latest_frame = frame
-                    self.latest_frame_unix_s = frame_unix_s
+                received_unix_s = time.time()
                 writer.write(frame)
                 rows.writerow([
                     self.frames,
                     round(time.monotonic() - started_monotonic, 6),
-                    round(time.time(), 6),
+                    round(received_unix_s, 6),
                     round(frame_unix_s, 6),
                     width,
                     height,
@@ -360,6 +404,7 @@ class HttpFrameRecorder:
                 self.frames += 1
                 if self.frames % int(self.OUTPUT_FPS) == 0:
                     csv_file.flush()
+                self._publish_frame(frame, frame_unix_s, received_unix_s)
                 next_frame += 1.0 / self.OUTPUT_FPS
         except Exception as error:
             self.error = str(error)

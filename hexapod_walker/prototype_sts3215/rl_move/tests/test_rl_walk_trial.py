@@ -1739,6 +1739,81 @@ def test_http_camera_rejects_conflicting_source_timestamps(tmp_path, monkeypatch
         recorder._read_frame()
 
 
+def test_frame_observer_gets_each_publication_and_fault_does_not_stop_recording(
+        tmp_path, monkeypatch):
+    recorder = walk_trial.HttpFrameRecorder(
+        tmp_path / "out.mp4", tmp_path / "ts.csv", "http://fake/frame.jpg")
+    clock = _TrialClock()
+    monkeypatch.setattr(walk_trial.time, "time", clock.time)
+    monkeypatch.setattr(walk_trial.time, "monotonic", clock.monotonic)
+    read_count, observed, written = 0, [], []
+    issue = RuntimeError("confirmed workspace loss")
+
+    def observer(frame, captured, received):
+        observed.append((captured, received))
+        frame[:] = 255  # Observer cannot change the source or recorded image.
+        if len(observed) == 2:
+            raise issue
+
+    def read_frame():
+        nonlocal read_count
+        read_count += 1
+        if read_count == 2:
+            recorder.observe_frames(observer)
+        if read_count == 4:
+            recorder.stop_event.set()
+        clock.sleep(.11)
+        return walk_trial.np.zeros((2, 2, 3), dtype=walk_trial.np.uint8), clock.time() - .02
+
+    writer = SimpleNamespace(isOpened=lambda: True, release=lambda: None,
+                             write=lambda frame: written.append(frame.copy()))
+    monkeypatch.setattr(walk_trial.cv2, "VideoWriter", lambda *_: writer)
+    recorder._read_frame = read_frame
+    recorder._run()
+
+    assert recorder.error is None and recorder.frames == len(written) == 3
+    assert len(observed) == 2 and all(r - c == pytest.approx(.02) for c, r in observed)
+    assert all(not frame.any() for frame in written)
+    assert not recorder.snapshot()[0].any()
+    with pytest.raises(RuntimeError) as caught:
+        recorder.assert_live()
+    assert caught.value is issue
+    with pytest.raises(RuntimeError, match="already installed"):
+        recorder.observe_frames(observer)
+    timestamps = list(csv.DictReader(recorder.timestamps.open()))
+    assert len(timestamps) == 3
+    assert all(float(row["unix_s"]) - float(row["capture_unix_s"]) == pytest.approx(.02)
+               for row in timestamps)
+
+
+def test_frame_observer_installation_requires_a_live_seed(tmp_path):
+    recorder = walk_trial.HttpFrameRecorder(
+        tmp_path / "out.mp4", tmp_path / "ts.csv", "http://fake/frame.jpg")
+    with pytest.raises(RuntimeError, match="start the recorder"):
+        recorder.observe_frames(lambda *_: None)
+
+
+@pytest.mark.parametrize("failure", ["stale", "nonfinite", "camera_error", "stopped"])
+def test_frame_observer_cannot_seed_from_an_old_or_failed_publication(
+        tmp_path, monkeypatch, failure):
+    recorder = walk_trial.HttpFrameRecorder(
+        tmp_path / "out.mp4", tmp_path / "ts.csv", "http://fake/frame.jpg")
+    monkeypatch.setattr(walk_trial.time, "time", lambda: 100.)
+    frame = walk_trial.np.zeros((2, 2, 3), dtype=walk_trial.np.uint8)
+    recorder._publish_frame(frame, 99.5, 99.6)
+    if failure == "stale":
+        recorder.latest_frame_unix_s = recorder.latest_received_unix_s = 97.
+    elif failure == "nonfinite":
+        recorder.latest_received_unix_s = float("nan")
+    elif failure == "camera_error":
+        recorder.error = "JPEG endpoint failed"
+    else:
+        recorder.stop_event.set()
+    with pytest.raises(RuntimeError, match="fresh|failed or stopped"):
+        recorder.observe_frames(lambda *_: pytest.fail("invalid seed must not reach tracker"))
+    assert recorder.frame_observer is None
+
+
 @pytest.mark.parametrize("recorded_end", [False, True])
 def test_communication_same_part_uses_both_exact_bounds_without_full_session_copy(tmp_path, monkeypatch, recorded_end):
     trial = _communication_trial(tmp_path)

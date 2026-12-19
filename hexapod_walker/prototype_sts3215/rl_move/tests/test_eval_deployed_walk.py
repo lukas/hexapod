@@ -538,3 +538,27 @@ def test_persistent_reference_contract_cannot_be_claimed_by_legacy_probe():
     cfg["obs"]["joint_reference"] = "walk_start"
     with pytest.raises(ValueError, match="reference"):
         require_deployed_observations(cfg)
+
+
+def test_persistent_reference_survives_nominal_reset_before_encoder_reanchor(monkeypatch):
+    from hexapod_core.joint_frame import walk_start_pose_degrees
+    from rl_move.sim.eval_deployed_walk import _install_drive_reference
+    from rl_move.sim.servo_model import SimServoParams
+    from rl_move.sim.walk_task import SimHexapodJointWalkEnv
+    monkeypatch.setenv("HEXAPOD_MODEL_SOURCE", "mesh_mjx")
+    cfg = _config()
+    cfg["evaluation"] = {"controller_mode": "persistent-drive"}
+    cfg["obs"]["joint_reference"] = "drive_entry"
+    cfg["reset"] = {"plant_deg": list(walk_start_pose_degrees()), "preserve_plant_goal": True}
+    env = SimHexapodJointWalkEnv(cfg=cfg, params=SimServoParams.from_cfg(cfg),
+        randomize=False, episode_seconds=1., seed=0)
+    try:
+        _install_drive_reference(env)
+        env.set_goal_mix({**{mode: 0. for mode in env.GOAL_MODES}, "walk": 1.})
+        _, info = env.reset(seed=0)
+        assert info["reset_goal_source"] == "explicit_nominal_plant"
+        np.testing.assert_allclose(env._cmd, np.deg2rad(walk_start_pose_degrees()))
+        env._q_nom = env._state.joint_position.copy() + .01
+        np.testing.assert_array_equal(env._observation_q_nom(), env._q_nom)
+    finally:
+        env.close()

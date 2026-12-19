@@ -72,23 +72,30 @@ class ZeroApi:
             self._demo_name = f"zero_{pose}"
             self._demo_status = "zeroing"
             self._demo_params = {"pose": pose, "force": bool(force)}
+            self._cal_result = None
             self._cal_progress = {"msg": f"go to {pose} zero"}
         self._set_activity("zeroing", f"go to {pose} zero")
 
         def _worker():
             d = self.drive
-            with d._lock:
-                d.mode = "demo"
-                if not d.armed:
-                    d._torque_all(True)
-                    d.armed = True
+            with self._lock:
+                if gen != self._demo_gen:
+                    return
             result: dict = {}
+            bus_hot = False
             try:
+                with d._lock:
+                    d.mode = "demo"
+                    if not d.armed:
+                        d._torque_all(True)
+                        d.armed = True
                 self._bus_hot_begin()
+                bus_hot = True
 
                 def _prog(p: dict) -> None:
                     with self._lock:
-                        self._cal_progress = dict(p)
+                        if gen == self._demo_gen:
+                            self._cal_progress = dict(p)
 
                 if pose == "stand":
                     result = self._acquire_start("stand", gen=gen,
@@ -97,9 +104,10 @@ class ZeroApi:
                     result = self._zero_sync(
                         abort_check=self._demo_abort.is_set,
                         on_progress=_prog)
-                if gen != self._demo_gen:
-                    return
                 with self._lock:
+                    if gen != self._demo_gen:
+                        return
+                    self._cal_result = dict(result)
                     if result.get("ok"):
                         self._demo_status = "done"
                     elif result.get("aborted"):
@@ -109,12 +117,16 @@ class ZeroApi:
                             f"error: {result.get('error') or 'failed'}")
                     self._cal_progress = {"msg": self._demo_status}
             except Exception as e:
-                if gen != self._demo_gen:
-                    return
                 with self._lock:
+                    if gen != self._demo_gen:
+                        return
+                    result = {"ok": False, "error": str(e)}
+                    self._cal_result = result
                     self._demo_status = f"error: {e}"
+                    self._cal_progress = {"msg": self._demo_status}
             finally:
-                self._bus_hot_end()
+                if bus_hot:
+                    self._bus_hot_end()
                 if gen != self._demo_gen:
                     return
                 if result.get("limp"):

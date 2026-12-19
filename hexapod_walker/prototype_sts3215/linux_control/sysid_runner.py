@@ -9,9 +9,9 @@ plan, Phases 1-2).
 
 Safety (same posture as motor_dynamics.py — air battery rules):
 
-- Soft torque limit for the whole run; on a trip the run stops and the
-  present pose is held; the API layer steps a standing robot down before
-  limping (never drop a standing robot, 2026-09-11).
+- Soft torque limit for the whole run. Confirmed physical faults disable
+  torque without a new pose or torque-limit write. Healthy completion and
+  software abort hold the present pose for the API's planned completion.
 - The runner POSITIONS THE LEGS ITSELF: before the first segment it
   glides slowly (``GLIDE_RATE_DEG_S``) to the protocol's start pose
   (``home_deg`` / a leading traj's first row) — no hand-posing. The
@@ -80,11 +80,10 @@ DEFAULT_HARD_CURRENT_A = 3.0
 # about 7 A), so a tighter bound would silently disarm the guard.
 IMPLAUSIBLE_CURRENT_A = 12.0
 # Consecutive FRESH polls at/over ``hard_current_a`` before the hard ceiling
-# latches. Was effectively 1 — and not even fresh-gated, so one glitched byte
-# (cached ~3 ticks at 10 Hz) ended a 1740-tick ladder. A real jam holds, so
-# confirming costs ~0.1 s of exposure; the soft limit already confirms x3 and
-# the temp guard x3 (TEMP_TRIP_POLLS) for exactly this reason.
-HARD_CURRENT_TRIP_POLLS = 2
+# latches. Cached repeats must not vote. Three fresh polls match the canonical
+# emergency confirmation rule and TEMP_TRIP_POLLS; the former two-poll latch
+# could classify an unconfirmed hard-current observation as a physical fault.
+HARD_CURRENT_TRIP_POLLS = 3
 # Tracking trip compares present against a reference that slews toward
 # the command at the commanded profile speed — NOT the raw target: a step
 # larger than the limit (e.g. the ±40 deg ladder rungs) would trip on its
@@ -103,7 +102,7 @@ GLIDE_RATE_DEG_S = 12.0        # slow start-pose glide (air)
 # 0.73 -> 1.38 A extending the loaded knee, over the protocol's 0.75 A, and
 # limped at tick -88 with 0/430 protocol ticks run. That is honest lifting
 # work, not a jam. 2.0 A is the house "loaded current budget" the ground
-# protocols use; ``hard_current_a`` (3.0) still trips on two
+# protocols use; ``hard_current_a`` (3.0) still trips on three
 # consecutive in-range polls (HARD_CURRENT_TRIP_POLLS), as do the temp and
 # MAX_TRACK_ERR_DEG guards.
 GLIDE_CURRENT_A = 2.0
@@ -373,20 +372,6 @@ def run_sysid_protocol(
         _write_pose(bus, base_pose, hold_ids, speed=HOLD_SPEED, acc=25)
     time.sleep(0.3)
 
-    def _bail(error: str, extra: dict | None = None) -> dict:
-        try:
-            _set_torque_limit(bus, live_ids, 1000)
-        except Exception:
-            pass
-        try:
-            _limp_all(bus, live_ids)
-        except Exception:
-            pass
-        res = {"ok": False, "mode": "sysid", "error": error,
-               "csv": str(csv_path), **(extra or {})}
-        _progress(f"TRIP: {error}")
-        return res
-
     def _write_active(tick: dict, cmd_abs: list[float]) -> None:
         if len(tick["active"]) == 1 and hasattr(bus, "write_joint"):
             j = tick["active"][0]
@@ -408,6 +393,16 @@ def run_sysid_protocol(
     hard_current_polls: dict[int, int] = {j: 0 for j in live_joints}
     wild_current_reads = 0   # implausible decodes discarded, for the report
     tripped_error: str | None = None
+    hard_fault: dict | None = None
+
+    def _hard_trip(kind: str, error: str) -> None:
+        nonlocal tripped_error, hard_fault
+        # The guard that confirms the fault owns its classification. Never
+        # infer emergency behavior from human-readable error strings.
+        if hard_fault is None:
+            hard_fault = {"kind": kind}
+            tripped_error = error
+
     aborted = False
     last_fb: dict[int, dict] = {}
     last_fb_t = -1e9
@@ -516,27 +511,27 @@ def run_sysid_protocol(
                     else:
                         hard_current_polls[j] = 0
                 if hard_current_polls.get(j, 0) >= HARD_CURRENT_TRIP_POLLS:
-                    tripped_error = (f"joint {j} overcurrent {cur_a:.2f} A "
+                    _hard_trip("hard_current", f"joint {j} overcurrent {cur_a:.2f} A "
                                      f"(hard limit {hard_current_a:.2f}, "
                                      f"{hard_current_polls[j]} consecutive "
                                      f"polls) — "
                                      f"possible jam or wrong logical zero; "
-                                     f"limped")
+                                     f"torque-off required")
                 elif overcurrent_polls.get(j, 0) >= current_trip_polls:
-                    tripped_error = (f"joint {j} overcurrent {cur_a:.2f} A "
+                    _hard_trip("overcurrent", f"joint {j} overcurrent {cur_a:.2f} A "
                                      f"(limit {soft_cur:.2f}, "
                                      f"{overcurrent_polls[j]} consecutive "
                                      f"polls) — possible "
-                                     f"jam or wrong logical zero; limped")
+                                     f"jam or wrong logical zero; torque-off required")
                 elif temp >= MAX_TEMP_C:
                     # Debounced: only fresh polls advance the counter, so a
                     # single corrupted byte (cached for ~3 ticks) can't trip.
                     if fresh:
                         hot_polls[j] = hot_polls.get(j, 0) + 1
                     if hot_polls.get(j, 0) >= TEMP_TRIP_POLLS:
-                        tripped_error = (f"joint {j} hot {temp:.0f} C "
+                        _hard_trip("temperature", f"joint {j} hot {temp:.0f} C "
                                          f"({hot_polls[j]} consecutive "
-                                         f"polls); limped")
+                                         f"polls); torque-off required")
                 elif fresh:
                     hot_polls[j] = 0
                 if cur_a > fb_row_cur:
@@ -550,9 +545,9 @@ def run_sysid_protocol(
         # advance after torque enable.
         runtime_pose, runtime_missing, runtime_error = _read_runtime_pose()
         if runtime_error:
-            tripped_error = runtime_error
+            _hard_trip("runtime_state", runtime_error)
         elif runtime_missing:
-            tripped_error = (
+            _hard_trip("missing_position",
                 f"runtime state stream incomplete: joints {runtime_missing}"
             )
         else:
@@ -591,12 +586,12 @@ def run_sysid_protocol(
                         bus.write_all(cmd_abs, speed=write_speed,
                                       acc=write_acc)
                     except Exception as e:
-                        tripped_error = f"bus write failed (glide): {e}"
+                        _hard_trip("bus_write", f"bus write failed (glide): {e}")
                         break
                     pose, _miss, runtime_error = _read_runtime_pose()
                     t_recv = time.monotonic() - t0
                     if runtime_error:
-                        tripped_error = runtime_error
+                        _hard_trip("runtime_state", runtime_error)
                         break
                     last_pose.update(pose)
                     fb_row = _trip_feedback(
@@ -607,11 +602,11 @@ def run_sysid_protocol(
                     for j in range(N_JOINTS):
                         if (j in pose and abs(cmd_abs[j] - pose[j])
                                 > MAX_TRACK_ERR_DEG):
-                            tripped_error = (
+                            _hard_trip("tracking_error",
                                 f"joint {j} fell {abs(cmd_abs[j] - pose[j]):.0f}"
                                 f" deg behind during the start-pose glide "
                                 f"— mechanical jam or wrong logical zero; "
-                                f"limped. Re-check set_zero.")
+                                f"torque-off required. Re-check set_zero.")
                             break
                     if tripped_error:
                         break
@@ -625,14 +620,14 @@ def run_sysid_protocol(
                 if tripped_error is None and not aborted:
                     pose, miss = _read_pose_debounced()
                     if miss:
-                        tripped_error = (f"joints {miss} not answering "
-                                         f"after glide")
+                        _hard_trip("missing_position", f"joints {miss} not answering "
+                                   f"after glide")
                     else:
                         worst_j = max(range(N_JOINTS), key=lambda j: abs(
                             pose.get(j, 0.0) - target[j]))
                         worst = abs(pose.get(worst_j, 0.0) - target[worst_j])
                         if worst > GLIDE_TOL_DEG:
-                            tripped_error = (
+                            _hard_trip("glide_arrival",
                                 f"start pose did not verify: joint "
                                 f"{worst_j} off by {worst:.1f} deg after "
                                 f"glide (tol {GLIDE_TOL_DEG:g}) — check "
@@ -660,11 +655,11 @@ def run_sysid_protocol(
                 cur_seg = tick["seg"]
                 pose, miss, runtime_error = _read_runtime_pose()
                 if runtime_error:
-                    tripped_error = runtime_error
+                    _hard_trip("runtime_state", runtime_error)
                     break
                 if miss:
-                    tripped_error = (f"seg {cur_seg}: joints {miss} not "
-                                     f"answering at segment start")
+                    _hard_trip("missing_position", f"seg {cur_seg}: joints {miss} not "
+                               f"answering at segment start")
                     break
                 spec = protocol["segments"][cur_seg]
                 if spec.get("kind") == "traj" and cur_seg > 0:
@@ -710,18 +705,18 @@ def run_sysid_protocol(
             try:
                 _write_active(tick, cmd_abs)
             except Exception as e:
-                tripped_error = f"bus write failed: {e}"
+                _hard_trip("bus_write", f"bus write failed: {e}")
                 break
             pose, miss, runtime_error = _read_runtime_pose()
             t_recv = time.monotonic() - t0
             if runtime_error:
-                tripped_error = runtime_error
+                _hard_trip("runtime_state", runtime_error)
                 break
             for j in live_joints:
                 if j in miss:
                     missed[j] += 1
                     if missed[j] >= MAX_MISSED_READS:
-                        tripped_error = (f"joint {j} (ID "
+                        _hard_trip("missing_position", f"joint {j} (ID "
                                          f"{joint_to_servo_id(j)}) missed "
                                          f"{missed[j]} consecutive reads")
                         break
@@ -747,12 +742,12 @@ def run_sysid_protocol(
                 ref += max(-trip_slew_deg, min(trip_slew_deg, d))
                 trip_ref[j] = ref
                 if j in pose and abs(ref - pose[j]) > MAX_TRACK_ERR_DEG:
-                    tripped_error = (
+                    _hard_trip("tracking_error",
                         f"joint {j} tracking error "
                         f"{abs(ref - pose[j]):.0f} deg > "
                         f"{MAX_TRACK_ERR_DEG:.0f} (cmd {cmd_abs[j]:.1f}, "
                         f"ref {ref:.1f}, present {pose[j]:.1f}) — "
-                        f"mechanical jam or wrong logical zero; limped. "
+                        f"mechanical jam or wrong logical zero; torque-off required. "
                         f"Re-check set_zero.")
                     break
             if tripped_error:
@@ -764,14 +759,10 @@ def run_sysid_protocol(
             if (k + 1) % int(hz) == 0:
                 fh.flush()
 
-    # End of run (clean, tripped or aborted): stop pushing and keep torque
-    # on at the present pose. Whether the robot is then limped or stepped
-    # down is the API layer's call, which can see the whole pose: a
-    # standing robot must step down, not fall. Until 2026-09-11 this block
-    # limped unconditionally, so every stand protocol ended by dropping the
-    # robot onto its belly (operator: "it just dropped the robot in unsafe
-    # looking ways"). If the hold write itself fails we fall back to limp,
-    # because torque on with an unknown goal is worse than a drop.
+    # Hard faults must not issue another goal or raise the torque ceiling.
+    # Healthy completion/software abort retain the present-pose hold; the
+    # API owns any subsequent planned lowering. This distinction follows
+    # EMERGENCY_HANDLING, rather than treating every stopped job alike.
     hold_pose = [0.0] * N_JOINTS
     hold_servo_ids: set[int] = set()
     for j, deg in last_pose.items():
@@ -779,23 +770,33 @@ def run_sysid_protocol(
             hold_pose[j] = float(deg)
             hold_servo_ids.add(joint_to_servo_id(j))
     torque_left_on = False
+    torque_off_acknowledged = False
     cleanup_errors: list[str] = []
-    try:
-        _set_torque_limit(bus, live_ids, 1000)
-    except Exception as e:
-        cleanup_errors.append(f"torque_limit_restore: {e!r}")
-    if hold_servo_ids:
+    if hard_fault is not None:
         try:
-            _write_pose(bus, hold_pose, hold_servo_ids, speed=HOLD_SPEED, acc=25)
-            torque_left_on = True
+            # Unlike _limp_all/limp_now, this canonical bus call propagates
+            # failed acknowledgements instead of silently claiming success.
+            bus.enable_all_torque(False)
+            torque_off_acknowledged = True
         except Exception as e:
-            cleanup_errors.append(f"hold_write: {e!r}")
-            torque_left_on = False
-    if not torque_left_on:
+            cleanup_errors.append(f"hard_fault_torque_off: {e!r}")
+            torque_left_on = None  # Unknown; do not report a successful limp.
+    else:
         try:
-            _limp_all(bus, live_ids)
+            _set_torque_limit(bus, live_ids, 1000)
         except Exception as e:
-            cleanup_errors.append(f"limp: {e!r}")
+            cleanup_errors.append(f"torque_limit_restore: {e!r}")
+        if hold_servo_ids:
+            try:
+                _write_pose(bus, hold_pose, hold_servo_ids, speed=HOLD_SPEED, acc=25)
+                torque_left_on = True
+            except Exception as e:
+                cleanup_errors.append(f"hold_write: {e!r}")
+        if not torque_left_on:
+            try:
+                _limp_all(bus, live_ids)
+            except Exception as e:
+                cleanup_errors.append(f"limp: {e!r}")
     for err in cleanup_errors:
         # End-of-run bus failures decide whether the robot is holding or
         # limp; they were swallowed. Print and report them with the result.
@@ -818,6 +819,8 @@ def run_sysid_protocol(
         "wild_current_reads": wild_current_reads,
         "aborted": aborted,
         "error": tripped_error,
+        "hard_fault": hard_fault,
+        "torque_off_acknowledged": torque_off_acknowledged,
         "torque_left_on": torque_left_on,
         "hold_pose_deg": [round(v, 2) for v in hold_pose] if torque_left_on else None,
         "csv": str(csv_path),

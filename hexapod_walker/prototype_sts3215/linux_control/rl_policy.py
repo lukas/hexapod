@@ -68,6 +68,9 @@ from rl_move.deployed_policy import (                      # noqa: E402
     WALK_YAW_SCALE, phase_clock_runs, supports_yaw_command,
     walk_observation_tail,
 )
+from rl_move.drive_entry import (                         # noqa: E402
+    capture_drive_reference, blend_drive_target,
+)
 from rl_move.env import TaskGoal, build_obs                # noqa: E402
 from rl_move.np_policy import load_np_policy               # noqa: E402
 from rl_move.action_decoder import JointActionDecoder     # noqa: E402
@@ -5695,7 +5698,7 @@ def _run_drive_session_impl(drive, cmd: DriveCommand, *, on_progress=None,
     def reanchor():
         """Observation re-anchor on mode switch (never reset recurrent state)."""
         nonlocal q_nom, prev_action, last_q_robot_cmd, last_q_policy_cmd
-        q_nom = state.joint_position.copy()
+        q_nom = capture_drive_reference(state.joint_position)
         safety.set_nominal(q_nom)
         prev_action = np.zeros(N_JOINTS, dtype=float)
         last_q_policy_cmd = q_nom.copy()
@@ -5935,11 +5938,9 @@ def _run_drive_session_impl(drive, cmd: DriveCommand, *, on_progress=None,
             q_prop = active_policy.action_decoder.decode(action)
             if (active == "walk" and walk_active_since is not None
                     and DRIVE_WALK_ACTION_RAMP_S > 0.0):
-                alpha = min(1.0, max(
-                    0.0, (t - walk_active_since)
-                    / DRIVE_WALK_ACTION_RAMP_S))
-                q_prop = last_q_policy_cmd + alpha * (
-                    q_prop - last_q_policy_cmd)
+                q_prop = blend_drive_target(
+                    last_q_policy_cmd, q_prop, t - walk_active_since,
+                    DRIVE_WALK_ACTION_RAMP_S)
         else:
             obs_s = time.monotonic() - stage_t
             stage_t = time.monotonic()

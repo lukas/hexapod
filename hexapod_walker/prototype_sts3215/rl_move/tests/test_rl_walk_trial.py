@@ -1768,6 +1768,83 @@ def test_original_drive_error_survives_missing_stop_terminal_and_logs(monkeypatc
     assert trial.results[0]["result"]["ok"] is False
 
 
+@pytest.mark.parametrize("during_stop", ["healthy", "stale_camera", "hot", "new_tracking_fault"])
+def test_latched_workspace_fault_allows_only_supervised_stop_recovery(
+        tmp_path, monkeypatch, during_stop):
+    from rl_move.scripts.workspace_guard import WorkspaceTrackingFault
+    trial, clock, requests, events = _drive_trial(monkeypatch, _drive_live)
+    trial.args = _job_args(None, velocity_filter_alpha=.3)
+    trial.started, trial.base = 0., "http://offline.invalid"
+    trial.motion_started, trial.completed = True, False
+    trial.telemetry_file = io.StringIO()
+    trial.telemetry = csv.writer(trial.telemetry_file)
+    fault = WorkspaceTrackingFault("three distinct rejected workspace frames")
+    other_fault = WorkspaceTrackingFault("different tracking fault")
+    primary = walk_trial.HttpFrameRecorder(tmp_path / "close.mp4", tmp_path / "close.csv", "offline")
+    wide = walk_trial.HttpFrameRecorder(tmp_path / "wide.mp4", tmp_path / "wide.csv", "offline")
+    primary.latest_frame_unix_s = wide.latest_frame_unix_s = clock.time()
+    primary_live = primary.assert_live
+    primary.assert_live = lambda: (primary_live(), wide.assert_live())
+    trial.recorder = primary  # Match the real wrapper's composed camera checks.
+    trial.sample = lambda *a: walk_trial.Trial.sample(trial, *a)
+    trial.wait_job = lambda *a, **kw: walk_trial.Trial.wait_job(trial, *a, **kw)
+    terminal = {"ok": True, "ended": "stopped", "log": "rl_drive_stopped.csv"}
+    request = trial.request
+    polls, feedback, emergency = [], [], []
+
+    def stopped_request(path, body=None):
+        if path == "/api/calibrate":
+            polls.append(clock.now)
+            primary.latest_frame_unix_s = wide.latest_frame_unix_s = clock.time()
+            if len(polls) == 2:
+                if during_stop == "stale_camera":
+                    wide.latest_frame_unix_s -= 3.
+                elif during_stop == "new_tracking_fault":
+                    wide.frame_observer_error = other_fault
+            return {"running": len(polls) < 4,
+                    "result": terminal if len(polls) == 4 else None}
+        if path == "/api/feedback":
+            feedback.append(clock.now)
+            sample = _complete_job_feedback(clock.time())
+            if during_stop == "hot":
+                sample["joints"][0]["temp_c"] = 60.
+            return sample
+        if path == "/api/demo/stop":
+            return {"ok": True, "robot": {"demo": {"running": False}}}
+        reply = request(path, body)
+        if path == "/api/rl/drive/cmd":
+            wide.frame_observer_error = fault
+        if path == "/api/rl/drive/stop":
+            return {"ok": True, "active": True}  # Stop accepted, worker not terminal yet.
+        return reply
+
+    trial.request = stopped_request
+    trial.pull_policy_logs = lambda *a: ["robot_rl_drive_stopped.csv"]
+    monkeypatch.setattr(walk_trial, "_request", lambda base, path, **kw:
+                        emergency.append((path, kw.get("text_body"))))
+    with pytest.raises(WorkspaceTrackingFault) as caught:
+        trial.drive_leg("forward")
+    assert caught.value is fault  # Native completion never changes the failed trial.
+    assert not trial.completed
+    assert trial.results[0]["trial_error"] == str(fault)
+    assert trial.results[0]["robot_logs"] == ["robot_rl_drive_stopped.csv"]
+    assert len([r for r in requests if r[0].endswith("/drive/stop")]) == 1
+    if during_stop == "healthy":
+        assert len(polls) == len(feedback) == 4
+        assert trial.results[0]["result"] == terminal
+        assert emergency == []
+    elif during_stop == "hot":
+        assert len(polls) == len(feedback) == 3  # Same joint, three fresh scans.
+        assert emergency == [("/cmd", "X")]
+    else:
+        assert len(polls) == 2 and len(feedback) == 1
+        assert emergency == []  # Existing verified stop retains support.
+    wide.latest_frame_unix_s = clock.time()
+    with pytest.raises(WorkspaceTrackingFault) as still_latched:
+        primary.assert_live()
+    assert still_latched.value is (other_fault if during_stop == "new_tracking_fault" else fault)
+
+
 @pytest.mark.parametrize("hard", [False, True])
 def test_completed_drive_duration_survives_monitor_failure_without_accepting_trial(
         monkeypatch, hard):

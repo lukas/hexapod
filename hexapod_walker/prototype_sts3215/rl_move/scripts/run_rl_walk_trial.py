@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+from contextvars import ContextVar
 import json
 import math
 import re
@@ -45,6 +46,12 @@ from linux_control.rl_policy import _policy_walk_speed_band, policy_training_hz
 from rl_move.deployed_policy import WALK_OBS_DIMS, WALK_PHASE_OBS_DIMS
 from rl_move.np_policy import ARCH_DUAL_GRU, MODE_ONEHOT_ORDER, tick_obs_width
 from rl_move.scripts.experiment_run import RunJournal, actual_policies, atomic_json
+from rl_move.scripts.workspace_guard import WorkspaceTrackingFault
+
+
+# Only the caller awaiting an accepted stop may acknowledge this exact fault.
+# Composed camera checks still run, and the capture thread keeps its latch.
+_STOP_TRACKING_FAULT = ContextVar("stop_tracking_fault", default=None)
 
 
 DIRECTIONS = {
@@ -333,7 +340,7 @@ class HttpFrameRecorder:
         with self.latest_lock:
             latest_unix_s = self.latest_frame_unix_s
             observer_error = self.frame_observer_error
-        if observer_error is not None:
+        if observer_error is not None and observer_error is not _STOP_TRACKING_FAULT.get():
             raise observer_error
         if latest_unix_s is None:
             raise RuntimeError("recorder has not produced its first frame")
@@ -1227,12 +1234,29 @@ class Trial:
             time.sleep(0.35)
         raise RuntimeError(f"{label} timed out; last state: {last}")
 
-    def drive_stop_result(self, stop: Any, label: str, timeout_s: float) -> dict[str, Any]:
+    def drive_stop_result(self, stop: Any, label: str, timeout_s: float,
+                          *, observer_fault=None) -> dict[str, Any]:
         """Reuse a completed stop receipt; poll only when completion is unknown."""
         if isinstance(stop, dict) and stop.get("ok") is True and stop.get("active") is False:
             result = stop.get("result")
             if isinstance(result, dict) and isinstance(result.get("ok"), bool):
                 return result
+        if (isinstance(observer_fault, WorkspaceTrackingFault)
+                and isinstance(stop, dict) and stop.get("ok") is True):
+            # A failed tracker cannot become valid again in this recording.
+            # Keep the original failed trial, but do not let its latch prevent
+            # fresh camera/health checks and the already-requested stop receipt.
+            guard = JobHealthGuard(temp_c=self.args.temp_trip_c,
+                                   current_a=self.args.job_current_a,
+                                   tilt_deg=self.args.job_tilt_deg)
+            token = _STOP_TRACKING_FAULT.set(observer_fault)
+            try:
+                return self.wait_job(label, timeout_s, health_guard=guard)
+            except Exception as issue:
+                self.stop_monitored_job(issue)
+                raise
+            finally:
+                _STOP_TRACKING_FAULT.reset(token)
         return self.wait_job(label, timeout_s)
 
     def pull_policy_logs(self, after_unix_s: float, prefix: str) -> list[str]:
@@ -1640,7 +1664,7 @@ class Trial:
                 if loop_error is None:
                     loop_error = error
         try:
-            result = self.drive_stop_result(stop, name, 25.0)
+            result = self.drive_stop_result(stop, name, 25.0, observer_fault=loop_error)
         except Exception as error:
             self.event("drive_terminal_error", str(error))
             observed_result = getattr(error, "native_terminal_result", None)

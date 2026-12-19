@@ -182,7 +182,7 @@ def test_struct_compliance_applies_model_and_reported_q():
     env._att_rp = None
     st = env._read_state()
     q_reported_model = q_phys.copy()
-    q_reported_model[j] -= 1.2 / k[j]
+    q_reported_model[j] += 1.2 / k[j]
     expected = env._mujoco_to_logical_q(q_reported_model)
     assert st.joint_position[j] == pytest.approx(expected[j])
 

@@ -173,6 +173,11 @@ class MeasureApi:
                                 sample = ("imu" if cached else "direct", stamp_value)
                         except (KeyError, TypeError, ValueError, OverflowError):
                             pass
+                        if (sample is not None and last_tilt_sample is not None
+                                and sample[0] != last_tilt_sample[0]):
+                            # A new acquisition source starts its own streak.
+                            last_tilt_sample = None
+                            tilt_confirmations = 0
                         if sample is None:
                             tilt_confirmations = 0
                         if sample is not None and (

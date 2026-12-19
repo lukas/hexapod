@@ -220,6 +220,10 @@ def test_telemetry_duration_and_stop_reason_use_sensor_tilt_not_old_body_calibra
     ([31., 31., 31., 31.], "missing_imu", False),
     ([31., 31., 31., 31., 31.], "invalid_between", False),
     ([31., 31., 31., 31., 31.], "failed_between", False),
+    ([31.] * 5, "direct_to_imu", True),
+    ([31.] * 5, "imu_to_direct", True),
+    ([31.] * 5, "alternating_sources", False),
+    ([31.] * 4, "backward_imu", False),
 ])
 def test_measurement_tilt_requires_three_fresh_imu_sources(
         tmp_path, monkeypatch, rolls, source, expected):
@@ -248,11 +252,20 @@ def test_measurement_tilt_requires_three_fresh_imu_sources(
             fb["imu_t_unix"] = float("nan")
         if source == "failed_between" and len(reads) == 3:
             fb["ok"] = False
+        if source == "backward_imu":
+            fb["imu_t_unix"] = 1000. - .1 * len(reads)
+        direct = ((source == "direct_to_imu" and len(reads) <= 2)
+                  or (source == "imu_to_direct" and len(reads) > 2)
+                  or (source == "alternating_sources" and len(reads) % 2))
+        if direct:
+            for key in ("cached", "busy", "source", "imu_t_unix"):
+                del fb[key]
         return fb
     api.rl_feedback = feedback
     result = api._meas_telemetry("test", len(rolls) * .3 - .01)
     assert result["tilt_alert"] is expected
-    assert len(reads) == (3 if expected else len(rolls))
+    expected_reads = 5 if source in ("direct_to_imu", "imu_to_direct") else 3
+    assert len(reads) == (expected_reads if expected else len(rolls))
     assert result["max_abs_roll_deg"] == round(max(map(abs, reads)), 1)
 
 

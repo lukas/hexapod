@@ -209,3 +209,79 @@ def test_continuous_current_gate_rejects_out_of_order_publication(scene, tmp_pat
     observer(scene[0](), 10.1, 10.22)
     with pytest.raises(WorkspaceTrackingFault):
         observer.require_current(10.23)
+
+
+def test_stationary_attachment_retries_only_initial_corner_renewal(scene, tmp_path, monkeypatch):
+    from rl_move.scripts import workspace_guard as module
+    observer = continuous(scene, tmp_path)
+    clock = [10.2]
+    monkeypatch.setattr(module.time, 'monotonic', lambda: clock[0])
+    monkeypatch.setattr(module.time, 'time', lambda: clock[0]+.02)
+    monkeypatch.setattr(module.time, 'sleep', lambda dt: clock.__setitem__(0, clock[0]+dt))
+    calls = []
+    class Recorder:
+        def observe_frames(self, callback):
+            calls.append(clock[0])
+            if len(calls) < 3:
+                raise ValueError('fewer than eight rigid-lid features')
+            callback(scene[0](), clock[0], clock[0]+.01)
+    result = observer.attach_stationary(Recorder(), require_disarmed=lambda: None)
+    assert result['accepted'] and len(calls) == 3
+    assert observer.guard.seed_ts == clock[0]
+    with pytest.raises(ValueError, match='unused active'):
+        observer.attach_stationary(Recorder(), require_disarmed=lambda: None)
+
+
+@pytest.mark.parametrize('reason,expected,calls_expected', [
+    ('fewer than eight rigid-lid features', TimeoutError, 2),
+    ('stationary lid changed geometry', ValueError, 1),
+    ('insufficient background features', ValueError, 1),
+])
+def test_stationary_attachment_timeout_and_nonretryable_faults(
+        scene, tmp_path, monkeypatch, reason, expected, calls_expected):
+    from rl_move.scripts import workspace_guard as module
+    observer = continuous(scene, tmp_path)
+    clock, calls = [0.], []
+    monkeypatch.setattr(module.time, 'monotonic', lambda: clock[0])
+    monkeypatch.setattr(module.time, 'sleep', lambda dt: clock.__setitem__(0, clock[0]+dt))
+    class Recorder:
+        def observe_frames(self, callback):
+            calls.append(clock[0])
+            raise ValueError(reason)
+    with pytest.raises(expected):
+        observer.attach_stationary(Recorder(), require_disarmed=lambda: None, timeout_s=.1)
+    assert len(calls) == calls_expected and not observer.seeded
+    with pytest.raises(WorkspaceTrackingFault):
+        observer.require_current(10.22)
+
+
+def test_stationary_attachment_checks_disarmed_before_each_retry(scene, tmp_path, monkeypatch):
+    from rl_move.scripts import workspace_guard as module
+    observer = continuous(scene, tmp_path)
+    monkeypatch.setattr(module.time, 'sleep', lambda _: None)
+    checks, calls = [], []
+    def require_disarmed():
+        checks.append(True)
+        if len(checks) == 2:
+            raise RuntimeError('robot is armed')
+    class Recorder:
+        def observe_frames(self, callback):
+            calls.append(True)
+            raise ValueError('fewer than eight rigid-lid features')
+    with pytest.raises(RuntimeError, match='robot is armed'):
+        observer.attach_stationary(Recorder(), require_disarmed=require_disarmed)
+    assert len(checks) == 2 and len(calls) == 1 and not observer.seeded
+
+
+def test_failed_initial_attachment_never_installs_callback(tmp_path, monkeypatch):
+    from rl_move.scripts.run_rl_walk_trial import HttpFrameRecorder
+    from rl_move.scripts import run_rl_walk_trial as module
+    recorder = HttpFrameRecorder(tmp_path/'test.mp4', tmp_path/'times.csv', 'unused')
+    recorder.latest_frame = np.zeros((20, 20, 3), dtype=np.uint8)
+    recorder.latest_frame_unix_s = recorder.latest_received_unix_s = 10.
+    monkeypatch.setattr(module.time, 'time', lambda: 10.1)
+    def reject(*args):
+        raise ValueError('fewer than eight rigid-lid features')
+    with pytest.raises(ValueError, match='eight'):
+        recorder.observe_frames(reject)
+    assert recorder.frame_observer is None and recorder.frame_observer_error is None

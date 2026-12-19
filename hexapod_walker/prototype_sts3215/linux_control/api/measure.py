@@ -77,8 +77,8 @@ class MeasureApi:
         """Sample rl_feedback at ~3 Hz for `seconds` into CSVs.
 
         Returns aggregates (per-joint mean current, bus totals, tilt
-        peaks). `stop_early()` (optional) ends the loop; a tilt beyond
-        MEAS_TILT_STOP_DEG sets aggregate["tilt_alert"] and ends it too.
+        peaks). `stop_early()` (optional) ends the loop; three distinct fresh
+        IMU samples beyond MEAS_TILT_STOP_DEG set aggregate["tilt_alert"].
         """
         import csv as _csv
 
@@ -98,6 +98,8 @@ class MeasureApi:
         t_start = time.monotonic()
         t_end = t_start + seconds
         stop_reason = "duration"
+        last_tilt_sample = None
+        tilt_confirmations = 0
         with servo_csv.open("w", newline="") as fs, \
                 imu_csv.open("w", newline="") as fi:
             ws = _csv.writer(fs)
@@ -156,10 +158,38 @@ class MeasureApi:
                         # azimuth-independent near level; it is not a
                         # verified chassis orientation or landing detector.
                         tilt_mag = (float(roll) ** 2 + float(pitch) ** 2) ** 0.5
-                        if tilt_mag > self.MEAS_TILT_STOP_DEG:
+                        # Match the fresh-three tilt contract: one contact
+                        # transient (or repeated cached IMU) cannot stop a run.
+                        # The aggregate timestamp can advance on servo reads;
+                        # only the IMU's own source timestamp may vote when busy.
+                        cached = bool(fb.get("cached") or fb.get("busy"))
+                        sample = None
+                        try:
+                            stamp_value = float(fb["imu_t_unix"] if cached else t)
+                            age_s = time.time() - stamp_value
+                            if (math.isfinite(stamp_value) and math.isfinite(tilt_mag)
+                                    and -0.5 <= age_s <= 2.0
+                                    and (not cached or fb.get("source") == "controller_snapshot")):
+                                sample = ("imu" if cached else "direct", stamp_value)
+                        except (KeyError, TypeError, ValueError, OverflowError):
+                            pass
+                        if sample is None:
+                            tilt_confirmations = 0
+                        if sample is not None and (
+                                last_tilt_sample is None or
+                                (sample[0] == last_tilt_sample[0]
+                                 and sample[1] > last_tilt_sample[1])):
+                            last_tilt_sample = sample
+                            tilt_confirmations = (tilt_confirmations + 1
+                                if tilt_mag > self.MEAS_TILT_STOP_DEG else 0)
+                        if tilt_confirmations >= 3:
                             agg["tilt_alert"] = True
                             stop_reason = "tilt_alert"
                             break
+                    else:
+                        tilt_confirmations = 0
+                else:
+                    tilt_confirmations = 0
                 time.sleep(max(0.0, self.MEAS_POLL_S
                                - (time.monotonic() - t0)))
         if totals:

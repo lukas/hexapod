@@ -187,6 +187,7 @@ def test_telemetry_duration_and_stop_reason_use_sensor_tilt_not_old_body_calibra
     class Clock:
         t = 0.
         def monotonic(self): return self.t
+        def time(self): return 1000. + self.t
         def sleep(self, seconds): self.t += seconds
     clock = Clock()
     monkeypatch.setattr(measure, "time", clock)
@@ -206,6 +207,53 @@ def test_telemetry_duration_and_stop_reason_use_sensor_tilt_not_old_body_calibra
     assert result["completed"] is (ending == "duration")
     assert (result["elapsed_s"] >= 1.) is (ending in ("duration", "no_valid_samples"))
     assert result["tilt_alert"] is (ending == "tilt_alert")
+    if ending == "tilt_alert":
+        assert result["samples"] == 3
+
+
+@pytest.mark.parametrize("rolls,source,expected", [
+    ([2., -130.79, 2., 2.], "fresh", False),
+    ([31., 31., 31., 2.], "fresh", True),
+    ([31., 31., 2., 31., 31.], "fresh", False),
+    ([31., 31., 31., 31.], "duplicate_imu", False),
+    ([31., 31., 31., 31.], "stale_imu", False),
+    ([31., 31., 31., 31.], "missing_imu", False),
+    ([31., 31., 31., 31., 31.], "invalid_between", False),
+    ([31., 31., 31., 31., 31.], "failed_between", False),
+])
+def test_measurement_tilt_requires_three_fresh_imu_sources(
+        tmp_path, monkeypatch, rolls, source, expected):
+    class Clock:
+        t = 0.
+        def monotonic(self): return self.t
+        def time(self): return 1000. + self.t
+        def sleep(self, seconds): self.t += seconds
+    clock = Clock()
+    monkeypatch.setattr(measure, "time", clock)
+    api = MeasureApi()
+    api._demo_abort = threading.Event()
+    api._meas_dir = lambda: tmp_path
+    api.MEAS_POLL_S, api.MEAS_TILT_STOP_DEG = .3, 30.
+    reads = []
+    def feedback():
+        roll = rolls[len(reads)]
+        reads.append(roll)
+        fb = dict(ok=True, t_unix=clock.time(), live=0, joints=[],
+                  roll_deg=roll, pitch_deg=0., cached=True, busy=True,
+                  source="controller_snapshot", imu_t_unix=clock.time())
+        if source == "duplicate_imu": fb["imu_t_unix"] = 1000.
+        if source == "stale_imu": fb["imu_t_unix"] -= 3.
+        if source == "missing_imu": del fb["imu_t_unix"]
+        if source == "invalid_between" and len(reads) == 3:
+            fb["imu_t_unix"] = float("nan")
+        if source == "failed_between" and len(reads) == 3:
+            fb["ok"] = False
+        return fb
+    api.rl_feedback = feedback
+    result = api._meas_telemetry("test", len(rolls) * .3 - .01)
+    assert result["tilt_alert"] is expected
+    assert len(reads) == (3 if expected else len(rolls))
+    assert result["max_abs_roll_deg"] == round(max(map(abs, reads)), 1)
 
 
 def test_armed_idle_after_measurement_only_reads_without_rebasing_targets(monkeypatch):

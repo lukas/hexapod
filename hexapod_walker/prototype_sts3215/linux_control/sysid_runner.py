@@ -44,6 +44,7 @@ from pathlib import Path
 from typing import Callable
 
 from feetech_bus import HOLD_SPEED, N_JOINTS, joint_to_servo_id
+from hexapod_core.joint_frame import robot_abs_to_servo_relative
 
 try:
     from feetech_bus import AXIS_LIMITS_DEG as _BUS_LIMITS
@@ -389,7 +390,9 @@ def run_sysid_protocol(
     def _write_active(tick: dict, cmd_abs: list[float]) -> None:
         if len(tick["active"]) == 1 and hasattr(bus, "write_joint"):
             j = tick["active"][0]
-            bus.write_joint(j, cmd_abs[j], speed=write_speed, acc=write_acc)
+            # write_joint accepts raw hinge angles; protocol and feedback are robot_abs.
+            cmd_hinge = robot_abs_to_servo_relative(cmd_abs)
+            bus.write_joint(j, cmd_hinge[j], speed=write_speed, acc=write_acc)
         else:
             bus.write_all(cmd_abs, speed=write_speed, acc=write_acc)
 

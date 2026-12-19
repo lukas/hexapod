@@ -4,6 +4,7 @@ from __future__ import annotations
 import sys
 import types
 
+import pytest
 
 from sysid_runner import _telemetry_admission, run_sysid_protocol
 
@@ -117,6 +118,74 @@ def test_relative_multi_joint_trajectory_retains_force_guard():
 
     assert result["ok"] is False
     assert "require force=true" in result["error"]
+
+
+@pytest.mark.parametrize("axes", [("knee",), ("yaw",), ("hip",), ("hip", "knee")])
+def test_command_boundary_matches_robot_absolute_feedback(monkeypatch, tmp_path, axes):
+    """At hip 20/tibia 95, a four-degree knee step must reach tibia 99."""
+    import csv
+    import sysid_runner
+    from hexapod_core.joint_frame import (
+        N_JOINTS, joint_index, robot_abs_to_servo_relative,
+        servo_relative_to_robot_abs,
+    )
+
+    pose = [0.0] * N_JOINTS
+    pose[joint_index(0, "hip")] = 20.0
+    pose[joint_index(0, "knee")] = 95.0
+    active = [joint_index(0, axis) for axis in axes]
+
+    class ServoBus:
+        def __init__(self):
+            self.hinges = robot_abs_to_servo_relative(pose)
+            self.writes = []
+
+        def read_snapshot(self):
+            return _snap(dict(enumerate(servo_relative_to_robot_abs(self.hinges))))
+
+        def read_all_feedback(self):
+            return {j: {"volt": 12.0, "temp_c": 25.0, "current_a": 0.0}
+                    for j in range(N_JOINTS)}
+
+        def write_joint(self, joint, value, **kwargs):
+            self.writes.append(("joint", joint, value))
+            self.hinges[joint] = value  # Same RAW hinge contract as the real bus.
+
+        def write_all(self, target, **kwargs):
+            self.writes.append(("all", list(target)))
+            self.hinges = robot_abs_to_servo_relative(target)
+
+    bus = ServoBus()
+    monkeypatch.setitem(sys.modules, "inplace_demos", types.SimpleNamespace(
+        _enable_torque=lambda *args: None,
+        _live_robot_ids=lambda bus: {sysid_runner.joint_to_servo_id(j)
+                                     for j in range(N_JOINTS)},
+        _limp_all=lambda *args: None,
+        _set_torque_limit=lambda *args: None,
+        _write_pose=lambda *args, **kwargs: None,
+    ))
+    monkeypatch.setattr(sysid_runner.time, "sleep", lambda seconds: None)
+    if len(active) == 1:
+        segment = dict(kind="step", joint=active[0], amp_deg=4.0,
+                       pre_s=0.0, hold_s=.04, rest_s=0.0)
+    else:
+        offsets = [4.0 if j in active else 0.0 for j in range(N_JOINTS)]
+        segment = dict(kind="rel_traj", active=active, t_s=[0.0, .02],
+                       q_deg=[offsets, offsets])
+    result = run_sysid_protocol(bus, dict(
+        sysid_protocol=1, name="coordinate_boundary", hz=50.0,
+        write_speed=400, write_acc=20, segments=[segment]),
+        force=len(active) > 1, log_dir=tmp_path)
+
+    assert result["ok"], result
+    assert bus.writes[0][0] == ("joint" if len(active) == 1 else "all")
+    with open(result["csv"]) as stream:
+        rows = list(csv.DictReader(stream))
+    assert rows
+    for row in rows:
+        for j in active:
+            assert float(row[f"cmd{j}_deg"]) == pose[j] + 4.0
+            assert float(row[f"q{j}_deg"]) == pose[j] + 4.0
 
 
 def test_remote_abort_ends_holding_the_present_pose_not_limp(monkeypatch, tmp_path):

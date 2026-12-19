@@ -795,6 +795,31 @@ def test_job_wait_accepts_completion_before_first_poll(monkeypatch):
     assert len(calls) == len(samples) == 1 and progress == [demo]
 
 
+@pytest.mark.parametrize("running", [False, True])
+@pytest.mark.parametrize("hard", [False, True])
+def test_job_wait_preserves_terminal_evidence_without_changing_observation_fault(
+        monkeypatch, running, hard):
+    result = {"ok": True, "active_wall_time_s": 3.015}
+    trial, _, _, _, events = _waiting_trial(
+        monkeypatch, lambda: {"running": running, "result": result})
+    issue = (walk_trial.ConfirmedHealthTrip("hot motor") if hard else
+             RuntimeError("camera tracking lost"))
+
+    def fail_sample():
+        raise issue
+
+    trial.sample = fail_sample
+    with pytest.raises(type(issue)) as caught:
+        trial.wait_job("drive", 1.0)
+    assert caught.value is issue
+    if running:
+        assert not hasattr(issue, "native_terminal_result")
+        assert not events
+    else:
+        assert issue.native_terminal_result == result
+        assert events == [("drive_terminal_before_observation_error", result)]
+
+
 def test_job_wait_without_running_or_result_still_times_out(monkeypatch):
     trial, calls, samples, _, events = _waiting_trial(
         monkeypatch, lambda: {"running": False, "result": None})
@@ -1599,6 +1624,39 @@ def test_original_drive_error_survives_missing_stop_terminal_and_logs(monkeypatc
     assert "original refusal" in trial.results[0]["trial_error"]
     assert trial.results[0]["robot_logs"] == []
     assert trial.results[0]["result"]["ok"] is False
+
+
+@pytest.mark.parametrize("hard", [False, True])
+def test_completed_drive_duration_survives_monitor_failure_without_accepting_trial(
+        monkeypatch, hard):
+    trial, _, requests, _ = _drive_trial(monkeypatch, _drive_live)
+    request = trial.request
+    terminal_seen = False
+    result = {"ok": True, "ended": "active walk cap 3s reached",
+              "active_duration_limit_s": 3.0, "active_wall_time_s": 3.015}
+    issue = (walk_trial.ConfirmedHealthTrip("hot motor") if hard else
+             RuntimeError("camera tracking lost"))
+
+    def terminal_request(path, body=None):
+        nonlocal terminal_seen
+        if path == "/api/calibrate":
+            terminal_seen = True
+            return {"running": False, "result": result}
+        return request(path, body)
+
+    def sample():
+        if terminal_seen:
+            raise issue
+
+    trial.request, trial.sample = terminal_request, sample
+    trial.wait_job = lambda *args: walk_trial.Trial.wait_job(trial, *args)
+    with pytest.raises(type(issue)) as caught:
+        trial.drive_leg("forward")
+    assert caught.value is issue
+    assert trial.results[0]["result"] == result
+    assert trial.results[0]["actual_engaged_duration_s"] == 3.015
+    assert trial.results[0]["trial_error"] == str(issue)
+    assert requests[-1][0] == "/api/rl/drive/stop"
 
 
 def test_summary_exposes_actual_engaged_duration(tmp_path):

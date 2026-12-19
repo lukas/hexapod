@@ -1149,9 +1149,18 @@ class Trial:
             if getattr(self, "journal", None):
                 self.journal.controller_progress(demo)
             saw_running = saw_running or running
-            self.sample()
             result = state.get("result")
-            if not running and (saw_running or result is not None):
+            terminal = not running and (saw_running or result is not None)
+            try:
+                self.sample()
+            except Exception as issue:
+                if terminal and isinstance(result, dict):
+                    # Keep the original fault type for hold versus hard-stop
+                    # handling, without losing the receipt already observed.
+                    issue.native_terminal_result = dict(result)
+                    self.event(f"{label}_terminal_before_observation_error", result)
+                raise
+            if terminal:
                 self.timing_phase("camera_evidence")
                 self.event(f"{label}_terminal", result or state)
                 return result if isinstance(result, dict) else {"ok": False, "error": "no result"}
@@ -1574,7 +1583,9 @@ class Trial:
             result = self.drive_stop_result(stop, name, 25.0)
         except Exception as error:
             self.event("drive_terminal_error", str(error))
-            result = {"ok": False, "error": f"terminal result unavailable: {error}"}
+            observed_result = getattr(error, "native_terminal_result", None)
+            result = (observed_result if isinstance(observed_result, dict) else
+                      {"ok": False, "error": f"terminal result unavailable: {error}"})
             if loop_error is None:
                 loop_error = error
         expected_cap_end = (

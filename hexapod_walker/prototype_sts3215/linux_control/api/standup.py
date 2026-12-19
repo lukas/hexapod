@@ -140,9 +140,10 @@ class StandupApi:
 
         ``continue_held`` explicitly continues an already armed, independently
         acknowledged first goal despite encoder lag. It requires ``force``
-        (no acquisition), refuses a DOWN path that rewrites its first frame,
-        and skips only the redundant initial alignment. Torque, health,
-        streaming and final-replant behavior otherwise remain unchanged.
+        (no acquisition). A replanting DOWN mode may continue only from its
+        acknowledged narrow entry, with the same wide-frame omission as
+        normal DOWN playback. It skips the redundant initial alignment.
+        Torque, health, streaming and final-replant behavior otherwise remain unchanged.
 
         Hardware truth 08-10: tuck stood at 2.48 A peak, step at
         2.97 A; blend stalled short at only 0.57 A (the servos give up
@@ -192,14 +193,17 @@ class StandupApi:
             frames = _standup_frames(keyframes)
         except (KeyError, TypeError, ValueError) as exc:
             return {"ok": False, "error": f"invalid stand-up keyframes: {exc}"}
+        continued_narrow = continue_held and down and replant
         if continue_held:
-            if not force or (down and replant):
-                return {"ok": False, "error": (
-                    "continue_held requires force=true and no DOWN entry replant")}
+            if not force:
+                return {"ok": False, "error": "continue_held requires force=true"}
             if (not frames or (start_keyframe and not
                     0 < int(start_keyframe) < len(frames))):
                 return {"ok": False, "error": "continue_held has no valid first frame"}
-            first_held = frames[-1 if down else int(start_keyframe)][0]
+            if continued_narrow and len(frames) - int(start_keyframe) < 2:
+                return {"ok": False, "error": "continue_held has no narrow DOWN entry"}
+            first_held = frames[(-2 if continued_narrow else -1)
+                                if down else int(start_keyframe)][0]
             with self.drive._lock:
                 _, error = _continued_hold(self.drive, first_held)
             if error:
@@ -286,6 +290,10 @@ class StandupApi:
             ss = [s for _, s in frames]
             frames = [(qs[-1], 0.8)] + [
                 (qs[i], ss[i + 1]) for i in range(len(qs) - 2, -1, -1)]
+            if continued_narrow:
+                # The native narrow-entry remainder, including its durations.
+                # Count proof selects it; encoder lag cannot select another path.
+                frames = frames[1:]
         first = frames[0][0]
         if not force:
             worst, j = self._delta_vs_present(first)
@@ -458,7 +466,7 @@ class StandupApi:
                 q0 = kf_path[0][0]
                 aborted = False
                 t_run0 = time.monotonic()
-                if replant and down and len(kf_path) >= 2:
+                if replant and down and len(kf_path) >= 2 and not continue_held:
                     # Sit starts at the wide (tibia-vertical) stance;
                     # the feet must come back UNDER the body before
                     # the fold, and loaded feet can't slide inward —

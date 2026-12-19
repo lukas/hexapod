@@ -656,6 +656,8 @@ class Trial:
         job_request = single_job_request(self.args)
         self.phase = f"job_{self.args.job}"
         self.timing_phase("telemetry")
+        if self.args.job == "walk" and not self.args.recover_from_present:
+            self.validate_walk_policy()
         guard = JobHealthGuard(temp_c=self.args.temp_trip_c,
                                current_a=self.args.job_current_a,
                                tilt_deg=self.args.job_tilt_deg)
@@ -1223,13 +1225,18 @@ class Trial:
             problems.append(str(issue))
         # Reuse the controller's legacy band only when the stamp is absent;
         # a malformed explicit stamp remains a refusal, never a quiet fallback.
+        if self.args.speed_m_s > .08 and any(key not in walk for key in (
+                "walk_speed_min_m_s", "walk_speed_max_m_s")):
+            problems.append("speed above 0.08 m/s requires explicit trained speed min/max metadata")
         for key in ("walk_speed_min_m_s", "walk_speed_max_m_s"):
             if key in walk:
                 try:
+                    if isinstance(walk[key], bool):
+                        raise ValueError
                     value = float(walk[key])
                     if not math.isfinite(value) or value <= 0:
                         raise ValueError
-                except (TypeError, ValueError):
+                except (TypeError, ValueError, OverflowError):
                     problems.append(f"{key} is invalid")
         speed_min, speed_max = _policy_walk_speed_band(selected)
         if ("walk_speed_max_m_s" in walk and not problems
@@ -2110,7 +2117,8 @@ def main() -> int:
         "--phases", nargs="+", choices=(*DIRECTIONS, "course"),
         default=["forward"],
     )
-    parser.add_argument("--speed-m-s", type=float, default=0.08)
+    parser.add_argument("--speed-m-s", type=float, default=0.08,
+                        help="positive speed within the selected walk policy's trained band")
     parser.add_argument("--duration-s", type=float, default=3.0)
     parser.add_argument("--course-segment-s", type=float, default=2.0)
     parser.add_argument("--temp-trip-c", type=float, default=55.0)
@@ -2186,8 +2194,8 @@ def main() -> int:
             parser.error("--velocity-filter-alpha requires --walk-transport drive")
     if args.drive_hold_mode is not None and (args.walk_transport != "drive" or args.job):
         parser.error("--drive-hold-mode requires a normal cycle with --walk-transport drive")
-    if not 0.0 < args.speed_m_s <= 0.08:
-        parser.error("--speed-m-s must be in (0, 0.08]")
+    if not math.isfinite(args.speed_m_s) or args.speed_m_s <= 0.0:
+        parser.error("--speed-m-s must be finite and positive; selected policy metadata sets its bounds")
     if not 3.0 <= args.duration_s <= 20.0:
         parser.error("--duration-s must be in [3, 20]")
     if not 1.0 <= args.course_segment_s <= 5.0:

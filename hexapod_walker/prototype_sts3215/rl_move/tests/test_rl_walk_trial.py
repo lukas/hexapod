@@ -630,12 +630,68 @@ def test_trial_rejects_invalid_policy_timing(rate):
         _policy_trial(walk).validate_walk_policy()
 
 
-@pytest.mark.parametrize("band", [(None, .08), (.08, float("nan")), (.08, .06), (0., .08)])
+@pytest.mark.parametrize("band", [(None, .08), (.08, float("nan")), (.08, .06),
+                                 (0., .08), (.08, True), (False, .12)])
 def test_trial_rejects_malformed_explicit_speed_band(band):
     walk = _walk_meta(74)
     walk["walk_speed_min_m_s"], walk["walk_speed_max_m_s"] = band
     with pytest.raises(RuntimeError, match="invalid|reversed"):
         _policy_trial(walk).validate_walk_policy()
+
+
+@pytest.mark.parametrize("speed,accepted", [
+    (.08, True), (.10, True), (.12, True), (.120001, False), (.079999, False),
+])
+def test_trial_uses_selected_ps200_speed_band(speed, accepted):
+    walk = _walk_meta(74)
+    walk.update(training_hz=50., walk_speed_min_m_s=.08, walk_speed_max_m_s=.12)
+    trial = _policy_trial(walk, speed, "ps200.json")
+    if accepted:
+        assert trial.validate_walk_policy() is walk
+    else:
+        with pytest.raises(RuntimeError, match="outside controller band"):
+            trial.validate_walk_policy()
+
+
+@pytest.mark.parametrize("speed", ["0.1", "0.12"])
+def test_normal_cli_defers_speed_ceiling_to_selected_policy(tmp_path, monkeypatch, speed):
+    monkeypatch.setattr(sys, "argv", ["trial", "--output-dir", str(tmp_path),
+                                      "--speed-m-s", speed, "--phases", "backward"])
+    def setup(args, output_dir):
+        assert args.speed_m_s == float(speed)
+        raise RuntimeError("metadata validation follows trial setup")
+    monkeypatch.setattr(walk_trial, "Trial", setup)
+    with pytest.raises(RuntimeError, match="metadata validation follows"):
+        walk_trial.main()
+
+
+@pytest.mark.parametrize("speed", ["0", "-0.1", "nan", "inf", "-inf"])
+def test_normal_cli_rejects_nonpositive_or_nonfinite_speed(tmp_path, monkeypatch, speed):
+    monkeypatch.setattr(sys, "argv", ["trial", "--output-dir", str(tmp_path),
+                                      "--speed-m-s", speed])
+    monkeypatch.setattr(walk_trial, "Trial", lambda *a: pytest.fail("no setup"))
+    with pytest.raises(SystemExit) as error:
+        walk_trial.main()
+    assert error.value.code == 2
+
+
+@pytest.mark.parametrize("missing", [
+    ("walk_speed_min_m_s",), ("walk_speed_max_m_s",),
+    ("walk_speed_min_m_s", "walk_speed_max_m_s"),
+])
+def test_normal_single_walk_rejects_missing_speed_band_before_hardware(missing):
+    walk = _walk_meta(74)
+    walk["walk_speed_max_m_s"] = .12
+    for key in missing:
+        del walk[key]
+    trial = _policy_trial(walk, .10, "legacy.json")
+    trial.args.job = "walk"
+    trial.args.recover_from_present = False
+    trial.args.phases = ["backward"]
+    trial.args.duration_s = 3.
+    trial.timing_phase = lambda *args, **kwargs: None
+    with pytest.raises(RuntimeError, match="requires explicit trained speed min/max"):
+        trial.single_job()
 
 
 def test_trial_accepts_frozen_dual_gru_contract():

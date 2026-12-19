@@ -47,6 +47,7 @@ source "$SRC/deploy_manifest.sh"
 STAGE="$(mktemp -d /tmp/hexapod_deploy.XXXXXX)"
 trap 'rm -rf "$STAGE"; deploy_lock_release' EXIT
 stage_deploy_tree "$STAGE" "$SRC"
+adb shell "$REMOTE_READ_STANDUP_MODES" | merge_deploy_standup_modes "$STAGE" "$SRC"
 
 
 echo ">> pushing code + vendored SDK → $REMOTE"

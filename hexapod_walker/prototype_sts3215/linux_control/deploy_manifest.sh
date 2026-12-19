@@ -127,6 +127,17 @@ stage_deploy_tree() {
   write_deploy_record "$stage" "$src"
 }
 
+# Both transports read before any remote deletion or extraction. Only an absent
+# file means first install; unreadable/malformed saved data must stop deployment.
+REMOTE_READ_STANDUP_MODES="if [ -e '$REMOTE/linux_control/standup_modes.json' ] || [ -L '$REMOTE/linux_control/standup_modes.json' ]; then cat '$REMOTE/linux_control/standup_modes.json'; else printf '%s\\n' '{\"modes\":{}}'; fi"
+
+merge_deploy_standup_modes() {
+  local stage="$1" src="$2"
+  uv run python "$src/deploy_standup_modes.py" "$stage/linux_control/standup_modes.json" || return
+  # The receipt must describe the merged payload, including retained custom modes.
+  write_deploy_record "$stage" "$src"
+}
+
 # Remote shell snippet run BEFORE the bundle lands: drop the previous
 # bundle's Python (and editor/macOS junk) from the shipped code dirs so a
 # module that left the manifest cannot shadow its replacement. Only the

@@ -547,7 +547,9 @@ def run_sysid_protocol(
         if runtime_error:
             _hard_trip("runtime_state", runtime_error)
         elif runtime_missing:
-            _hard_trip("missing_position",
+            # Admission refusal after one incomplete position sample is not
+            # a confirmed persistent missing-servo fault. Retain the hold.
+            tripped_error = (
                 f"runtime state stream incomplete: joints {runtime_missing}"
             )
         else:
@@ -658,8 +660,8 @@ def run_sysid_protocol(
                     _hard_trip("runtime_state", runtime_error)
                     break
                 if miss:
-                    _hard_trip("missing_position", f"seg {cur_seg}: joints {miss} not "
-                               f"answering at segment start")
+                    tripped_error = (f"seg {cur_seg}: joints {miss} not "
+                                     f"answering at segment start")
                     break
                 spec = protocol["segments"][cur_seg]
                 if spec.get("kind") == "traj" and cur_seg > 0:

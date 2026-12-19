@@ -562,6 +562,10 @@ def _fault_cleanup_run(monkeypatch, tmp_path, fault, *, torque_off_fails=False,
         def read_snapshot(self):
             self.position_reads += 1
             pose = {j: 0.0 for j in range(18)}
+            if ((fault == "initial_missing" and self.position_reads == 2)
+                    or (fault == "segment_missing" and self.position_reads == 3)):
+                pose.pop(0)
+                events.append(("unconfirmed_missing", fault))
             if self.goals and fault == "missing_position":
                 pose.pop(0)
                 self.missing_reads += 1
@@ -658,6 +662,19 @@ def test_hard_fault_torque_off_failure_is_explicitly_unknown(monkeypatch, tmp_pa
     assert result["hold_pose_deg"] is None
     assert result["cleanup_errors"] == [
         "hard_fault_torque_off: TimeoutError('no MCU acknowledgement')"]
+
+
+@pytest.mark.parametrize("fault", ["initial_missing", "segment_missing"])
+def test_single_missing_admission_sample_refuses_motion_but_keeps_hold(
+        monkeypatch, tmp_path, fault):
+    result, events = _fault_cleanup_run(monkeypatch, tmp_path, fault)
+
+    assert result["ok"] is False
+    assert result["hard_fault"] is None
+    assert result["torque_left_on"] is True
+    assert events[-3:] == [
+        ("unconfirmed_missing", fault), ("limit", 1000), ("hold",)]
+    assert not any(event[0] in ("goal", "torque", "legacy_limp") for event in events)
 
 
 @pytest.mark.parametrize("fault", [None, "abort"])

@@ -1995,7 +1995,12 @@ class Trial:
                 sum(engaged_durations) if engaged_durations else None
             ),
             "course_segment_s": self.args.course_segment_s,
-            "yaw_commands": bool(self.args.joystick_response),
+            "yaw_commands": bool(
+                self.args.joystick_response
+                or getattr(self.args, "commanded_yaw_rad_s", 0.0)
+            ),
+            "commanded_yaw_rad_s": getattr(
+                self.args, "commanded_yaw_rad_s", None),
             "joystick_response": self.args.joystick_response,
             "joystick_start_phase": getattr(
                 self.args, "joystick_start_phase", None),

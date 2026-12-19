@@ -1147,6 +1147,29 @@ def test_communication_capture_files_and_loss_status_appear_in_summary(tmp_path)
     assert summary["communication_capture"]["end"]["queue_dropped"] == 2
 
 
+@pytest.mark.parametrize("omega,joystick,expected", [
+    (None, False, False), (0.0, False, False),
+    (0.1, False, True), (-0.1, False, True), (None, True, True),
+])
+def test_summary_records_scripted_yaw_without_claiming_motion_success(
+        tmp_path, omega, joystick, expected):
+    trial = _communication_trial(tmp_path)
+    trial.completed = True
+    trial.results = []
+    trial.args = SimpleNamespace(
+        phases=["scripted_turn"], speed_m_s=0.0, duration_s=3.0,
+        course_segment_s=2.0, joystick_response=joystick,
+    )
+    if omega is not None:
+        trial.args.commanded_yaw_rad_s = omega
+    trial.write_summary()
+    summary = json.loads((tmp_path / "summary.json").read_text())
+    assert summary["yaw_commands"] is expected
+    assert summary["commanded_yaw_rad_s"] == omega
+    assert summary["joystick_response"] is joystick
+    assert summary["locomotion_assessment"]["success"] is None
+
+
 class _TrialClock:
     now = 0.0
     def monotonic(self):

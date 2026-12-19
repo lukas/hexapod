@@ -20,6 +20,8 @@ _host = socket.gethostname().split(".")[0]
 _hip_cap_default, _knee_cap_default = _stops_for(_host)
 KNEE_FOLD_CAP_DEG = float(os.environ.get("HEXAPOD_KNEE_FOLD_CAP_DEG", str(_knee_cap_default)))
 HIP_FOLD_CAP_DEG = float(os.environ.get("HEXAPOD_HIP_FOLD_CAP_DEG", str(_hip_cap_default)))
+STANDUP_SPEED_RANGE = (0.25, 10.0)
+STANDUP_TORQUE_RANGE = (300, 1000)
 
 from .common import *  # noqa: F401,F403
 from hexapod_core.joint_frame import servo_relative_to_robot_abs  # noqa: E402
@@ -259,8 +261,8 @@ class StandupApi:
                 return res
         acquire_zero_first = bool(not force and not down and standing is None)
 
-        speed = max(0.25, min(10.0, float(speed)))
-        torque = max(300, min(1000, int(torque)))
+        speed = max(STANDUP_SPEED_RANGE[0], min(STANDUP_SPEED_RANGE[1], float(speed)))
+        torque = max(STANDUP_TORQUE_RANGE[0], min(STANDUP_TORQUE_RANGE[1], int(torque)))
         # frames: (18-joint target deg, glide seconds). Reversed playback
         # keeps each segment's duration with its segment: the glide from
         # keyframe i to i-1 takes what i-1 -> i took, plus a short

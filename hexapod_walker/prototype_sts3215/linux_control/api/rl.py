@@ -254,6 +254,34 @@ class RlApi:
         self._demo_thread.start()
         return {"ok": True, "calibrate": self.calibrate_state()}
 
+    def _sysid_completion(self, protocol: dict) -> dict | None:
+        """Validate opt-in sit-then-hold before the probe can claim the bus."""
+        if "completion" not in protocol:
+            return None
+        from .standup import (STANDUP_SPEED_RANGE, STANDUP_TORQUE_RANGE,
+                              _standup_frames)
+        completion = protocol["completion"]
+        if (not isinstance(completion, dict)
+                or set(completion) != {"kind", "mode", "speed", "torque"}
+                or completion["kind"] != "sit_then_hold"):
+            raise ValueError("completion needs kind='sit_then_hold', mode, speed and torque only")
+        mode, speed, torque = (completion[k] for k in ("mode", "speed", "torque"))
+        if not isinstance(mode, str) or not mode or mode == "plant":
+            raise ValueError("completion mode must name an installed stand-up mode")
+        if (type(speed) not in (int, float)
+                or not STANDUP_SPEED_RANGE[0] <= speed <= STANDUP_SPEED_RANGE[1]
+                or not math.isfinite(speed)):
+            raise ValueError("completion speed must be a finite number in 0.25..10")
+        if type(torque) is not int or not STANDUP_TORQUE_RANGE[0] <= torque <= STANDUP_TORQUE_RANGE[1]:
+            raise ValueError("completion torque must be an integer in 300..1000")
+        mode_data = self._load_standup()["modes"][mode]
+        for key in ("replant", "adaptive_timing"):
+            if not isinstance(mode_data.get(key, True), bool):
+                raise ValueError(f"stand-up mode {mode!r}: {key} must be a boolean")
+        if not _standup_frames(mode_data["keyframes"]):
+            raise ValueError("completion mode has no stand-up keyframes")
+        return {"mode": mode, "speed": float(speed), "torque": torque}
+
     def sysid_run(self, protocol: dict, *, force: bool = False) -> dict:
         """Run a sysid protocol (deterministic command stream, async).
 
@@ -261,6 +289,8 @@ class RlApi:
         to ``logs/sysid_<name>_<stamp>.csv`` with per-tick send/recv
         timestamps. Whole-body ``traj`` segments additionally require
         ``force=true`` (and the runner's own start-pose gate).
+        Optional ``completion={kind: 'sit_then_hold', mode, speed, torque}``
+        selects a normal sit after success, retaining torque for reviewed release.
         """
         try:
             from sysid_protocol import duration_s, validate
@@ -278,6 +308,10 @@ class RlApi:
         if errs:
             return {"ok": False,
                     "error": "invalid protocol: " + "; ".join(errs)}
+        try:
+            completion = self._sysid_completion(protocol)
+        except (OSError, ValueError, TypeError, KeyError, AttributeError) as error:
+            return {"ok": False, "error": f"invalid sysid completion: {error}"}
         if self._demo_thread and self._demo_thread.is_alive():
             if not self._preempt_demo_thread(reason="→ sysid", timeout=5.0):
                 return {"ok": False, "error": "previous job still running"}
@@ -351,14 +385,32 @@ class RlApi:
                 torque_state = "unverified"
                 torque_error = None
                 settle: dict | None = None
+                # Inline standup owns the same result slot. Keep the probe's
+                # result and attach its completion instead of replacing it.
+                with self._lock:
+                    result = dict(self._cal_result or {
+                        "ok": False, "mode": "sysid",
+                        "error": "sysid worker ended without a result",
+                    })
                 try:
-                    with self._lock:
-                        left_on = bool((self._cal_result or {}).get(
-                            "torque_left_on"))
+                    left_on = bool(result.get("torque_left_on"))
+                    if result.get("hard_fault"):
+                        left_on = False  # hard faults only enter the verified-off cleanup
+                    if completion is not None and not d.armed:
+                        left_on = False  # never undo an independently confirmed torque-off
+                    if completion is not None and not left_on and result.get("ok"):
+                        result.update(ok=False, error="completion skipped: torque already off")
                     if left_on:
-                        settle = self._settle_after_sysid(gen)
-                    if settle and settle.get("standing") \
-                            and not settle.get("lowered"):
+                        if completion is not None and (
+                                not result.get("ok") or result.get("aborted")
+                                or self._demo_abort.is_set()):
+                            settle = {"lowered": False, "hold": True,
+                                      "route": "hold_after_abort" if result.get("aborted")
+                                      or self._demo_abort.is_set() else "hold_after_failure"}
+                        else:
+                            settle = self._settle_after_sysid(gen, completion=completion)
+                    if settle and (settle.get("hold") or (
+                            settle.get("standing") and not settle.get("lowered"))):
                         # Standing and not brought down (step-down failed
                         # or the operator aborted): holding beats falling.
                         torque_state = "on"
@@ -368,10 +420,12 @@ class RlApi:
                 except Exception as e:
                     torque_error = str(e)
                 with self._lock:
-                    result = dict(self._cal_result or {
-                        "ok": False, "mode": "sysid",
-                        "error": "sysid worker ended without a result",
-                    })
+                    if settle and not settle.get("lowered") and (
+                            completion is not None or settle.get("standing")):
+                        result["ok"] = False
+                        if not result.get("error"):
+                            result["error"] = settle.get("error") or settle["route"]
+                        self._demo_status = f"sysid stopped: {result['error']}"
                     result.update({
                         "limped": torque_state == "off",
                         "torque_state": torque_state,
@@ -392,6 +446,8 @@ class RlApi:
                     d.status = (
                         "sysid complete; disarmed (limp)"
                         if torque_state == "off" else
+                        "sysid stopped; torque held for reviewed release"
+                        if torque_state == "on" and completion is not None else
                         "sysid stopped; standing, torque held (send "
                         "standup down or limp)"
                         if torque_state == "on" else
@@ -410,7 +466,7 @@ class RlApi:
         return {"ok": True, "name": name, "duration_s": round(secs, 1),
                 "calibrate": self.calibrate_state()}
 
-    def _settle_after_sysid(self, gen: int) -> dict:
+    def _settle_after_sysid(self, gen: int, *, completion: dict | None = None) -> dict:
         """What to do with a robot the sysid runner left holding torque.
 
         On its belly or in an unrecognised pose: nothing, the caller limps
@@ -423,6 +479,9 @@ class RlApi:
         present, missing = self._present_pose18()
         standing = None if missing else self._normal_standing_pose(present)
         if not standing:
+            if completion is not None:
+                return {"standing": False, "lowered": False, "hold": True,
+                        "route": "hold_unverified_standing_pose", "missing_joints": missing}
             return {"standing": False, "lowered": False, "route": "limp",
                     "missing_joints": missing}
         out = {"standing": True, "kind": standing.get("kind"),
@@ -431,12 +490,17 @@ class RlApi:
             out.update(lowered=False, route="hold_after_abort")
             return out
         try:
-            res = self.standup(mode="step", direction="down", sync_gen=gen)
+            res = self.standup(**(completion or {"mode": "step"}),
+                               direction="down", sync_gen=gen)
         except Exception as e:  # noqa: BLE001 - never lose the hold to a bug here
             res = {"ok": False, "error": f"{type(e).__name__}: {e}"}
         out.update(lowered=bool(res.get("ok")),
                    route=str(res.get("via") or "step_down"),
                    error=res.get("error"))
+        if completion is not None:
+            out.update(hold=bool(self.drive.armed), completion=dict(completion), result=res)
+            if not self.drive.armed:
+                out["standing"] = False  # the normal lower/fault owner already released torque
         return out
 
     def rl_preflight(self, *, mode: str = "stand") -> dict:

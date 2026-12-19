@@ -971,13 +971,16 @@ class CoreApi:
     def command_pose(self, q_deg, *, seconds: float = 2.0,
                      torque: int = 450, force: bool = False,
                      limp_after: bool = False,
-                     label: str = "api_pose") -> dict:
+                     label: str = "api_pose",
+                     arrival_scope: str = "all") -> dict:
         """Guarded direct 18-joint pose command.
 
         This is intentionally boring: one absolute target, one servo-side
         glide, one result.  It uses the bench/demo stop path first so API
         commands do not fight an existing streamed routine.
         """
+        if arrival_scope not in ("all", "changed_hinges"):
+            return {"ok": False, "error": "arrival_scope must be all or changed_hinges"}
         if self.drive.dry_run:
             return {"ok": True, "dry_run": True}
         if not self.drive.bus:
@@ -991,7 +994,7 @@ class CoreApi:
             )
             from drive_controller import MAX_SAFE_DELTA_DEG
             from motor_setup.feetech_bus import (
-                DEFAULT_ACC, DEFAULT_SPEED, robot_pose_to_raw_degrees,
+                DEFAULT_ACC, DEFAULT_SPEED, robot_pose_to_raw_degrees, raw_degree_to_count,
             )
             from hexapod_core.hardware_envelope import clip_robot_abs, stops_for
             from rl_policy import _arm_present_pose
@@ -1058,6 +1061,7 @@ class CoreApi:
                 "force": bool(force), "limp_after": bool(limp_after),
                 "worst_delta_deg": round(worst, 2),
                 "worst_joint": worst_joint,
+                "arrival_scope": arrival_scope,
             }
             self._demo_telemetry = None
         d = self.drive
@@ -1066,6 +1070,9 @@ class CoreApi:
         bus_hot = False
         limp_completed = False
         aborted_hold = None
+        arrival = {"arrival_scope": arrival_scope,
+                   "arrival_joint_indices": list(range(N_JOINTS)) if arrival_scope == "all" else None,
+                   "arrival_state": "unverified"}
         try:
             self._set_activity("demo", self._demo_status)
             self._bus_hot_begin()
@@ -1083,6 +1090,21 @@ class CoreApi:
             live = set(SERVO_IDS)
             start = (armed_state.joint_position * RAD2DEG).tolist()
             arrival_read = _pose_arrival_reader(estimator, armed_state)
+            arrival_joints = None
+            if arrival_scope == "changed_hinges":
+                held = d.bus.acknowledged_hold()
+                admitted_hold = (armed_state.timing or {}).get("arm_hold")
+                if held is None or (admitted_hold is not None and held != admitted_hold):
+                    raise RuntimeError("changed-hinge arrival requires unchanged verified initial held goals")
+                trims = getattr(d.bus, "trims", None)
+                # This boundary uses canonical robot_abs_to_servo_relative,
+                # including hip/tibia coupling, live trims and wire quantization.
+                initial_raw = robot_pose_to_raw_degrees(held["goal_deg"], trims)
+                final_raw = robot_pose_to_raw_degrees(goal, trims)
+                arrival_joints = [j for j in range(N_JOINTS)
+                                  if raw_degree_to_count(j, initial_raw[j]) !=
+                                  raw_degree_to_count(j, final_raw[j])]
+                arrival["arrival_joint_indices"] = arrival_joints
 
             ok = ease_to_pose(
                 d.bus, goal,
@@ -1092,6 +1114,8 @@ class CoreApi:
                 current_tracker=tracker,
                 _admitted_start=start,
                 _arrival_read=arrival_read,
+                _arrival_joints=arrival_joints,
+                _arrival_report=arrival,
             )
             if gen != self._demo_gen:
                 return {"ok": False, "aborted": True,
@@ -1104,6 +1128,10 @@ class CoreApi:
             if ok and limp_after:
                 _limp_all(d.bus, live)
                 limp_completed = True
+            if ok:
+                arrival["arrival_state"] = (
+                    "all_hinges_verified" if arrival_scope == "all" else
+                    "changed_hinges_verified" if arrival_joints else "no_active_changed_joints")
             with d._lock:
                 d.armed = d.armed and not limp_completed
                 if d.mode == "demo":
@@ -1113,6 +1141,7 @@ class CoreApi:
                     "done" if ok and not limp_completed else
                     "done · limp" if ok else "aborted")
                 self._demo_telemetry = {
+                    **arrival,
                     "ok": bool(ok),
                     "label": label,
                     "goal_deg": [round(x, 2) for x in goal],
@@ -1134,6 +1163,7 @@ class CoreApi:
                 if self._demo_thread is owner:
                     self._demo_thread = None
             return {
+                **arrival,
                 "ok": bool(ok),
                 "label": label,
                 "seconds": seconds,
@@ -1189,6 +1219,7 @@ class CoreApi:
                     self._activity = "limp" if limp_completed else "error"
                     self._activity_detail = self._demo_status
                 result = {
+                    **arrival,
                     "ok": False, "error": str(e), "armed": retained,
                     "limped": limp_completed,
                     "last_goal_preserved": True if retained else None,

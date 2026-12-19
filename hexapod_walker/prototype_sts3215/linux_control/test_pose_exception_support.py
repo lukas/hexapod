@@ -400,6 +400,138 @@ def glide_clock(monkeypatch):
     return now
 
 
+@pytest.mark.parametrize('scope, changed_hip, expected', [
+    ('changed_hinges', False, True), ('changed_hinges', True, False),
+    ('all', False, False),
+])
+def test_loaded_droop_only_blocks_participating_hinges(
+        rig, monkeypatch, glide_clock, scope, changed_hip, expected):
+    api, drive, bus, _ = rig
+    goal = list(bus.hold['goal_deg'])
+    goal[2] += 4.
+    if changed_hip:
+        goal[1] += 4.
+        goal[2] += 4.  # preserve the intended knee hinge delta
+    present = list(goal)
+    present[1] -= 2.72
+    present[2] -= 2.72 + 1.63  # physical knee residual1.63, hip2.72
+    original_update = bus.estimator.update
+    reads = []
+    def update(*, want_full_feedback):
+        state = original_update(want_full_feedback=want_full_feedback)
+        if not want_full_feedback:
+            state.joint_position = np.deg2rad(present)
+            reads.append(state.timing['snapshot_seq'])
+        return state
+    monkeypatch.setattr(bus.estimator, 'update', update)
+    monkeypatch.setattr(inplace_demos.CurrentPeakTracker, 'sample', lambda *a: None)
+    monkeypatch.setattr(inplace_demos, '_write_pose', lambda b, q, *a, **kw: b.target(q))
+    result = api.command_pose(goal, seconds=.2, arrival_scope=scope)
+    assert result['ok'] is expected and drive.armed
+    assert result['arrival_scope'] == scope
+    assert result['arrival_joint_indices'] == (
+        list(range(18)) if scope == 'all' else [1, 2] if changed_hip else [2])
+    assert result['hinge_residual_deg'][1:3] == pytest.approx([2.72, 1.63])
+    assert len(result['hinge_residual_deg']) == 18
+    assert len(reads) >= 3 and len(set(reads)) == len(reads)
+    assert bus.calls == [('target', tuple(goal))]
+    if expected:
+        assert result['arrival_state'] == 'changed_hinges_verified'
+    else:
+        assert result['arrival_state'] == 'unverified' and 'arrival unverified' in result['error']
+
+
+@pytest.mark.parametrize('fault', ['missing', 'nonfinite_unselected', 'stale', 'abort', 'admission_imu'])
+def test_changed_hinges_keeps_full_sample_and_abort_gates(rig, monkeypatch, glide_clock, fault):
+    api, drive, bus, _ = rig
+    goal = list(bus.hold['goal_deg'])
+    goal[2] += 4.
+    original_update = bus.estimator.update
+    def update(*, want_full_feedback):
+        state = original_update(want_full_feedback=want_full_feedback)
+        if want_full_feedback:
+            state.imu_ok = fault != 'admission_imu'
+        else:
+            state.joint_position = np.deg2rad(goal)
+            if fault == 'missing':
+                state.bus_ok = False
+            elif fault == 'nonfinite_unselected':
+                state.joint_position[17] = np.nan
+            elif fault == 'stale':
+                state.timing['pos_age_ms'] = 200.
+            elif fault == 'abort':
+                api._demo_abort.set()
+        return state
+    monkeypatch.setattr(bus.estimator, 'update', update)
+    monkeypatch.setattr(inplace_demos.CurrentPeakTracker, 'sample', lambda *a: None)
+    monkeypatch.setattr(inplace_demos, '_write_pose', lambda b, q, *a, **kw: b.target(q))
+    result = api.command_pose(goal, seconds=.2, arrival_scope='changed_hinges', limp_after=True)
+    assert not result['ok'] and not result['limped'] and drive.armed
+    assert result['arrival_state'] == 'unverified'
+    assert not any(call[0] == 'torque' for call in bus.calls)
+
+
+def test_unchanged_quantized_goal_reports_hold_without_pose_arrival(rig, monkeypatch, glide_clock):
+    api, _, bus, _ = rig
+    goal = list(bus.hold['goal_deg'])
+    goal[0] += .001  # same wire count, not an active yaw command
+    bus.arm_state.joint_position = np.deg2rad([0., 4., 74.] * 6)
+    reads = []
+    original_update = bus.estimator.update
+    def update(**kw):
+        state = original_update(**kw)
+        if not kw['want_full_feedback']:
+            reads.append(state.timing['snapshot_seq'])
+        return state
+    monkeypatch.setattr(bus.estimator, 'update', update)
+    monkeypatch.setattr(inplace_demos.CurrentPeakTracker, 'sample', lambda *a: None)
+    monkeypatch.setattr(inplace_demos, '_write_pose', lambda b, q, *a, **kw: b.target(q))
+    result = api.command_pose(goal, seconds=.2, arrival_scope='changed_hinges')
+    assert result['ok'] and result['arrival_joint_indices'] == []
+    assert result['arrival_state'] == 'no_active_changed_joints'
+    assert result['hinge_residual_deg'][1] == pytest.approx(5.)
+    assert len(reads) >= 3
+
+
+@pytest.mark.parametrize('mask', [[-1], [18], [True], [1.5], [2, 2], '2'])
+def test_arrival_mask_rejects_invalid_indices_before_writes(mask):
+    with pytest.raises(ValueError, match='distinct integer indices'):
+        inplace_demos.ease_to_pose(object(), [0., 10., 80.] * 6,
+                                  _admitted_start=[0., 9., 79.] * 6,
+                                  _arrival_read=lambda: None, _arrival_joints=mask)
+
+
+def test_invalid_arrival_scope_cannot_arm(rig):
+    api, _, bus, goal = rig
+    assert not api.command_pose(goal, arrival_scope='whatever')['ok']
+    assert bus.calls == [] and bus.arm_samples == 0
+
+
+def test_changed_hinges_uses_coupled_physical_targets_from_ack(rig, monkeypatch):
+    api, _, bus, _ = rig
+    goal = list(bus.hold['goal_deg'])
+    goal[1] += 4.  # absolute tibia held constant also changes physical knee
+    seen = []
+    monkeypatch.setattr(inplace_demos, 'ease_to_pose',
+                        lambda *a, **kw: seen.append(kw['_arrival_joints']) or True)
+    result = api.command_pose(goal, arrival_scope='changed_hinges')
+    assert result['ok'] and seen == [[1, 2]]
+
+
+def test_changed_hinges_refuses_changed_initial_ack_before_target(rig, monkeypatch):
+    api, _, bus, goal = rig
+    original_read = bus.acknowledged_hold
+    def read():
+        held = original_read()
+        return held if bus.hold_reads == 1 else {**held, 'revision': 99}
+    monkeypatch.setattr(bus, 'acknowledged_hold', read)
+    monkeypatch.setattr(inplace_demos, 'ease_to_pose',
+                        lambda *a, **kw: pytest.fail('changed ACK cannot start target'))
+    result = api.command_pose(goal, arrival_scope='changed_hinges')
+    assert not result['ok'] and 'unchanged verified initial held goals' in result['error']
+    assert bus.calls == []
+
+
 @pytest.mark.parametrize('fault', ['stuck', 'hinge', 'partial', 'nonfinite', 'stale',
                                   'old_host', 'repeated', 'missing_seq', 'fractional_seq',
                                   'negative_age', 'future_host', 'short_vector', 'frozen_host'])

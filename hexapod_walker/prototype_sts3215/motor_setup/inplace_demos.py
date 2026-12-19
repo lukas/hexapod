@@ -957,7 +957,9 @@ def ease_to_pose(bus: FeetechBus, goal: list[float], *,
                  log: MotionLog | None = None,
                  _admitted_start: list[float] | None = None,
                  _arrival_read=None,
-                 _arrival_check=None) -> bool:
+                 _arrival_check=None,
+                 _arrival_joints=None,
+                 _arrival_report=None) -> bool:
     """Slow glide to ``goal`` with ONE SyncWrite (servo-side trapezoid).
 
     Host-streamed intermediate poses restart each servo's profile every
@@ -976,6 +978,9 @@ def ease_to_pose(bus: FeetechBus, goal: list[float], *,
     A stage with its own existing entry condition can supply ``_arrival_check``
     on those robot_abs samples. It retains the same duration floor, fresh
     three-sample confirmation, abort and timeout behavior.
+    ``_arrival_joints`` restricts only the hinge residual comparison, never
+    acquisition or health checks. An empty mask verifies fresh hold samples,
+    not exact pose arrival. Reports retain residuals for all 18 hinges.
     That API path retains its acknowledged goal on abort: rebasing all
     joints to encoders can remove loaded preload and drop the body. Ending
     polling does not prove that the retained servo-side profile stopped.
@@ -984,6 +989,14 @@ def ease_to_pose(bus: FeetechBus, goal: list[float], *,
         raise ValueError("verified arrival requires an admitted start and no contact-stop shortcut")
     if _arrival_check is not None and _arrival_read is None:
         raise ValueError("a stage arrival condition requires verified fresh arrival reads")
+    if _arrival_joints is not None:
+        if _arrival_read is None or _arrival_check is not None:
+            raise ValueError("arrival joints require verified reads and no stage arrival condition")
+        if (not isinstance(_arrival_joints, (list, tuple))
+                or any(type(j) is not int or not 0 <= j < N_JOINTS for j in _arrival_joints)
+                or len(set(_arrival_joints)) != len(_arrival_joints)):
+            raise ValueError("arrival joints must be distinct integer indices in [0, 18)")
+        _arrival_joints = tuple(_arrival_joints)
     check = abort_check or (lambda: False)
     if _admitted_start is None:
         live = _live_robot_ids(bus)
@@ -1066,11 +1079,16 @@ def ease_to_pose(bus: FeetechBus, goal: list[float], *,
             if _arrival_read is not None:
                 arrival_goal = robot_abs_to_servo_relative(goal)
                 present = robot_abs_to_servo_relative(present)
+            residuals = [abs(g - p) for g, p in zip(arrival_goal, present)]
+            if _arrival_report is not None:
+                _arrival_report["hinge_residual_deg"] = residuals
             worst = 0.0
-            for joint, (g, p) in enumerate(zip(arrival_goal, present)):
+            for joint, residual in enumerate(residuals):
                 if joint_to_servo_id(joint) not in live:
                     continue
-                worst = max(worst, abs(g - p))
+                if _arrival_joints is not None and joint not in _arrival_joints:
+                    continue
+                worst = max(worst, residual)
             reached = worst <= SETTLE_DEG
         elapsed = time.monotonic() - t0
         if reached and elapsed >= min_before_settle:
@@ -1078,6 +1096,10 @@ def ease_to_pose(bus: FeetechBus, goal: list[float], *,
             if settled >= settle_needed:
                 condition = ("stage entry verified" if _arrival_check is not None
                              else f"settled, err ≤ {SETTLE_DEG}°")
+                if _arrival_joints is not None:
+                    condition = (f"changed hinges {_arrival_joints} verified; whole pose unverified"
+                                 if _arrival_joints else
+                                 "no active changed joints; fresh hold samples, whole pose unverified")
                 print(f"  At {label} ({condition}).")
                 return True
         else:

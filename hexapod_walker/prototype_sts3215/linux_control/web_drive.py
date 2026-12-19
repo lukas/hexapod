@@ -1044,6 +1044,7 @@ class Handler(BaseHTTPRequestHandler):
                     torque=int(float(data.get("torque", 450))),
                     force=_truthy(data.get("force", False)),
                     limp_after=_truthy(data.get("limp_after", False)),
+                    arrival_scope=data.get("arrival_scope", "all"),
                     label=str(data.get("label", "api_pose"))))
             except Exception as e:
                 self._json(400, {"ok": False, "error": str(e)})

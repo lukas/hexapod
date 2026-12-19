@@ -18,9 +18,9 @@ and limped at the end, always.
 
 ``analyze`` writes analysis.json, TABLE.md and gaits.json (the Lab's scorecard
 shape, `hexapod-lab2 import --gaits`).  Roll/pitch rms come from the drive CSV
-walk phase; ground speed and heading change come from the chassis tag's
-floor-referenced track over the active window (lid tags swing with the legs and
-vanish under the overhead cable, so they are only a fallback).  An arm is
+walk phase; ground speed and heading change come from the requested chassis
+tag's floor-referenced track over the active window. A missing chassis track
+is unavailable, never replaced by a moving leg tag. An arm is
 "inconclusive" unless at least two exposures ran for 70 % of the planned time.
 
 History: this replaces the Sep 14-18 ~/.hexapod/dr_sweep*.py, gait_sweep*.py,
@@ -95,8 +95,8 @@ def chassis_track(vision: list[dict], t0: float, t1: float, floor: set[int],
                   chassis: str | None = None) -> dict | None:
     """Net displacement / speed / heading change of one tag over [t0, t1].
 
-    Prefers ``chassis``; otherwise the non-floor tag tracked for the largest share of
-    the window. Coverage < 0.7 is reported, not hidden.
+    Requires ``chassis`` when supplied; only an unspecified chassis allows choosing
+    the best-covered non-floor tag. Coverage < 0.7 is reported, not hidden.
     """
     tracks = collections.defaultdict(list)
     for s in vision:
@@ -112,15 +112,21 @@ def chassis_track(vision: list[dict], t0: float, t1: float, floor: set[int],
     cands = {k: v for k, v in tracks.items() if len(v) >= 3}
     if chassis is not None and str(chassis) in floor_ids_str(floor):
         raise ValueError(f"chassis tag {chassis} is listed as a floor tag")
+    if chassis is not None and chassis not in cands:
+        samples = len(tracks.get(chassis, []))
+        return {"tag": chassis, "status": "unavailable", "chassis": False,
+                "samples": samples, "mm_s": None, "net_mm": None, "heading_chg_deg": None,
+                "reason": f"requested chassis tag {chassis} has {samples} usable observations; "
+                          "at least 3 are required. Keep that chassis tag visible during the walk."}
     if not cands:
         return None
-    key = chassis if chassis in cands else max(cands, key=lambda k: (len(cands[k]), k))
+    key = chassis if chassis is not None else max(cands, key=lambda k: (len(cands[k]), k))
     pts = cands[key]
     (ta, xa, ya, ha), (tb, xb, yb, hb) = pts[0], pts[-1]
     span = tb - ta
     net = math.hypot(xb - xa, yb - ya)
     dh = None if ha is None or hb is None else round(((float(hb) - float(ha) + 180) % 360) - 180, 1)
-    return {"tag": key, "samples": len(pts), "coverage": round(span / max(t1 - t0, 1e-3), 2),
+    return {"tag": key, "status": "tracked", "samples": len(pts), "coverage": round(span / max(t1 - t0, 1e-3), 2),
             "net_mm": round(net, 1), "mm_s": round(net / span, 1) if span > 0 else None,
             "heading_chg_deg": dh, "chassis": key == chassis}
 
@@ -130,6 +136,9 @@ def verdict(rows: list[dict], exposure_s: float) -> tuple[str, str]:
     full = [r for r in rows if (r.get("active_s") or 0) >= 0.7 * exposure_s]
     if len(full) < 2:
         return "inconclusive", f"only {len(full)} of {len(rows)} exposures ran >= 70 % of {exposure_s:g} s"
+    unavailable = {r["cam"]["reason"] for r in full if (r.get("cam") or {}).get("status") == "unavailable"}
+    if unavailable:
+        return "inconclusive", "; ".join(sorted(unavailable))
     roll = st.mean(r["roll_rms"] for r in full if r.get("roll_rms") is not None)
     speeds = [r["cam"]["mm_s"] for r in full if r.get("cam") and r["cam"].get("mm_s") is not None]
     speed = st.mean(speeds) if speeds else None
@@ -644,7 +653,7 @@ def analyze(run: Path, chassis: str | None) -> list[dict]:
             row.update(imu_metrics(list(csv.DictReader(csvp.open()))))
         live = [s.get("loop_hz") for s in tr.get("samples") or [] if s.get("loop_hz")]
         row["loop_hz"] = round(st.mean(live), 1) if live else None
-        if vision and tr.get("t0_unix") and r.get("ticks"):
+        if tr.get("t0_unix") and r.get("ticks"):
             row["cam"] = chassis_track(vision, tr["t0_unix"], tr["t0_unix"] + max(row["active_s"], 0.5), floor, chassis)
         rows.append(row)
     (run / "analysis.json").write_text(json.dumps(rows, indent=1))
@@ -658,7 +667,7 @@ def analyze(run: Path, chassis: str | None) -> list[dict]:
         v, why = verdict(rs, exposure)
         speeds = [r["cam"]["mm_s"] for r in rs if r.get("cam") and r["cam"].get("mm_s") is not None]
         heads = [r["cam"]["heading_chg_deg"] for r in rs if r.get("cam") and r["cam"].get("heading_chg_deg") is not None]
-        tags = sorted({r["cam"]["tag"] for r in rs if r.get("cam")})
+        tags = sorted({r["cam"]["tag"] for r in rs if r.get("cam") and r["cam"].get("mm_s") is not None})
         metrics = {"roll_rms_deg": round(st.mean(r["roll_rms"] for r in rs), 2), "roll_peak_deg": round(max(r["roll_peak"] for r in rs), 2),
                    "pitch_rms_deg": round(st.mean(r["pitch_rms"] for r in rs), 2), "pitch_peak_deg": round(max(r["pitch_peak"] for r in rs), 2),
                    "max_current_a": max((r.get("max_current_a") or 0) for r in rs), "loop_hz": round(st.mean(r["loop_hz"] for r in rs if r.get("loop_hz")), 1) if any(r.get("loop_hz") for r in rs) else None,
@@ -667,13 +676,16 @@ def analyze(run: Path, chassis: str | None) -> list[dict]:
                    "active_s_each": [r["active_s"] for r in rs], "exposure_s": exposure, "vx_mps": res.get("vx"), "speed_tags": tags}
         note = f"{res.get('robot')}: {len(rs)} exposures at |vx| {res.get('vx')} m/s, planned {exposure:g} s each; {why}; speed from tag(s) {tags}."
         gaits.append({"gait": arm, "file": files.get(arm), "controller": "rl", "exposures": len(rs), "metrics": metrics, "verdict": v, "note": note})
-        table.append((arm, len(rs), metrics, v))
+        table.append((arm, len(rs), metrics, v, why))
     (run / "gaits.json").write_text(json.dumps(gaits, indent=1))
     lines = [f"# {res.get('robot')} gait sweep {run.name}", "",
              "| gait | n | s walked | roll rms deg | roll peak | pitch rms | speed mm/s | veer deg | max A | verdict |", "|---|---:|---|---:|---:|---:|---:|---:|---:|---|"]
-    for arm, n, m, v in sorted(table, key=lambda t: t[2]["roll_rms_deg"]):
+    for arm, n, m, v, why in sorted(table, key=lambda t: t[2]["roll_rms_deg"]):
         lines.append(f"| {arm} | {n} | {'/'.join(f'{s:.1f}' for s in m['active_s_each'])} | {m['roll_rms_deg']} | {m['roll_peak_deg']} | {m['pitch_rms_deg']} | "
                      f"{m['chassis_speed_mm_s'] if m['chassis_speed_mm_s'] is not None else '-'} | {m['abs_heading_change_deg'] if m['abs_heading_change_deg'] is not None else '-'} | {m['max_current_a']} | {v} |")
+    for arm, _, _, v, why in table:
+        if v == "inconclusive":
+            lines.extend(["", f"{arm}: {why}"])
     (run / "TABLE.md").write_text("\n".join(lines) + "\n")
     print("\n".join(lines))
     return rows

@@ -1,4 +1,8 @@
 """gait_sweep analysis: IMU metrics, chassis tracking, and the scorecard verdict."""
+import json
+
+import pytest
+
 import gait_sweep
 
 
@@ -30,16 +34,66 @@ def _vision(tag, xs, t0=100.0):
 
 def test_chassis_track_prefers_the_chassis_tag_and_ignores_floor_tags():
     v = _vision("119", [0, 100, 200, 300, 400])
+    for frame, other in zip(v, _vision("18", [0, 500, 1000, 1500, 2000])):
+        frame["markers"].update(other["markers"])
     c = gait_sweep.chassis_track(v, 100.0, 104.0, {105}, "119")
+    assert c["status"] == "tracked"
     assert c["tag"] == "119" and c["chassis"] and c["net_mm"] == 400.0 and c["mm_s"] == 100.0
     assert c["coverage"] == 1.0 and c["heading_chg_deg"] == 4.0
 
 
-def test_chassis_track_falls_back_to_best_covered_tag_and_reports_coverage():
+@pytest.mark.parametrize("chassis_samples", [0, 2])
+def test_chassis_track_does_not_substitute_a_leg_for_an_unavailable_chassis(chassis_samples):
+    v = _vision("18", [0, 50, 100, 150, 200, 250])
+    for frame, chassis in zip(v, _vision("119", list(range(chassis_samples)))):
+        frame["markers"].update(chassis["markers"])
+    c = gait_sweep.chassis_track(v, 100.0, 105.0, {105}, "119")
+    assert c["status"] == "unavailable" and not c["chassis"]
+    assert c["tag"] == "119" and c["samples"] == chassis_samples
+    assert c["mm_s"] is None and c["net_mm"] is None and c["heading_chg_deg"] is None
+    assert f"requested chassis tag 119 has {chassis_samples} usable observations" in c["reason"]
+
+
+def test_chassis_track_without_requested_chassis_selects_best_covered_tag():
     v = _vision("18", [0, 50, 100, 150, 200, 250])
     del v[3]["markers"]["18"]; del v[4]["markers"]["18"]; del v[5]["markers"]["18"]  # occluded for the second half
-    c = gait_sweep.chassis_track(v, 100.0, 105.0, {105}, "119")
+    c = gait_sweep.chassis_track(v, 100.0, 105.0, {105})
     assert c["tag"] == "18" and not c["chassis"] and c["coverage"] == 0.4
+
+
+def test_verdict_explains_unavailable_chassis_measurement():
+    cam = gait_sweep.chassis_track(_vision("18", [0, 50, 100]), 100, 102, {105}, "119")
+    rows = [{"active_s": 6, "roll_rms": 1.2, "cam": cam} for _ in range(2)]
+    result, reason = gait_sweep.verdict(rows, 6)
+    assert result == "inconclusive" and reason == cam["reason"]
+
+
+@pytest.mark.parametrize("other_tag_visible", [False, True])
+def test_analyze_reports_unavailable_chassis_in_saved_scorecard(tmp_path, monkeypatch, other_tag_visible):
+    monkeypatch.setattr(gait_sweep, "floor_tags", lambda chassis: {105})
+    (tmp_path / "telemetry").mkdir()
+    (tmp_path / "telemetry" / "walk.csv").write_text(
+        "phase,body_roll_deg,body_pitch_deg\nwalk,1,1\n"
+    )
+    trials = [{"arm": f"walk_r{i}", "t0_unix": 100, "csv": "walk.csv",
+               "result": {"ticks": 3, "active_wall_time_s": 6}} for i in range(2)]
+    (tmp_path / "results.json").write_text(json.dumps({
+        "robot": "hexapod2", "exposure_s": 6, "vx": 0.1, "trials": trials,
+    }))
+    if other_tag_visible:
+        (tmp_path / "camera").mkdir()
+        (tmp_path / "camera" / "vision.jsonl").write_text(
+            "\n".join(json.dumps(frame) for frame in _vision("18", [0, 50, 100]))
+        )
+    gait_sweep.analyze(tmp_path, "119")
+    rows = json.loads((tmp_path / "analysis.json").read_text())
+    score = json.loads((tmp_path / "gaits.json").read_text())[0]
+    assert all(row["cam"]["status"] == "unavailable" for row in rows)
+    assert score["metrics"]["chassis_speed_mm_s"] is None
+    assert score["metrics"]["speed_tags"] == []
+    assert score["verdict"] == "inconclusive"
+    assert "requested chassis tag 119" in score["note"]
+    assert "requested chassis tag 119" in (tmp_path / "TABLE.md").read_text()
 
 
 def test_verdict_is_inconclusive_when_walks_were_cut_short():

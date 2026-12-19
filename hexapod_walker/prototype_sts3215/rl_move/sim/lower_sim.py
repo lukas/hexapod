@@ -42,12 +42,12 @@ import numpy as np
 from .compare_standup import (CONTACT_N, PRESS, SPEED_DEG_S, RealLegFK, chassis_tilt,
                               pose18, reset_at_zero, seg)
 from .sim_env import SimHexapodBalanceEnv, set_foot_ground_friction
-from hexapod_core.joint_frame import joint_index
+from hexapod_core.joint_frame import joint_index, robot_abs_to_servo_relative
 from rl_move.robot_state import N_JOINTS
 
 TRIPODS = ((0, 2, 4), (1, 3, 5))
 HIP_MIN_DEG = -38.0      # hexapod2: femur meets the top chassis near -55; keep margin
-KNEE_MAX_DEG = 110.0     # never near the 135 cap / 140 stop
+KNEE_MAX_DEG = 110.0     # knee HINGE cap; never near the 135 cap / 140 stop
 LIFT_M = 0.030           # foot clearance while a tripod swings
 DESCENT_STEP_M = 0.015   # keyframe spacing on a planted descent (joint-space glides bow the foot path)
 STEP_OUT_MIN_GAIN_M = 0.025  # a tripod step (body on 3 legs) only when it buys this much reach
@@ -60,14 +60,39 @@ SLIP_GATE_MM = 3.0
 SPEEDS = {"lift": 0.5, "swing": 0.6, "place": 0.45, "settle": 0.3, "descent_per_m": 60.0, "zero": 2.5}
 
 
+def _within_envelope(q, hip_min: float, knee_max: float) -> bool:
+    """Canonical radians in; the physical knee cap is servo-relative."""
+    if not all(math.isfinite(v) for v in (hip_min, knee_max)) or knee_max < 0:
+        raise ValueError("lower angle limits must be finite; knee hinge maximum must be nonnegative")
+    q = np.asarray(q, dtype=float)
+    if q.shape != (N_JOINTS,) or not np.isfinite(q).all():
+        raise ValueError("lower poses must contain 18 finite robot-absolute radians")
+    hinge = robot_abs_to_servo_relative(q)
+    return all(q[joint_index(leg, "hip")] >= hip_min - 1e-12
+               and hinge[joint_index(leg, "knee")] <= knee_max + 1e-12
+               for leg in range(6))
+
+
+def _leg_within_envelope(h, k, hip_min, knee_max) -> bool:
+    return _within_envelope(pose18(h, k), hip_min, knee_max)
+
+
+def _require_envelope(q, hip_min, knee_max, label) -> None:
+    if not _within_envelope(q, hip_min, knee_max):
+        raise ValueError(f"{label}: hip or knee HINGE exceeds lower envelope; no path produced")
+
+
 def widest_radius(fkm: RealLegFK, z: float, hip_min: float, knee_max: float, r_from: float) -> float:
     """Largest foot radius at height z the leg reaches within the angle box (2 mm residual)."""
+    _within_envelope(pose18(0.0, 0.0), hip_min, knee_max)
+    if not all(math.isfinite(v) for v in (z, r_from)) or r_from < 0:
+        raise ValueError("radius search requires finite geometry and nonnegative radius")
     best = r_from
     r = r_from
     while r < 0.30:
         h, k = fkm.solve(r, z)
         rr, zz = fkm.fk(h, k)
-        if math.hypot(rr - r, zz - z) > 0.002 or h < hip_min or k > knee_max:
+        if not _leg_within_envelope(h, k, hip_min, knee_max) or math.hypot(rr - r, zz - z) > 0.002:
             break
         best = r
         r += 0.005
@@ -77,6 +102,9 @@ def widest_radius(fkm: RealLegFK, z: float, hip_min: float, knee_max: float, r_f
 def lowest_z(fkm: RealLegFK, r: float, z_from: float, z_floor: float, hip_min: float, knee_max: float) -> float:
     """Foot z closest to the floor plane at radius r within the angle box.  Chassis frame: the body
     coming DOWN means the floor (and the planted foot) coming UP toward z_floor."""
+    _within_envelope(pose18(0.0, 0.0), hip_min, knee_max)
+    if not all(math.isfinite(v) for v in (r, z_from, z_floor)) or r < 0:
+        raise ValueError("height search requires finite geometry and nonnegative radius")
     best = z_from
     z = z_from
     step = 0.005 if z_floor > z_from else -0.005
@@ -86,7 +114,7 @@ def lowest_z(fkm: RealLegFK, r: float, z_from: float, z_floor: float, hip_min: f
             z_try = z_floor
         h, k = fkm.solve(r, z_try)
         rr, zz = fkm.fk(h, k)
-        if math.hypot(rr - r, zz - z_try) > 0.002 or h < hip_min or k > knee_max:
+        if not _leg_within_envelope(h, k, hip_min, knee_max) or math.hypot(rr - r, zz - z_try) > 0.002:
             break
         best = z_try
         z = z_try
@@ -109,8 +137,18 @@ def plan(fkm: RealLegFK, stance_hk: tuple[float, float], z_gnd: float,
          hip_min_deg: float = HIP_MIN_DEG, knee_max_deg: float = KNEE_MAX_DEG,
          first_step_out: bool = False, descent_s_per_m: float | None = None,
          r_end: float | None = None, style: str = "step", press: float = 0.003) -> list[dict]:
-    """Keyframes: {"q_deg": 18 logical degrees, "s": glide seconds, "phase": str, "loaded": bool}."""
+    """Canonical keyframes; knee_max_deg limits the physical knee hinge.
+
+    This remains the rejected historical planner, not motion authorization.
+    """
     hip_min, knee_max = math.radians(hip_min_deg), math.radians(knee_max_deg)
+    _require_envelope(pose18(*stance_hk), hip_min, knee_max, "start stance")
+    if (not all(math.isfinite(v) for v in (z_gnd, press)) or press < 0
+            or (r_end is not None and (not math.isfinite(r_end) or r_end <= 0))
+            or (descent_s_per_m is not None and
+                (not math.isfinite(descent_s_per_m) or descent_s_per_m <= 0))
+            or style not in ("step", "six")):
+        raise ValueError("invalid lower geometry, timing, or style; no path produced")
     r_s, z_s = fkm.fk(*stance_hk)
     legs = [(r_s, z_s)] * 6                     # current foot target per leg
     hk = [tuple(stance_hk)] * 6
@@ -120,13 +158,19 @@ def plan(fkm: RealLegFK, stance_hk: tuple[float, float], z_gnd: float,
         q = [0.0] * N_JOINTS
         for i, (r, z) in enumerate(targets):
             h, k = fkm.solve(r, z, hk[i])
+            _require_envelope(pose18(h, k), hip_min, knee_max, f"IK leg {i}")
+            rr, zz = fkm.fk(h, k)
+            if not all(math.isfinite(v) for v in (r, z, rr, zz)) or math.hypot(rr - r, zz - z) > 0.002:
+                raise ValueError(f"IK leg {i} misses the requested foot target; no path produced")
             hk[i] = (h, k)
             q[joint_index(i, "hip")] = math.degrees(h)
             q[joint_index(i, "knee")] = math.degrees(k)
         return q
 
     def add(targets, s, phase, loaded):
-        frames.append({"q_deg": [round(v, 2) for v in q_of(targets)], "s": round(s, 2), "phase": phase, "loaded": loaded})
+        q_deg = [round(v, 2) for v in q_of(targets)]
+        _require_envelope(np.radians(q_deg), hip_min, knee_max, phase)
+        frames.append({"q_deg": q_deg, "s": round(s, 2), "phase": phase, "loaded": loaded})
 
     def step_out(r_to: float, z: float, phase: str):
         for tri in TRIPODS:
@@ -211,13 +255,15 @@ def plan(fkm: RealLegFK, stance_hk: tuple[float, float], z_gnd: float,
     frames.append({"q_deg": list(frames[-1]["q_deg"]), "s": 0.6, "phase": "rest", "loaded": True})
     # E: the belly carries the body now.  Lift the feet clear of the floor (unloaded), then glide to zero
     # through the air: pick a via-point so the joint-space glide never dips a foot below the floor.
-    z_up = z_gnd
+    z_up = None
     for dz in (0.015, 0.012, 0.009, 0.006, 0.004):
         h, k = fkm.solve(r, z_gnd + dz, hk[0])
         rr, zz = fkm.fk(h, k)
-        if math.hypot(rr - r, zz - (z_gnd + dz)) < 0.002 and h >= hip_min and k <= knee_max:
+        if _leg_within_envelope(h, k, hip_min, knee_max) and math.hypot(rr - r, zz - (z_gnd + dz)) < 0.002:
             z_up = z_gnd + dz
             break
+    if z_up is None:
+        raise RuntimeError("no airborne unload pose within the hip/knee-hinge envelope")
     for l in range(6):
         legs[l] = (r, z_up)
     add(list(legs), 0.8, "E:unload", loaded=False)
@@ -226,6 +272,8 @@ def plan(fkm: RealLegFK, stance_hk: tuple[float, float], z_gnd: float,
     for h_deg in (0.0, -10.0, -20.0, -30.0):
         for k_deg in range(6, 90, 2):
             cand = (math.radians(h_deg), math.radians(k_deg))   # foot above the floor on the way to zero
+            if not _leg_within_envelope(*cand, hip_min, knee_max):
+                continue
             if foot_path_min_clearance(fkm, hk_up, cand, z_gnd) > 0.004 and \
                foot_path_min_clearance(fkm, cand, (0.0, 0.0), z_gnd) > -0.002:
                 via = cand
@@ -240,6 +288,13 @@ def plan(fkm: RealLegFK, stance_hk: tuple[float, float], z_gnd: float,
         q_via[joint_index(l, "knee")] = math.degrees(via[1])
     frames.append({"q_deg": [round(v, 2) for v in q_via], "s": 1.5, "phase": "E:via", "loaded": False})
     frames.append({"q_deg": [0.0] * N_JOINTS, "s": SPEEDS["zero"], "phase": "E:zero", "loaded": False})
+    # Hip minimum and hinge maximum are affine in robot_abs coordinates.
+    # Valid endpoints bound every joint-space glide, including rounded
+    # via/zero frames that bypass add(). Never clip a failed path.
+    for frame in frames:
+        _require_envelope(np.radians(frame["q_deg"]), hip_min, knee_max, frame["phase"])
+        if not math.isfinite(frame["s"]) or frame["s"] <= 0:
+            raise ValueError(f"{frame['phase']}: lower glide duration must be finite and positive")
     return frames
 
 
@@ -386,7 +441,7 @@ def main() -> None:
     ap.add_argument("--hip-min", type=float, default=HIP_MIN_DEG)
     ap.add_argument("--dz-step", type=float, default=None, help="body drop per tripod step (m), default 0.019")
     ap.add_argument("--press", type=float, default=0.003, help="m past the floor plane at belly rest (belly carries before feet lift)")
-    ap.add_argument("--knee-max", type=float, default=KNEE_MAX_DEG)
+    ap.add_argument("--knee-max", type=float, default=KNEE_MAX_DEG, help="physical knee HINGE maximum in degrees")
     ap.add_argument("--stance", type=float, nargs=2, metavar=("HIP_DEG", "KNEE_DEG"), default=[20.0, 80.0],
                     help="start stance (logical deg); default = the STEP stand-up's end pose")
     a = ap.parse_args()
@@ -428,8 +483,9 @@ def main() -> None:
     print(describe(frames))
     print(f"total {sum(f['s'] for f in frames):.1f} s, {len(frames)} keyframes")
     hips = [q for f in frames for l in range(6) for q in [f['q_deg'][joint_index(l, 'hip')]]]
-    knees = [q for f in frames for l in range(6) for q in [f['q_deg'][joint_index(l, 'knee')]]]
-    print(f"commanded hip min {min(hips):.1f} deg (limit {HIP_MIN_DEG}), knee max {max(knees):.1f} deg (limit {KNEE_MAX_DEG})")
+    knees = [robot_abs_to_servo_relative(f["q_deg"])[joint_index(l, "knee")]
+             for f in frames for l in range(6)]
+    print(f"commanded hip min {min(hips):.1f} deg (limit {a.hip_min}), knee hinge max {max(knees):.1f} deg (limit {a.knee_max})")
     for i, mu in enumerate(a.mus):
         res = run(frames, mu, sheet=Path(a.sheet) if i == 0 else None, start_q=start_q)
         print("NEW", json.dumps(res))

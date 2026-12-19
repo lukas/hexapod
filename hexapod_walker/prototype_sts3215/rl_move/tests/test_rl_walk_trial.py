@@ -1717,6 +1717,7 @@ def test_http_camera_preserves_capture_time_instead_of_receipt(tmp_path, monkeyp
     recorder = trial.HttpFrameRecorder(tmp_path / "out.mp4", tmp_path / "ts.csv", "http://fake/frame.jpg")
     _, captured = recorder._read_frame()
     assert captured == 99.5
+    assert recorder.source_headers == _Response.headers
 
 
 def test_http_camera_rejects_conflicting_source_timestamps(tmp_path, monkeypatch):
@@ -1739,10 +1740,12 @@ def test_http_camera_rejects_conflicting_source_timestamps(tmp_path, monkeypatch
         recorder._read_frame()
 
 
+@pytest.mark.parametrize("output_fps", [10., 30.])
 def test_frame_observer_gets_each_publication_and_fault_does_not_stop_recording(
-        tmp_path, monkeypatch):
+        tmp_path, monkeypatch, output_fps):
     recorder = walk_trial.HttpFrameRecorder(
-        tmp_path / "out.mp4", tmp_path / "ts.csv", "http://fake/frame.jpg")
+        tmp_path / "out.mp4", tmp_path / "ts.csv", "http://fake/frame.jpg",
+        output_fps=output_fps)
     clock = _TrialClock()
     monkeypatch.setattr(walk_trial.time, "time", clock.time)
     monkeypatch.setattr(walk_trial.time, "monotonic", clock.monotonic)
@@ -1762,12 +1765,18 @@ def test_frame_observer_gets_each_publication_and_fault_does_not_stop_recording(
             recorder.observe_frames(observer)
         if read_count == 4:
             recorder.stop_event.set()
+        recorder.source_headers = {"X-Frame-Sequence": str(read_count),
+                                   "X-Frame-Timestamp-Source": "callback_receipt"}
         clock.sleep(.11)
         return walk_trial.np.zeros((2, 2, 3), dtype=walk_trial.np.uint8), clock.time() - .02
 
     writer = SimpleNamespace(isOpened=lambda: True, release=lambda: None,
                              write=lambda frame: written.append(frame.copy()))
-    monkeypatch.setattr(walk_trial.cv2, "VideoWriter", lambda *_: writer)
+    requested_rates = []
+    def video_writer(_path, _codec, fps, _size):
+        requested_rates.append(fps)
+        return writer
+    monkeypatch.setattr(walk_trial.cv2, "VideoWriter", video_writer)
     recorder._read_frame = read_frame
     recorder._run()
 
@@ -1782,8 +1791,19 @@ def test_frame_observer_gets_each_publication_and_fault_does_not_stop_recording(
         recorder.observe_frames(observer)
     timestamps = list(csv.DictReader(recorder.timestamps.open()))
     assert len(timestamps) == 3
+    assert requested_rates == [output_fps]
+    assert [json.loads(row["http_headers_json"])["X-Frame-Sequence"]
+            for row in timestamps] == ["2", "3", "4"]
+    assert all(float(row["output_fps"]) == output_fps for row in timestamps)
     assert all(float(row["unix_s"]) - float(row["capture_unix_s"]) == pytest.approx(.02)
                for row in timestamps)
+
+
+@pytest.mark.parametrize("fps", [0, -1, float("nan"), float("inf"), 61])
+def test_http_recording_refuses_invalid_rate_without_starting(tmp_path, fps):
+    with pytest.raises(ValueError, match="output_fps"):
+        walk_trial.HttpFrameRecorder(tmp_path / "out.mp4", tmp_path / "ts.csv",
+                                     "http://fake/frame.jpg", output_fps=fps)
 
 
 def test_frame_observer_installation_requires_a_live_seed(tmp_path):

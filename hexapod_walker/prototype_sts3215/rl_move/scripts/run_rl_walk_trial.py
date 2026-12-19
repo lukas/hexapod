@@ -245,10 +245,15 @@ class HttpFrameRecorder:
     OUTPUT_FPS = 10.0
     MAX_CAPTURE_AGE_S = 2.0
 
-    def __init__(self, output: Path, timestamps: Path, frame_url: str) -> None:
+    def __init__(self, output: Path, timestamps: Path, frame_url: str,
+                 *, output_fps: float | None = None) -> None:
         self.output = output
         self.timestamps = timestamps
         self.frame_url = frame_url
+        self.output_fps = self.OUTPUT_FPS if output_fps is None else float(output_fps)
+        if not math.isfinite(self.output_fps) or not 1 <= self.output_fps <= 60:
+            raise ValueError("HTTP recording output_fps must be finite and between 1 and 60")
+        self.source_headers: dict[str, str] = {}
         self.stop_event = threading.Event()
         self.ready = threading.Event()
         self.thread = threading.Thread(target=self._run, daemon=True)
@@ -336,6 +341,9 @@ class HttpFrameRecorder:
     def _read_frame(self) -> tuple[Any, float]:
         with urllib.request.urlopen(self.frame_url, timeout=3.0) as response:
             payload = response.read()
+            # Keep sequence and timestamp provenance from this exact response.
+            # The legacy capture header alone does not establish sensor time.
+            self.source_headers = dict(response.headers.items())
             raw_capture_times = [response.headers[name] for name in (
                 "X-Frame-Captured-Unix", "X-Capture-Unix-S"
             ) if response.headers.get(name) is not None]
@@ -367,7 +375,7 @@ class HttpFrameRecorder:
             for codec in ("avc1", "mp4v"):
                 candidate = cv2.VideoWriter(
                     str(self.output), cv2.VideoWriter_fourcc(*codec),
-                    self.OUTPUT_FPS, (width, height),
+                    self.output_fps, (width, height),
                 )
                 if candidate.isOpened():
                     writer = candidate
@@ -379,7 +387,7 @@ class HttpFrameRecorder:
             rows = csv.writer(csv_file)
             rows.writerow([
                 "frame", "elapsed_s", "unix_s", "capture_unix_s",
-                "width", "height",
+                "width", "height", "output_fps", "http_headers_json",
             ])
             started_monotonic = time.monotonic()
             self._publish_frame(frame, frame_unix_s, received_unix_s)
@@ -400,12 +408,14 @@ class HttpFrameRecorder:
                     round(frame_unix_s, 6),
                     width,
                     height,
+                    self.output_fps,
+                    json.dumps(self.source_headers, sort_keys=True),
                 ])
                 self.frames += 1
-                if self.frames % int(self.OUTPUT_FPS) == 0:
+                if self.frames % int(self.output_fps) == 0:
                     csv_file.flush()
                 self._publish_frame(frame, frame_unix_s, received_unix_s)
-                next_frame += 1.0 / self.OUTPUT_FPS
+                next_frame += 1.0 / self.output_fps
         except Exception as error:
             self.error = str(error)
             self.ready.set()

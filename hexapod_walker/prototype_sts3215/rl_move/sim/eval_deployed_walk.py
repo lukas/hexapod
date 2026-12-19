@@ -522,6 +522,16 @@ class _PersistentDriveActor:
                                   DRIVE_WALK_ACTION_RAMP_S)
 
 
+def _install_drive_reference(env):
+    """Own the evaluator-only reference before reset validates its first obs.
+
+    Reset initially supplies its nominal reference; engagement replaces it
+    with the reported encoder pose. The ordinary environment's strict
+    reference validation remains unchanged for every other controller.
+    """
+    env._observation_q_nom = lambda: env._q_nom
+
+
 def run_persistent_drive(policy_path: Path, training: dict, runtime: dict, *,
                          out: Path, duration_s: float, vx: float, vy: float,
                          grounding_module: Path) -> dict:
@@ -570,6 +580,7 @@ def run_persistent_drive(policy_path: Path, training: dict, runtime: dict, *,
                 "goal_deg": np.rad2deg(env._cmd), "specific_force_m_s2": state.imu_accel,
                 "gyro_rad_s": state.imu_gyro}
     try:
+        _install_drive_reference(env)
         env.set_goal_mix({**{mode: 0. for mode in env.GOAL_MODES}, "walk": 1.})
         obs, reset_info = env.reset(seed=6001)
         t = np.arange(len(env._goal_traj.vx)) * env.dt

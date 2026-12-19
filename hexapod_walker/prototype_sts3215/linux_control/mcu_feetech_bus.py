@@ -40,6 +40,7 @@ import subprocess
 import threading
 import time
 from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 from async_bus_guard import require_bus_available
 
@@ -177,6 +178,61 @@ def encode_tick_frame(positions: list[int]) -> bytes:
     for b in body:
         x ^= b
     return bytes([0xA5, 0x5A]) + bytes(body) + bytes([x])
+
+
+@dataclass(frozen=True)
+class ServoGoal:
+    servo_id: int
+    position_counts: int
+    speed: int | None
+    acc: int | None
+
+
+@dataclass(frozen=True)
+class DecodedMotionCommand:
+    kind: str
+    goals: tuple[ServoGoal, ...] = ()
+    profile: tuple[int, int] | None = None
+
+
+def decode_motion_frame(frame: bytes) -> DecodedMotionCommand | None:
+    """Decode one complete host frame without I/O or inferred command state.
+
+    W/S retain wire order, partial IDs and each goal's speed/acceleration.
+    T uses canonical servo order and leaves speed/acceleration unset: these
+    come from an earlier V profile, returned as ``(speed, acc)``. Counts and
+    profile fields remain in wire units. An S with no goals is read-only.
+    Unsupported commands return None after envelope/checksum validation;
+    their command-specific payload length and meaning are not interpreted.
+    Malformed supported frames raise ValueError. A valid frame alone does
+    not establish that the MCU acknowledged or applied the command.
+    """
+    if len(frame) < 5 or frame[:2] != b"\xa5\x5a":
+        raise ValueError("MCU command requires A5 5A header and complete framing")
+    checksum = 0
+    for value in frame[2:]:
+        checksum ^= value
+    if checksum:
+        raise ValueError("MCU command checksum mismatch")
+    kind, count = chr(frame[2]), frame[3]
+    payload = frame[4:-1]
+    if kind in ("W", "S"):
+        if count > N_JOINTS or len(payload) != count * struct.calcsize("<BhHB"):
+            raise ValueError("MCU W/S command length does not match goal count")
+        goals = tuple(ServoGoal(*item) for item in struct.iter_unpack("<BhHB", payload))
+        return DecodedMotionCommand(kind, goals)
+    if kind == "T":
+        if count != N_JOINTS or len(payload) != N_JOINTS * 2:
+            raise ValueError(f"MCU T command requires {N_JOINTS} positions")
+        positions = struct.unpack(f"<{N_JOINTS}h", payload)
+        goals = tuple(ServoGoal(sid, pos, None, None)
+                      for sid, pos in zip(SERVO_IDS, positions))
+        return DecodedMotionCommand(kind, goals)
+    if kind == "V":
+        if count != 1 or len(payload) != struct.calcsize("<HB"):
+            raise ValueError("MCU V command requires one speed/acceleration profile")
+        return DecodedMotionCommand(kind, profile=struct.unpack("<HB", payload))
+    return None
 
 
 def parse_tick_payload(rn: int, payload: bytes) -> dict:
@@ -843,13 +899,14 @@ class McuFeetechBus:
     def _remember_acknowledged_command(self, command) -> None:
         goals = {}
         if isinstance(command, bytes):
-            kind, count = chr(command[2]), command[3]
-            if kind in ("W", "S"):
-                goals = {sid: pos for sid, pos, _speed, _acc in
-                         struct.iter_unpack("<BhHB", command[4:-1])}
-            elif kind == "T":
-                goals = dict(zip(SERVO_IDS, struct.unpack("<18h", command[4:-1])))
-            elif kind not in ("F", "V"):
+            try:
+                decoded = decode_motion_frame(command)
+            except ValueError:
+                self._invalidate_hold("malformed acknowledged MCU command")
+                raise
+            if decoded is not None:
+                goals = {goal.servo_id: goal.position_counts for goal in decoded.goals}
+            elif command[2] != ord("F"):
                 self._invalidate_hold()
                 return
         else:

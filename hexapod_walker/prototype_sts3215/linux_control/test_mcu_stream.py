@@ -21,6 +21,7 @@ import mcu_feetech_bus
 from mcu_feetech_bus import (SNAP_AGE_INVALID, SNAP_HEAD_LEN, SNAP_REC_LEN,
                              STREAM_HANDSHAKE_ATTEMPTS, SYNC_WRITE_ATTEMPTS,
                              McuBridgeError, McuFeetechBus, McuFirmwareError,
+                             ServoGoal, decode_motion_frame,
                              encode_sync_frame, parse_snapshot_payload)
 
 
@@ -68,6 +69,54 @@ def test_encode_snapshot_query():
     # n=0 'S' = read-only snapshot (positions+speed+IMU, no write).
     frame = encode_sync_frame(ord("S"), [])
     assert frame == bytes([0xA5, 0x5A, ord("S"), 0, ord("S") ^ 0])
+
+
+@pytest.mark.parametrize("kind", ["W", "S"])
+def test_decode_partial_goals_retains_wire_order_and_profile(kind):
+    items = [(19, -12, 65535, 255), (2, 2048, 400, 20)]
+    decoded = decode_motion_frame(encode_sync_frame(ord(kind), items))
+    assert decoded.kind == kind and decoded.profile is None
+    assert decoded.goals == tuple(ServoGoal(*item) for item in items)
+    assert decode_motion_frame(encode_sync_frame(ord(kind), [])).goals == ()
+
+
+def test_decode_tick_and_profile_do_not_infer_previous_state():
+    counts = list(range(-9, 9))
+    tick = decode_motion_frame(encode_tick_frame(counts))
+    assert tick.kind == "T" and tick.profile is None
+    assert tick.goals == tuple(ServoGoal(sid, pos, None, None)
+                               for sid, pos in zip(mcu_feetech_bus.SERVO_IDS, counts))
+    profile = decode_motion_frame(encode_profile_frame(65535, 255))
+    assert profile.kind == "V" and profile.goals == ()
+    assert profile.profile == (65535, 255)
+
+
+@pytest.mark.parametrize("kind,count,payload", [
+    ("W", 2, struct.pack("<BhHB", 2, 2048, 400, 20)),
+    ("S", 0, b"\x00"),
+    ("W", 19, bytes(19 * 6)),
+    ("T", 17, bytes(36)),
+    ("T", 18, bytes(34)),
+    ("V", 0, bytes(3)),
+    ("V", 1, bytes(4)),
+])
+def test_decode_rejects_inconsistent_count_or_length_with_valid_checksum(kind, count, payload):
+    body = bytes([ord(kind), count]) + payload
+    with pytest.raises(ValueError, match="length|requires"):
+        decode_motion_frame(b"\xa5\x5a" + body + bytes([_xor(body)]))
+
+
+@pytest.mark.parametrize("frame", [
+    b"", b"\xa5\x5a", b"\xa5\x5aS\x00", b"\x00\x5aS\x00S",
+    b"\xa5\x5aS\x00R",
+])
+def test_decode_rejects_bad_header_incomplete_frame_and_checksum(frame):
+    with pytest.raises(ValueError, match="header|checksum"):
+        decode_motion_frame(frame)
+
+
+def test_decode_does_not_interpret_unsupported_commands():
+    assert decode_motion_frame(b"\xa5\x5aF\x00F") is None
 
 
 # ---------------------------------------------------------------------------
@@ -709,6 +758,26 @@ def test_acknowledged_hold_preserves_exact_wire_targets_and_trims():
     bus.pkt.write2ByteTxRx(3, 48, 1000)  # torque-limit setup preserves loaded target
     assert bus.acknowledged_hold() is not None
     bus.trims[1] += 1.
+    assert bus.acknowledged_hold() is None
+
+
+def test_shared_decoder_keeps_partial_tick_and_profile_hold_provenance():
+    bus = _supported_bus()
+    before = bus.acknowledged_hold()
+    for frame in (encode_profile_frame(700, 30), encode_sync_frame(ord("S"), []),
+                  b"\xa5\x5aF\x00F"):
+        bus._remember_acknowledged_command(frame)
+        assert bus.acknowledged_hold() == before
+    bus._remember_acknowledged_command(encode_sync_frame(ord("W"), [(19, 2000, 700, 30)]))
+    expected = list(before["goal_counts"])
+    expected[-1] = 2000
+    assert bus.acknowledged_hold()["goal_counts"] == expected
+    counts = [2048 + j for j in range(N_JOINTS)]
+    bus._remember_acknowledged_command(encode_tick_frame(counts))
+    assert bus.acknowledged_hold()["goal_counts"] == counts
+    bad = encode_tick_frame(counts)[:-1] + b"\xff"
+    with pytest.raises(ValueError, match="checksum"):
+        bus._remember_acknowledged_command(bad)
     assert bus.acknowledged_hold() is None
 
 

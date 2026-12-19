@@ -468,3 +468,73 @@ def test_export_cannot_widen_evaluated_entry_radius(admission_evidence):
     with pytest.raises(ValueError, match="radius differs"):
         export_measured_entry(policy, report_path, output, radius_deg=.4)
     assert not output.exists()
+
+
+def test_persistent_drive_reanchors_encoder_then_blends_from_previous_safe_command():
+    from types import SimpleNamespace
+    from linux_control import rl_policy
+    from rl_move.action_decoder import JointActionDecoder
+    from rl_move.env import TaskGoal, build_obs
+    from rl_move.robot_state import RobotState
+    from rl_move.safety import SafetyLayer
+    from rl_move.sim.eval_deployed_walk import _PersistentDriveActor, _FiniteWalkActor
+    cfg = _config()
+    measured = np.deg2rad([0., 10., 80.] * 6)
+    old_goal = measured + .01
+    state = RobotState(timestamp=0., joint_position=measured.copy(),
+        joint_velocity=np.zeros(18), imu_roll=.02, imu_pitch=-.03, imu_yaw=0.,
+        imu_accel=np.array([0., 0., 9.81]), imu_gyro=np.zeros(3),
+        commanded_position=old_goal.copy())
+    env = SimpleNamespace(cfg=cfg, dt=.02, _step_i=0, _state=state,
+        _cmd=old_goal.copy(), _prev_action=np.ones(18), _prev_prev_action=np.ones(18),
+        _tilt_ref0=(.01, -.02), safety=SafetyLayer(cfg), _profile=object())
+    profile = env._profile
+    raw = np.full(18, .3)
+    seen = []
+    model = SimpleNamespace(meta={"obs_dim": 75, "phase_hz": 2./3.},
+        action_decoder=JointActionDecoder.from_meta({"action_decoder": joint_action_decoder_from_cfg({})}),
+        act=lambda obs: (seen.append(obs.copy()) or raw.copy()))
+    drive = _PersistentDriveActor(model, env, -.1, 0.)
+    actor = _FiniteWalkActor(drive, env, 6.)
+    np.testing.assert_array_equal(env.safety._last_safe, measured)
+    np.testing.assert_array_equal(env._cmd, old_goal)
+    assert env._profile is profile and env._tilt_ref0 == (.01, -.02)
+    action, _ = actor.predict(None)
+    expected = np.concatenate([build_obs(cfg, state, measured, np.zeros(18),
+        goal=TaskGoal(), tilt_ref=env._tilt_ref0),
+        rl_policy._walk_obs_tail(75, -.1, 0., 0.)]).astype(np.float32)
+    np.testing.assert_array_equal(seen[0], expected)
+    np.testing.assert_array_equal(drive.proposed_target(action), measured)
+    env._cmd = measured + .005  # a previously clipped safe command, not the initial anchor
+    env._prev_action = raw.copy()
+    env._step_i = 1
+    action, _ = actor.predict(None)
+    phase = 2. * np.pi * (2./3.) * .02
+    expected = np.concatenate([build_obs(cfg, state, measured, raw,
+        goal=TaskGoal(), tilt_ref=env._tilt_ref0),
+        rl_policy._walk_obs_tail(75, -.1, 0., phase)]).astype(np.float32)
+    np.testing.assert_array_equal(seen[1], expected)
+    decoded = model.action_decoder.decode(action)
+    np.testing.assert_array_equal(drive.proposed_target(action),
+        env._cmd + (.02/rl_policy.DRIVE_WALK_ACTION_RAMP_S) * (decoded-env._cmd))
+    for tick, alpha in ((0, 0.), (75//2, 37*.02/1.5), (75, 1.)):
+        env._step_i = tick
+        anchor = measured if tick == 0 else env._cmd
+        np.testing.assert_allclose(drive.proposed_target(action), anchor+alpha*(decoded-anchor))
+    env._step_i = 300
+    held_action, _ = actor.predict(None)
+    np.testing.assert_array_equal(held_action, raw)
+    np.testing.assert_array_equal(actor.held_goal, env._cmd)
+    assert len(seen) == 2
+
+
+def test_persistent_reference_contract_cannot_be_claimed_by_legacy_probe():
+    cfg = _config()
+    cfg["obs"]["joint_reference"] = "drive_entry"
+    with pytest.raises(ValueError, match="reference"):
+        require_deployed_observations(cfg)
+    cfg["evaluation"] = {"controller_mode": "persistent-drive"}
+    require_deployed_observations(cfg)
+    cfg["obs"]["joint_reference"] = "walk_start"
+    with pytest.raises(ValueError, match="reference"):
+        require_deployed_observations(cfg)

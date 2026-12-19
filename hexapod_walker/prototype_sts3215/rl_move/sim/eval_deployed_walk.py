@@ -77,7 +77,9 @@ def deployed_walk_config(training: dict, runtime: dict, meta: dict, *,
 def require_deployed_observations(cfg: dict) -> None:
     """Reject a claimed deployed replay that retains privileged observations."""
     from .deployed_transport import DeployedTransport
-    if cfg.get("obs", {}).get("joint_reference") != "walk_start":
+    reference = cfg.get("obs", {}).get("joint_reference")
+    persistent = cfg.get("evaluation", {}).get("controller_mode") == "persistent-drive"
+    if reference != ("drive_entry" if persistent else "walk_start"):
         raise ValueError("deployed replay requires the canonical walk-start observation reference")
     if cfg.get("goal", {}).get("walk_obs_body_vel") != 2.0:
         raise ValueError("deployed replay must use command-reference velocity, not privileged body velocity")
@@ -482,6 +484,140 @@ def export_measured_entry(policy_path: Path, report_path: Path, output: Path,
     return entry
 
 
+class _PersistentDriveActor:
+    """Nominal synchronous drive ticks using the hardware observation contract."""
+    def __init__(self, model, env, vx: float, vy: float):
+        from rl_move.drive_entry import capture_drive_reference
+        self.model, self.env, self.vx, self.vy = model, env, vx, vy
+        self.q_nom = capture_drive_reference(env._state.joint_position)
+        env._q_nom = self.q_nom.copy()
+        env.safety.set_nominal(self.q_nom)
+        env._prev_action[:] = env._prev_prev_action[:] = 0.
+        self.phase = 0.
+        self.observations = []
+
+    def predict(self, ignored_obs, deterministic=True):
+        from linux_control.rl_policy import _walk_obs_tail, _walk_phase_runs
+        from rl_move.env import TaskGoal, build_obs
+        base = build_obs(self.env.cfg, self.env._state, self.q_nom,
+                         self.env._prev_action, goal=TaskGoal(),
+                         tilt_ref=self.env._tilt_ref0)
+        meta = self.model.meta
+        obs = np.concatenate([base, _walk_obs_tail(
+            meta["obs_dim"], self.vx, self.vy, self.phase, 0.)]).astype(np.float32)
+        self.observations.append(obs.copy())
+        action = self.model.act(obs)
+        if _walk_phase_runs(meta["obs_dim"], self.vx, self.vy, 0.,
+                phase_run_on_yaw=bool(float(meta.get("walk_phase_run_on_yaw", 0.)))):
+            self.phase = (self.phase + 2. * np.pi * float(meta["phase_hz"])
+                          * self.env.dt) % (2. * np.pi)
+        return action, None
+
+    def proposed_target(self, action):
+        from linux_control.rl_policy import DRIVE_WALK_ACTION_RAMP_S
+        from rl_move.drive_entry import blend_drive_target
+        last = self.q_nom if self.env._step_i == 0 else self.env._cmd
+        return blend_drive_target(last, self.model.action_decoder.decode(action),
+                                  self.env._step_i * self.env.dt,
+                                  DRIVE_WALK_ACTION_RAMP_S)
+
+
+def run_persistent_drive(policy_path: Path, training: dict, runtime: dict, *,
+                         out: Path, duration_s: float, vx: float, vy: float,
+                         grounding_module: Path) -> dict:
+    """Closed-loop obs-75 drive with nominal support; no measured-state claim."""
+    from linux_control.rl_policy import (NumpyPolicy, _drive_clamp_translation,
+                                         _policy_walk_speed_band)
+    from .eval_checkpoint import run_episode
+    from .servo_model import SimServoParams
+    from .walk_task import SimHexapodJointWalkEnv
+    model = NumpyPolicy(policy_path)
+    if model.meta["obs_dim"] != 75 or "phase_hz" not in model.meta:
+        raise ValueError("persistent-drive probe currently requires an explicit obs-75 phase actor")
+    if not np.isfinite(duration_s) or duration_s < 3.:
+        raise ValueError("persistent-drive duration must be finite and at least three seconds")
+    lo, hi = _policy_walk_speed_band(model)
+    if not np.allclose(_drive_clamp_translation(vx, vy, lo, hi), (vx, vy), rtol=0, atol=1e-12):
+        raise ValueError("persistent-drive command must already lie in the policy's trained speed band")
+    cfg = deployed_walk_config(training, runtime, model.meta, write_hz=50., snapshot_hz=50.)
+    if float(cfg["control"]["hz"]) != 50.:
+        raise ValueError("persistent-drive probe currently requires a 50 Hz policy")
+    cfg["evaluation"] = {"controller_mode": "persistent-drive", "entry_mode": "nominal"}
+    cfg["obs"]["joint_reference"] = "drive_entry"
+    cfg["bus"]["servo_vel_max_counts_s"] = "write_speed"
+    cfg["reset"] = {**cfg.get("reset", {}), "plant_deg": list(walk_start_pose_degrees()),
+                    "preserve_plant_goal": True}
+    cfg["goal"]["walk_park_start_frac"] = 0.
+    require_deployed_observations(cfg)
+    shared = load_grounding_metrics(grounding_module)
+    params = SimServoParams.from_cfg(cfg)
+    env = SimHexapodJointWalkEnv(cfg=cfg, params=params, randomize=False, dr_scale=0.,
+                                 episode_seconds=duration_s + 1., seed=6001)
+    out.mkdir(parents=True, exist_ok=False)
+    def save(name, value):
+        (out / name).write_text(json.dumps(value, indent=2, allow_nan=False,
+            default=lambda x: x.tolist() if isinstance(x, np.ndarray) else x.item()) + "\n")
+    def snapshot():
+        feet, body, collisions = shared.contacts(env)
+        rotation = env.data.xmat[env._chassis_bid].reshape(3, 3)
+        state = env._state
+        return {"t_s": env._step_i * env.dt, "body_xyz_m": env.data.qpos[:3].copy(),
+                "true_roll_pitch_deg": np.rad2deg(env._true_roll_pitch()),
+                "filtered_roll_pitch_deg": np.rad2deg([state.imu_roll, state.imu_pitch]),
+                "heading_deg": float(np.rad2deg(np.arctan2(rotation[1, 0], rotation[0, 0]))),
+                "foot_force_n": feet, "body_force_n": body, "self_contacts": collisions,
+                "encoder_deg": np.rad2deg(state.joint_position),
+                "goal_deg": np.rad2deg(env._cmd), "specific_force_m_s2": state.imu_accel,
+                "gyro_rad_s": state.imu_gyro}
+    try:
+        env.set_goal_mix({**{mode: 0. for mode in env.GOAL_MODES}, "walk": 1.})
+        obs, reset_info = env.reset(seed=6001)
+        t = np.arange(len(env._goal_traj.vx)) * env.dt
+        env._goal_traj.vx[:] = np.where(t < duration_s, vx, 0.)
+        env._goal_traj.vy[:] = np.where(t < duration_s, vy, 0.)
+        env._goal_traj.wz[:] = 0.
+        env._goal_traj.height[:] = env._goal_traj.roll[:] = env._goal_traj.pitch[:] = 0.
+        model.reset()
+        controller = _PersistentDriveActor(model, env, vx, vy)
+        actor = _FiniteWalkActor(controller, env, duration_s)
+        env._act_to_q = lambda a: (actor.held_goal.copy() if actor.held_goal is not None
+                                  else controller.proposed_target(a), True, "")
+        env.debug_pipeline_record = True
+        states = [snapshot()]
+        step = env.step
+        def logged(action):
+            result = step(action)
+            states.append(snapshot())
+            return result
+        env.step = logged
+        trace = []
+        with observe_measured_substeps(env, shared) as physics:
+            metrics, _ = run_episode(_PreparedEpisode(env, obs, reset_info), actor,
+                deterministic=True, video=False, annotate=None, trace_sink=trace)
+        report = {"controller_mode": "persistent-drive", "entry_mode": "nominal",
+                  "config": cfg, "reset": reset_info, "initial_support": states[0],
+                  "observation_reference_deg": np.rad2deg(controller.q_nom),
+                  "command": {"vx": vx, "vy": vy, "duration_s": duration_s, "frozen_tail_s": 1.},
+                  "actor_ticks": actor.actor_ticks, "hold_ticks": actor.hold_ticks,
+                  "metrics": metrics, "full_substep_metrics": physics,
+                  "servo_velocity_ceiling_deg_s": params.per_joint("vel_max_deg_s"),
+                  "sources": {"policy": source_record(policy_path),
+                              "evaluator": source_record(Path(__file__)),
+                              "grounding": source_record(grounding_module)},
+                  "hardware_equivalence_claimed": False,
+                  "limitations": ["Nominal fixed-goal 1.2 s support settle, not measured physical history.",
+                    "Ideal synchronous 50 Hz transport; no measured packet faults or sub-tick wire latency.",
+                    "Filter state starts from the nominal reset; real pre-engagement IMU history is unknown.",
+                    "Current is an uncalibrated simulator proxy; this is not hardware completion."]}
+        save("states.json", states)
+        save("trace.json", trace)
+        save("observations.json", controller.observations)
+        save("report.json", report)
+        return report
+    finally:
+        env.close()
+
+
 def run_probe(policy_path: Path, training: dict, runtime: dict, feedback: dict,
               *, write_hz: float, snapshot_hz: float, duration_s: float,
               vx: float, vy: float, rot60: bool, compare: bool, out: Path,
@@ -660,13 +796,16 @@ def run_probe(policy_path: Path, training: dict, runtime: dict, feedback: dict,
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    for key in ("policy", "training-config", "runtime-config", "feedback", "initial-hold", "out"):
+    for key in ("policy", "training-config", "runtime-config", "out"):
         parser.add_argument("--" + key, type=Path, required=True)
-    parser.add_argument("--write-hz", type=float, required=True)
-    parser.add_argument("--snapshot-hz", type=float, required=True)
-    parser.add_argument("--body-roll-deg", type=float, required=True)
-    parser.add_argument("--body-pitch-deg", type=float, required=True)
-    parser.add_argument("--attitude-source", required=True)
+    for key in ("feedback", "initial-hold"):
+        parser.add_argument("--" + key, type=Path)
+    parser.add_argument("--controller-mode", choices=("timed-walk", "persistent-drive"), default="timed-walk")
+    parser.add_argument("--write-hz", type=float)
+    parser.add_argument("--snapshot-hz", type=float)
+    parser.add_argument("--body-roll-deg", type=float)
+    parser.add_argument("--body-pitch-deg", type=float)
+    parser.add_argument("--attitude-source")
     parser.add_argument("--duration-s", type=float, default=5.)
     parser.add_argument("--vx", type=float, default=.06)
     parser.add_argument("--vy", type=float, default=0.)
@@ -686,6 +825,23 @@ def main() -> None:
                         help="reviewed grounding_probe.py providing shared every-substep loaded-foot metrics")
     parser.add_argument("--entry-radius-deg", type=float, default=.5)
     args = parser.parse_args()
+    if args.controller_mode == "persistent-drive":
+        if (args.grounding_module is None or args.rot60 or args.compare or args.video
+                or args.emit_measured_entry or args.feedback or args.initial_hold
+                or args.write_hz not in (None, 50.) or args.snapshot_hz not in (None, 50.)
+                or args.tail_mode != "hold_last_target" or args.attitude_source is not None
+                or args.body_roll_deg is not None or args.body_pitch_deg is not None):
+            parser.error("persistent-drive uses nominal support, 50 Hz, no rot60/compare/video/admission, "
+                         "a frozen tail, and requires --grounding-module")
+        report = run_persistent_drive(args.policy, json.loads(args.training_config.read_text()),
+            json.loads(args.runtime_config.read_text()), out=args.out, duration_s=args.duration_s,
+            vx=args.vx, vy=args.vy, grounding_module=args.grounding_module)
+        print(json.dumps({key: report[key] for key in ("controller_mode", "actor_ticks", "hold_ticks")}))
+        return
+    required = ("feedback", "initial_hold", "write_hz", "snapshot_hz", "body_roll_deg",
+                "body_pitch_deg", "attitude_source")
+    if any(getattr(args, key) is None for key in required):
+        parser.error("timed-walk requires feedback, initial-hold, acquisition rates and explicit model attitude")
     hold_record = json.loads(args.initial_hold.read_text())
     hold_record = hold_record.get("initial_hold", hold_record)
     paths = {key: getattr(args, key) for key in

@@ -32,6 +32,9 @@ class _Bus:
     def write_joint(self, joint, value, **kwargs):
         self.writes.append(("joint", joint, value))
 
+    def enable_all_torque(self, on):
+        self.writes.append(("torque", on))
+
 
 def _admit(samples, *, clock=None):
     values = iter(clock or [0.0, 0.01, 0.1, 0.11, 0.2, 0.21])
@@ -189,9 +192,7 @@ def test_command_boundary_matches_robot_absolute_feedback(monkeypatch, tmp_path,
 
 
 def test_remote_abort_ends_holding_the_present_pose_not_limp(monkeypatch, tmp_path):
-    """Since 2026-09-11 the runner never limps at the end: it holds the present
-    pose and the API layer decides (step a standing robot down, limp a belly
-    one). Limping here used to drop every stand protocol onto its belly."""
+    """A healthy software abort holds; it must not become a hard-fault limp."""
     import sysid_runner
 
     calls = []
@@ -230,6 +231,7 @@ def test_remote_abort_ends_holding_the_present_pose_not_limp(monkeypatch, tmp_pa
 
     assert result["ok"] is False
     assert result["aborted"] is True
+    assert result["hard_fault"] is None
     assert "limp" not in calls
     assert calls[-1] == "hold" and result["torque_left_on"] is True
     assert len(result["hold_pose_deg"]) == 18
@@ -291,8 +293,12 @@ def test_nonadvancing_state_timestamp_during_glide_aborts_before_further_motion(
 
     assert result["ok"] is False
     assert "runtime state timestamp did not advance" in result["error"]
-    assert len(bus.writes) == 1
-    assert "limp" not in calls and calls[-1] == "hold"   # held, API layer decides
+    assert bus.writes[-1] == ("torque", False)
+    assert len(bus.writes) == 2  # one motion write, then torque-off only
+    assert calls.count("hold") == 1  # initial hold; no faulted-pose hold
+    assert ("limit", 1000) not in calls
+    assert result["hard_fault"] == {"kind": "runtime_state"}
+    assert result["torque_off_acknowledged"] is True
 
 
 def test_nonadvancing_state_timestamp_during_trajectory_aborts_before_further_motion(
@@ -302,8 +308,11 @@ def test_nonadvancing_state_timestamp_during_trajectory_aborts_before_further_mo
 
     assert result["ok"] is False
     assert "runtime state timestamp did not advance" in result["error"]
-    assert len(bus.writes) == 1
-    assert "limp" not in calls and calls[-1] == "hold"   # held, API layer decides
+    assert bus.writes[-1] == ("torque", False)
+    assert len(bus.writes) == 2
+    assert calls.count("hold") == 1
+    assert ("limit", 1000) not in calls
+    assert result["hard_fault"] == {"kind": "runtime_state"}
 
 
 def _glide_current_run(monkeypatch, tmp_path, *, hot_joint: int,
@@ -514,3 +523,151 @@ def test_hold_write_failure_falls_back_to_limp(monkeypatch, tmp_path):
     assert result["torque_left_on"] is False
     assert result["hold_pose_deg"] is None
     assert calls[-1] == "limp"
+
+
+def _fault_cleanup_run(monkeypatch, tmp_path, fault, *, torque_off_fails=False,
+                       n_ticks=6, throttle_feedback=False):
+    """Exercise real confirmation counters and a single ordered bus journal."""
+    import sysid_runner
+
+    events = []
+
+    class FaultBus:
+        feedback_polls = 0
+        position_reads = 0
+        missing_reads = 0
+        goals = 0
+
+        def read_all_feedback(self):
+            self.feedback_polls += 1
+            poll = self.feedback_polls - 3  # admission stays healthy
+            feedback = {j: {"volt": 12.0, "temp_c": 25.0, "current_a": 0.0}
+                        for j in range(18)}
+            if poll > 0:
+                if fault == "hard_current":
+                    feedback[0]["current_a"] = 4.0
+                    confirmed = poll == sysid_runner.HARD_CURRENT_TRIP_POLLS
+                elif fault == "overcurrent":
+                    feedback[0]["current_a"] = 2.0
+                    confirmed = poll == 3
+                elif fault == "temperature":
+                    feedback[0]["temp_c"] = 60.0
+                    confirmed = poll == sysid_runner.TEMP_TRIP_POLLS
+                else:
+                    confirmed = False
+                if confirmed:
+                    events.append(("confirm", fault))
+            return feedback
+
+        def read_snapshot(self):
+            self.position_reads += 1
+            pose = {j: 0.0 for j in range(18)}
+            if self.goals and fault == "missing_position":
+                pose.pop(0)
+                self.missing_reads += 1
+                if self.missing_reads == sysid_runner.MAX_MISSED_READS:
+                    events.append(("confirm", fault))
+            if self.goals and fault == "tracking_error":
+                pose[0] = -40.0
+                events.append(("confirm", fault))
+            return _snap(pose)
+
+        def write_joint(self, joint, value, **kwargs):
+            self.goals += 1
+            events.append(("goal", joint, value))
+            if fault == "bus_write":
+                events.append(("confirm", fault))
+                raise OSError("write acknowledgement lost")
+
+        def enable_all_torque(self, on):
+            events.append(("torque", on))
+            if torque_off_fails:
+                raise TimeoutError("no MCU acknowledgement")
+            # Canonical bus contract: successful acknowledged call returns None.
+
+    bus = FaultBus()
+    monkeypatch.setitem(sys.modules, "inplace_demos", types.SimpleNamespace(
+        _enable_torque=lambda bus, ids: events.append(("enable",)),
+        _live_robot_ids=lambda bus: {sysid_runner.joint_to_servo_id(j)
+                                     for j in range(18)},
+        _limp_all=lambda bus, ids: events.append(("legacy_limp",)),
+        _set_torque_limit=lambda bus, ids, value: events.append(("limit", value)),
+        _write_pose=lambda *args, **kwargs: events.append(("hold",)),
+    ))
+    if throttle_feedback:
+        # Six command ticks can reuse one feedback frame: only actual
+        # synchronous feedback transactions may advance confirmation counts.
+        now = [0.0]
+        monkeypatch.setattr(sysid_runner, "time", types.SimpleNamespace(
+            monotonic=lambda: now[0],
+            sleep=lambda seconds: now.__setitem__(0, now[0] + seconds),
+            strftime=sysid_runner.time.strftime,
+        ))
+    else:
+        monkeypatch.setattr(sysid_runner.time, "sleep", lambda _seconds: None)
+        monkeypatch.setattr(sysid_runner, "FEEDBACK_HZ", 1e6)
+    result = run_sysid_protocol(bus, {
+        "sysid_protocol": 1, "name": "fault_cleanup", "hz": 50.0,
+        "max_current_a": 1.2, "current_trip_polls": 3, "hard_current_a": 3.0,
+        "segments": [{"kind": "step", "joint": 0, "amp_deg": 4.0,
+                      "pre_s": 0.0, "hold_s": n_ticks / 50.0, "rest_s": 0.0}],
+    }, log_dir=tmp_path,
+        abort_check=lambda: fault == "abort" and bus.goals >= 2)
+    return result, events
+
+
+@pytest.mark.parametrize("fault", ["hard_current", "temperature"])
+@pytest.mark.parametrize("ticks, trips", [(10, False), (12, True)])
+def test_hard_current_and_temperature_need_three_fresh_polls(
+        monkeypatch, tmp_path, fault, ticks, trips):
+    result, events = _fault_cleanup_run(
+        monkeypatch, tmp_path, fault, n_ticks=ticks, throttle_feedback=True)
+
+    assert result["ok"] is not trips
+    assert result["hard_fault"] == ({"kind": fault} if trips else None)
+    assert (("confirm", fault) in events) is trips
+    assert (("torque", False) in events) is trips
+
+
+@pytest.mark.parametrize("fault", [
+    "hard_current", "overcurrent", "temperature", "missing_position",
+    "tracking_error", "bus_write",
+])
+def test_confirmed_hard_fault_only_disables_torque(monkeypatch, tmp_path, fault):
+    result, events = _fault_cleanup_run(monkeypatch, tmp_path, fault)
+
+    confirmed = events.index(("confirm", fault))
+    assert events[confirmed + 1:] == [("torque", False)]
+    assert result["ok"] is False
+    assert result["hard_fault"] == {"kind": fault}
+    assert result["torque_off_acknowledged"] is True
+    assert result["torque_left_on"] is False
+    assert result["hold_pose_deg"] is None
+    assert "cleanup_errors" not in result
+
+
+def test_hard_fault_torque_off_failure_is_explicitly_unknown(monkeypatch, tmp_path):
+    result, events = _fault_cleanup_run(
+        monkeypatch, tmp_path, "hard_current", torque_off_fails=True)
+
+    confirmed = events.index(("confirm", "hard_current"))
+    assert events[confirmed + 1:] == [("torque", False)]
+    assert result["hard_fault"] == {"kind": "hard_current"}
+    assert result["torque_off_acknowledged"] is False
+    assert result["torque_left_on"] is None
+    assert result["hold_pose_deg"] is None
+    assert result["cleanup_errors"] == [
+        "hard_fault_torque_off: TimeoutError('no MCU acknowledgement')"]
+
+
+@pytest.mark.parametrize("fault", [None, "abort"])
+def test_healthy_completion_and_software_abort_retain_hold(monkeypatch, tmp_path, fault):
+    result, events = _fault_cleanup_run(monkeypatch, tmp_path, fault)
+
+    assert result["ok"] is (fault is None)
+    assert result["aborted"] is (fault == "abort")
+    assert result["hard_fault"] is None
+    assert result["torque_left_on"] is True
+    assert result["torque_off_acknowledged"] is False
+    assert events[-2:] == [("limit", 1000), ("hold",)]
+    assert not any(event[0] in ("torque", "legacy_limp") for event in events)

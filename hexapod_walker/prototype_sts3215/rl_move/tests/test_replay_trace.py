@@ -4,8 +4,14 @@ from __future__ import annotations
 import csv
 
 import numpy as np
+import pytest
 
-from rl_move.sim.replay_trace import _replay_substeps, analyze, load_trace
+from hexapod_core.joint_frame import (
+    N_JOINTS, joint_index, servo_relative_to_robot_abs,
+)
+from rl_move.sim.replay_trace import (
+    _replay_substeps, analyze, compare_encoder_timing, load_trace,
+)
 
 
 def _row(phase: str, t_s: float, mono_s: float) -> dict[str, object]:
@@ -69,6 +75,108 @@ def test_load_trace_falls_back_to_old_run_and_t_s(tmp_path):
     assert trace["time_source"] == "t_s"
     assert np.isnan(trace["current_a"][:, 7]).all()
     assert np.isfinite(trace["current_a"][:, 6]).all()
+    assert np.isnan(trace["position_age_ms"]).all()
+    assert np.isnan(trace["position_acquisition_t_s"]).all()
+
+
+@pytest.mark.parametrize("monotonic", [True, False])
+def test_load_trace_preserves_age_without_inventing_acquisition_clock(tmp_path, monotonic):
+    rows = [_row("walk", i * 0.04, 1000.0 + i * 0.02) for i in range(25)]
+    for row in rows:
+        row["position_age_ms"] = 10.0
+        if not monotonic:
+            row.pop("mono_s")
+    for row, age in zip(rows, [0.0, "", -1.0, "nan", "inf"]):
+        row["position_age_ms"] = age
+    path = tmp_path / "ages.csv"
+    with path.open("w", newline="") as stream:
+        writer = csv.DictWriter(stream, fieldnames=list(rows[0]))
+        writer.writeheader()
+        writer.writerows(rows)
+
+    trace = load_trace(path)
+
+    assert trace["position_age_ms"][0] == 0.0
+    assert trace["position_age_ms"][2] == -1.0  # retain original evidence
+    if monotonic:
+        assert trace["position_acquisition_t_s"][0] == 0.0
+        assert np.isnan(trace["position_acquisition_t_s"][1:5]).all()
+        # Subtract the source age once, after removing the host clock origin.
+        assert trace["position_acquisition_t_s"][5] == pytest.approx(.09)
+    else:
+        assert np.isnan(trace["position_acquisition_t_s"]).all()
+
+
+def test_encoder_timing_aligns_motion_but_preserves_real_offset_and_hinge_frame():
+    sim_t = np.array([0., .1, .4])
+    acquisition = np.array([.05, .2])
+    hip, knee, yaw = (joint_index(0, axis) for axis in ("hip", "knee", "yaw"))
+    sim_q = np.zeros((3, N_JOINTS))
+    sim_q[:, hip] = 10. + 20. * sim_t
+    sim_q[:, knee] = 30.
+    sim_q[:, yaw] = 1.  # genuine model error must survive alignment
+    hardware_hinge = np.zeros((2, N_JOINTS))
+    hardware_hinge[:, hip] = 10. + 20. * acquisition
+    hardware_hinge[:, knee] = 30.
+    trace = {"t": np.array([.1, .3]), "position_acquisition_t_s": acquisition,
+             "q": [servo_relative_to_robot_abs(q) for q in hardware_hinge]}
+
+    result = compare_encoder_timing(trace, sim_time_s=sim_t,
+                                    sim_encoder_hinge_deg=sim_q)
+
+    aligned = result["acquisition_aligned"]
+    np.testing.assert_allclose(result["unaligned"]["error_hinge_deg"][:, hip], [1., 2.])
+    np.testing.assert_allclose(aligned["error_hinge_deg"][:, hip], 0.)
+    np.testing.assert_allclose(aligned["error_hinge_deg"][:, knee], 0.)
+    np.testing.assert_allclose(aligned["error_hinge_deg"][:, yaw], 1.)
+    np.testing.assert_array_equal(aligned["neighbor_indices"], [[0, 1], [1, 2]])
+    np.testing.assert_allclose(aligned["interpolation_weight"], [.5, 1. / 3.])
+    np.testing.assert_allclose(aligned["neighbor_hinge_deg"][:, :, hip], [[10., 12.], [12., 18.]])
+    assert result["paired_rmse_deg"]["acquisition_aligned"] == pytest.approx(1 / np.sqrt(N_JOINTS))
+
+
+def test_encoder_timing_bounds_endpoints_and_repeated_acquisitions():
+    trace = {"t": np.arange(6) * .01, "q": np.zeros((6, N_JOINTS)),
+             "position_acquisition_t_s": np.array([-.01, 0., .04, .03, .04, .05])}
+    result = compare_encoder_timing(trace, sim_time_s=np.array([0., .02, .04]),
+                                    sim_encoder_hinge_deg=np.zeros((3, N_JOINTS)))
+
+    aligned = result["acquisition_aligned"]
+    np.testing.assert_array_equal(aligned["valid_mask"], [False, True, True, True, True, False])
+    np.testing.assert_array_equal(aligned["neighbor_indices"],
+                                  [[-1, -1], [0, 0], [2, 2], [1, 2], [2, 2], [-1, -1]])
+    assert np.isnan(aligned["encoder_hinge_deg"][[0, 5]]).all()
+    assert aligned["coverage"] == {"total_rows": 6, "unavailable_time_rows": 0,
+                                   "before_simulation_rows": 1, "after_simulation_rows": 1,
+                                   "valid_rows": 4}
+
+
+def test_encoder_timing_missing_ages_remain_unavailable():
+    trace = {"t": np.array([0., .02]), "q": np.zeros((2, N_JOINTS))}
+    result = compare_encoder_timing(trace, sim_time_s=trace["t"],
+                                    sim_encoder_hinge_deg=trace["q"])
+
+    assert result["unaligned"]["rmse_deg"] == 0.
+    assert result["acquisition_aligned"]["rmse_deg"] is None
+    assert result["acquisition_aligned"]["coverage"]["unavailable_time_rows"] == 2
+    assert np.isnan(result["acquisition_aligned"]["error_hinge_deg"]).all()
+    assert not result["paired_valid_mask"].any()
+    assert result["paired_rmse_deg"] == {"unaligned": None, "acquisition_aligned": None}
+
+
+@pytest.mark.parametrize("time", [[0., 0.], [.1, 0.], [0., np.nan]])
+def test_encoder_timing_rejects_invalid_simulation_clock(time):
+    trace = {"t": np.array([0., .02]), "q": np.zeros((2, N_JOINTS))}
+    with pytest.raises(ValueError, match="strictly increasing"):
+        compare_encoder_timing(trace, sim_time_s=np.array(time),
+                               sim_encoder_hinge_deg=trace["q"])
+
+
+def test_encoder_timing_rejects_encoder_shape_mismatch():
+    trace = {"t": np.array([0., .02]), "q": np.zeros((2, N_JOINTS))}
+    with pytest.raises(ValueError, match="sim_encoder_hinge_deg"):
+        compare_encoder_timing(trace, sim_time_s=trace["t"],
+                               sim_encoder_hinge_deg=np.zeros((2, N_JOINTS - 1)))
 
 
 def test_100hz_trace_is_not_clamped_to_50hz():

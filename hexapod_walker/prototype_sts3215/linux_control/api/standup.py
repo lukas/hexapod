@@ -41,7 +41,7 @@ def _entry_pose_reached(worst_robot_abs_deg: float) -> bool:
     return 0.0 <= worst_robot_abs_deg <= 5.0
 
 
-def _continued_hold(drive, first):
+def _continued_hold(drive, first=None):
     """Read independent command provenance under the caller's drive lock.
 
     Count equality uses the same trim/conversion boundary as a motor write;
@@ -60,6 +60,8 @@ def _continued_hold(drive, first):
                 or type(proof.get("revision")) is not int):
             return None, "continue_held requires complete acknowledged held goals and torque"
         from feetech_bus import robot_pose_to_raw_degrees, raw_degree_to_count
+        if first is None:
+            first = proof["goal_deg"]
         raw = robot_pose_to_raw_degrees(first, drive.bus.trims)
         expected = [raw_degree_to_count(j, value) for j, value in enumerate(raw)]
         if proof.get("goal_counts") != expected:

@@ -6,6 +6,28 @@ import pytest
 from sysid_protocol import N_JOINTS, materialize, validate
 
 
+@pytest.mark.parametrize("change", ["extra_entry", "unknown_entry", "home", "multiple",
+                                    "absolute", "two_joints", "nonzero_start", "late_start",
+                                    "nan", "reversed_time"])
+def test_held_entry_refuses_unsupported_acquisition(change):
+    protocol = _relative_pair([(0.0, 0.0), (0.5, 0.0)])
+    protocol["entry"] = {"kind": "continue_held"}
+    segment = protocol["segments"][0]
+    segment["active"] = [7]
+    assert validate(protocol) == []
+    if change == "extra_entry": protocol["entry"]["pose_deg"] = [0.] * N_JOINTS
+    elif change == "unknown_entry": protocol["entry"]["kind"] = "measured"
+    elif change == "home": protocol["home_deg"] = None
+    elif change == "multiple": protocol["segments"].append(dict(segment))
+    elif change == "absolute": segment["kind"] = "traj"
+    elif change == "two_joints": segment["active"] = [7, 16]
+    elif change == "nonzero_start": segment["q_deg"][0][7] = .01
+    elif change == "late_start": segment["t_s"][0] = .01
+    elif change == "nan": segment["q_deg"][1][7] = float("nan")
+    elif change == "reversed_time": segment["t_s"][1] = -.1
+    assert any("entry" in error or "continue_held" in error for error in validate(protocol))
+
+
 def _relative_pair(rows: list[tuple[float, float]]) -> dict:
     q_deg = []
     for l2, l5 in rows:

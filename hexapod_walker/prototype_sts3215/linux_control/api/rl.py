@@ -6,6 +6,8 @@ mixed into ``bench_api.BenchAPI``. Route/JSON shapes are unchanged.
 from __future__ import annotations
 
 import hashlib
+from contextlib import contextmanager
+from copy import deepcopy
 
 from .common import *  # noqa: F401,F403
 from async_bus_guard import AsyncSamplerCleanupError
@@ -291,6 +293,8 @@ class RlApi:
         ``force=true`` (and the runner's own start-pose gate).
         Optional ``completion={kind: 'sit_then_hold', mode, speed, torque}``
         selects a normal sit after success, retaining torque for reviewed release.
+        ``entry={kind: 'continue_held'}`` preserves an armed idle standing hold
+        for one single-joint relative trajectory; it never preempts or recaptures.
         """
         try:
             from sysid_protocol import duration_s, validate
@@ -304,7 +308,10 @@ class RlApi:
             return blocked
         if not isinstance(protocol, dict):
             return {"ok": False, "error": "protocol must be a JSON object"}
-        errs = validate(protocol)
+        try:
+            errs = validate(protocol)
+        except (TypeError, ValueError, KeyError, AttributeError, OverflowError) as error:
+            return {"ok": False, "error": f"invalid protocol: {error}"}
         if errs:
             return {"ok": False,
                     "error": "invalid protocol: " + "; ".join(errs)}
@@ -312,16 +319,54 @@ class RlApi:
             completion = self._sysid_completion(protocol)
         except (OSError, ValueError, TypeError, KeyError, AttributeError) as error:
             return {"ok": False, "error": f"invalid sysid completion: {error}"}
+        held_proof = None
+        if protocol.get("entry") == {"kind": "continue_held"}:
+            from .standup import _continued_hold
+            protocol = deepcopy(protocol)
+            if not force:
+                return {"ok": False, "error": "continue_held requires force=true"}
+            with self._lock:
+                busy = (self._bus_hot or (self._demo_thread and
+                        (self._demo_thread.is_alive() or self._demo_thread.ident is None)))
+            if busy:
+                return {"ok": False, "error": "continue_held requires an idle controller; no job is preempted"}
+            with self.drive._lock:
+                if self.drive.mode != "idle":
+                    return {"ok": False, "error": "continue_held requires idle drive mode"}
+                proof, error = _continued_hold(self.drive)
+                if error:
+                    return {"ok": False, "error": error}
+                if not self._normal_standing_pose(proof["goal_deg"]):
+                    return {"ok": False, "error": "continue_held requires an acknowledged standing hold"}
+                if not callable(getattr(self.drive.bus, "write_joint", None)):
+                    return {"ok": False, "error": "continue_held requires single-joint bus writes"}
+                held_proof = deepcopy(proof)
+            from sysid_protocol import AXIS_LIMITS_DEG, axis_of, materialize
+            for tick in materialize(protocol)["ticks"]:
+                joint = tick["active"][0]
+                lo, hi = AXIS_LIMITS_DEG[axis_of(joint)]
+                if not lo <= held_proof["goal_deg"][joint] + tick["cmd"][joint] <= hi:
+                    return {"ok": False, "error": "continue_held target exceeds the existing axis limits"}
         if self._demo_thread and self._demo_thread.is_alive():
+            if held_proof is not None:
+                return {"ok": False, "error": "continue_held owner changed before admission"}
             if not self._preempt_demo_thread(reason="→ sysid", timeout=5.0):
                 return {"ok": False, "error": "previous job still running"}
 
         name = str(protocol.get("name", "unnamed"))
         secs = duration_s(protocol)
-        self._demo_gen += 1
-        gen = self._demo_gen
-        self._demo_abort.clear()
         with self._lock:
+            if held_proof is not None and (self._bus_hot or (self._demo_thread and
+                    (self._demo_thread.is_alive() or self._demo_thread.ident is None))):
+                return {"ok": False, "error": "continue_held owner changed before admission"}
+            self._demo_gen += 1
+            gen = self._demo_gen
+            self._demo_abort.clear()
+            if held_proof is not None:
+                # Publish the pending owner with its generation, before any
+                # worker can mutate drive state or claim the bus.
+                held_worker = threading.Thread(target=lambda: _worker(), daemon=True)
+                self._demo_thread = held_worker
             self._demo_name = "sysid_run"
             self._demo_status = f"sysid '{name}' ({secs:.0f}s)"
             self._demo_params = {"name": name, "force": bool(force),
@@ -334,6 +379,22 @@ class RlApi:
 
         def _worker():
             d = self.drive
+            bus_claimed = False
+
+            @contextmanager
+            def _held_entry():
+                # Keep the controller lock across proof check and tick0 write.
+                # Bus methods own their separate, non-reentrant transport lock.
+                with d._lock:
+                    def recheck():
+                        if (gen != self._demo_gen or self._demo_abort.is_set()
+                                or not d.armed or d.mode != "demo"):
+                            raise RuntimeError("continue_held controller ownership changed")
+                        current, error = _continued_hold(d)
+                        if error or current != held_proof:
+                            raise RuntimeError(error or "continue_held acknowledged goals changed during handoff")
+                        return deepcopy(current)
+                    yield recheck(), recheck
 
             def _on_progress(p: dict) -> None:
                 with self._lock:
@@ -342,22 +403,31 @@ class RlApi:
 
             try:
                 with d._lock:
+                    if held_proof is not None and (gen != self._demo_gen
+                            or self._demo_abort.is_set() or not d.armed or d.mode != "idle"):
+                        raise RuntimeError("continue_held armed idle ownership changed")
                     d.mode = "demo"
                     d.gait.stop()
+                if held_proof is not None:
+                    with _held_entry():
+                        pass
                 # The runner applies its soft limit before enabling live IDs
                 # and holds the encoder-derived present pose.  A wrapper-level
                 # full-torque enable would violate that ordering.
                 self._bus_hot_begin()
-                with d._lock:
+                bus_claimed = True
+                if held_proof is None:
                     # The runner enables torque internally; mirror that owner
                     # intent without performing a wrapper-level bus write.
-                    d.armed = True
+                    with d._lock:
+                        d.armed = True
                 result = run_sysid_protocol(
                     d.bus,
                     protocol,
                     force=bool(force),
                     abort_check=self._demo_abort.is_set,
                     on_progress=_on_progress,
+                    **({"held_entry": _held_entry} if held_proof is not None else {}),
                 )
                 if gen != self._demo_gen:
                     return
@@ -379,7 +449,8 @@ class RlApi:
                                        "mode": "sysid"}
                     self._demo_status = f"error: {e}"
             finally:
-                self._bus_hot_end()
+                if bus_claimed:
+                    self._bus_hot_end()
                 if gen != self._demo_gen:
                     return
                 torque_state = "unverified"
@@ -393,6 +464,21 @@ class RlApi:
                         "error": "sysid worker ended without a result",
                     })
                 try:
+                    untouched_entry = (held_proof is not None and not result.get("hard_fault")
+                        and (not result.get("entry_started") or result.get("torque_left_on") is None))
+                    if untouched_entry:
+                        # A refused handoff never acquires a right to move or limp
+                        # the already supported robot. Report only verified torque.
+                        with d._lock:
+                            current, error = _continued_hold(d)
+                        torque_state = "on" if current is not None and error is None else "unverified"
+                        settle = {"lowered": False, "hold": torque_state == "on",
+                                  "route": "held_entry_not_started" if not result.get("entry_started")
+                                  else "held_state_unverified"}
+                        result["torque_left_on"] = True if torque_state == "on" else None
+                        if torque_state != "on":
+                            result.update(ok=False, error=result.get("error") or
+                                          "continue_held torque provenance unverified; no cleanup write issued")
                     left_on = bool(result.get("torque_left_on"))
                     if result.get("hard_fault"):
                         left_on = False  # hard faults only enter the verified-off cleanup
@@ -400,7 +486,7 @@ class RlApi:
                         left_on = False  # never undo an independently confirmed torque-off
                     if completion is not None and not left_on and result.get("ok"):
                         result.update(ok=False, error="completion skipped: torque already off")
-                    if left_on:
+                    if left_on and not untouched_entry:
                         if completion is not None and (
                                 not result.get("ok") or result.get("aborted")
                                 or self._demo_abort.is_set()):
@@ -409,7 +495,9 @@ class RlApi:
                                       or self._demo_abort.is_set() else "hold_after_failure"}
                         else:
                             settle = self._settle_after_sysid(gen, completion=completion)
-                    if settle and (settle.get("hold") or (
+                    if untouched_entry:
+                        pass
+                    elif settle and (settle.get("hold") or (
                             settle.get("standing") and not settle.get("lowered"))):
                         # Standing and not brought down (step-down failed
                         # or the operator aborted): holding beats falling.
@@ -461,8 +549,11 @@ class RlApi:
                     "armed" if torque_state == "on" else "error",
                     st or "sysid done")
 
-        self._demo_thread = threading.Thread(target=_worker, daemon=True)
-        self._demo_thread.start()
+        if held_proof is not None:
+            held_worker.start()
+        else:
+            self._demo_thread = threading.Thread(target=_worker, daemon=True)
+            self._demo_thread.start()
         return {"ok": True, "name": name, "duration_s": round(secs, 1),
                 "calibrate": self.calibrate_state()}
 

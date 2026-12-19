@@ -179,9 +179,19 @@ class DemosApi:
                              timeout: float = 5.0) -> bool:
         """Abort any running demo/zero worker. True if bus is free afterward."""
         t = self._demo_thread
-        if t is None or not t.is_alive():
+        if t is None:
             return True
         self._demo_abort.set()
+        if not t.is_alive():
+            if t.ident is None:
+                # An admitted held-entry worker may be reserved but not started.
+                # Revoke its generation; never join an unstarted Thread.
+                with self._lock:
+                    if self._demo_thread is t:
+                        self._demo_gen += 1
+                        self._demo_thread = None
+                        self._demo_status = "aborted"
+            return True
         with self._lock:
             self._demo_status = "stopping"
         self._set_activity("stopping", reason)

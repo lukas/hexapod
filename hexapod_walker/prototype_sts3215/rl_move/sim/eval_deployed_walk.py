@@ -272,6 +272,20 @@ def load_grounding_metrics(path: Path):
     return module
 
 
+def _install_imu_sensor_rotation(env, body_to_sensor: np.ndarray) -> None:
+    """Rotate both raw IMU vectors once, before the existing sensor filter."""
+    rotation = np.asarray(body_to_sensor, dtype=float).copy()
+    if (rotation.shape != (3, 3) or not np.isfinite(rotation).all()
+            or not np.allclose(rotation.T @ rotation, np.eye(3), rtol=0, atol=1e-10)
+            or not np.isclose(np.linalg.det(rotation), 1., rtol=0, atol=1e-10)):
+        raise ValueError("sensor mounting requires a finite proper 3x3 rotation")
+    acquire = env._deployed_transport.acquire
+    def mounted(raw, *, accel_tilt=None):
+        return acquire(replace(raw, imu_accel=rotation @ raw.imu_accel,
+                               imu_gyro=rotation @ raw.imu_gyro), accel_tilt=None)
+    env._deployed_transport.acquire = mounted
+
+
 def install_measured_imu_mount(env, feedback: dict) -> dict:
     """Match saved sensor tilt to the explicitly calibrated model attitude.
 
@@ -284,11 +298,7 @@ def install_measured_imu_mount(env, feedback: dict) -> dict:
     if not np.isfinite(sensor).all() or np.max(np.abs(sensor)) > np.deg2rad(8.):
         raise ValueError("measured entry requires finite sensor tilt within eight degrees")
     mount = env.data.xmat[env._chassis_bid].reshape(3, 3).T @ _rot_rpy(*sensor, 0.)
-    acquire = env._deployed_transport.acquire
-    def mounted(raw, *, accel_tilt=None):
-        return acquire(replace(raw, imu_accel=mount.T @ raw.imu_accel,
-                               imu_gyro=mount.T @ raw.imu_gyro), accel_tilt=None)
-    env._deployed_transport.acquire = mounted
+    _install_imu_sensor_rotation(env, mount.T)
     return {"body_to_sensor_rotation": mount.T.tolist(),
             "source_sensor_tilt_deg": np.rad2deg(sensor).tolist(),
             "sensor_yaw_alignment": "assumed zero; gravity alone cannot identify yaw"}
@@ -534,13 +544,16 @@ def _install_drive_reference(env):
 
 def run_persistent_drive(policy_path: Path, training: dict, runtime: dict, *,
                          out: Path, duration_s: float, vx: float, vy: float,
-                         grounding_module: Path) -> dict:
+                         grounding_module: Path,
+                         sensor_mount_yaw_deg: float | None = None) -> dict:
     """Closed-loop obs-75 drive with nominal support; no measured-state claim."""
     from linux_control.rl_policy import (NumpyPolicy, _drive_clamp_translation,
                                          _policy_walk_speed_band)
     from .eval_checkpoint import run_episode
     from .servo_model import SimServoParams
     from .walk_task import SimHexapodJointWalkEnv
+    if sensor_mount_yaw_deg is not None and not np.isfinite(sensor_mount_yaw_deg):
+        raise ValueError("sensor-mount-yaw-deg must be finite")
     model = NumpyPolicy(policy_path)
     if model.meta["obs_dim"] != 75 or "phase_hz" not in model.meta:
         raise ValueError("persistent-drive probe currently requires an explicit obs-75 phase actor")
@@ -553,6 +566,17 @@ def run_persistent_drive(policy_path: Path, training: dict, runtime: dict, *,
     if float(cfg["control"]["hz"]) != 50.:
         raise ValueError("persistent-drive probe currently requires a 50 Hz policy")
     cfg["evaluation"] = {"controller_mode": "persistent-drive", "entry_mode": "nominal"}
+    mounting = None
+    if sensor_mount_yaw_deg is not None:
+        from .domain_rand import _rot_rpy
+        mount = _rot_rpy(0., 0., np.deg2rad(sensor_mount_yaw_deg))
+        cfg["evaluation"]["sensor_mount_yaw_deg"] = float(sensor_mount_yaw_deg)
+        mounting = {"hypothesis": "fixed pure-yaw sensor mounting",
+                    "sensor_to_body_yaw_deg": float(sensor_mount_yaw_deg),
+                    "sensor_to_body_rotation": mount.tolist(),
+                    "body_to_sensor_rotation": mount.T.tolist(),
+                    "installed_before_nominal_reset": True,
+                    "caveat": "An empirical 2D tilt map does not validate this 3D gyro mounting."}
     cfg["obs"]["joint_reference"] = "drive_entry"
     cfg["bus"]["servo_vel_max_counts_s"] = "write_speed"
     cfg["reset"] = {**cfg.get("reset", {}), "plant_deg": list(walk_start_pose_degrees()),
@@ -580,6 +604,8 @@ def run_persistent_drive(policy_path: Path, training: dict, runtime: dict, *,
                 "goal_deg": np.rad2deg(env._cmd), "specific_force_m_s2": state.imu_accel,
                 "gyro_rad_s": state.imu_gyro}
     try:
+        if mounting is not None:
+            _install_imu_sensor_rotation(env, mount.T)
         _install_drive_reference(env)
         env.set_goal_mix({**{mode: 0. for mode in env.GOAL_MODES}, "walk": 1.})
         obs, reset_info = env.reset(seed=6001)
@@ -606,6 +632,8 @@ def run_persistent_drive(policy_path: Path, training: dict, runtime: dict, *,
             metrics, _ = run_episode(_PreparedEpisode(env, obs, reset_info), actor,
                 deterministic=True, video=False, annotate=None, trace_sink=trace)
         report = {"controller_mode": "persistent-drive", "entry_mode": "nominal",
+                  "sensor_mount": mounting,
+                  "filtered_attitude_frame": "sensor" if mounting else "body-aligned sensor",
                   "config": cfg, "reset": reset_info, "initial_support": states[0],
                   "observation_reference_deg": np.rad2deg(controller.q_nom),
                   "command": {"vx": vx, "vy": vy, "duration_s": duration_s, "frozen_tail_s": 1.},
@@ -817,6 +845,8 @@ def main() -> None:
     parser.add_argument("--body-roll-deg", type=float)
     parser.add_argument("--body-pitch-deg", type=float)
     parser.add_argument("--attitude-source")
+    parser.add_argument("--sensor-mount-yaw-deg", type=float,
+                        help="persistent-drive only: hypothetical sensor-to-body yaw, applied before filtering")
     parser.add_argument("--duration-s", type=float, default=5.)
     parser.add_argument("--vx", type=float, default=.06)
     parser.add_argument("--vy", type=float, default=0.)
@@ -836,6 +866,11 @@ def main() -> None:
                         help="reviewed grounding_probe.py providing shared every-substep loaded-foot metrics")
     parser.add_argument("--entry-radius-deg", type=float, default=.5)
     args = parser.parse_args()
+    if args.sensor_mount_yaw_deg is not None:
+        if args.controller_mode != "persistent-drive":
+            parser.error("sensor-mount-yaw-deg is only supported by persistent-drive")
+        if not np.isfinite(args.sensor_mount_yaw_deg):
+            parser.error("sensor-mount-yaw-deg must be finite")
     if args.controller_mode == "persistent-drive":
         if (args.grounding_module is None or args.rot60 or args.compare or args.video
                 or args.emit_measured_entry or args.feedback or args.initial_hold
@@ -846,7 +881,8 @@ def main() -> None:
                          "a frozen tail, and requires --grounding-module")
         report = run_persistent_drive(args.policy, json.loads(args.training_config.read_text()),
             json.loads(args.runtime_config.read_text()), out=args.out, duration_s=args.duration_s,
-            vx=args.vx, vy=args.vy, grounding_module=args.grounding_module)
+            vx=args.vx, vy=args.vy, grounding_module=args.grounding_module,
+            sensor_mount_yaw_deg=args.sensor_mount_yaw_deg)
         print(json.dumps({key: report[key] for key in ("controller_mode", "actor_ticks", "hold_ticks")}))
         return
     required = ("feedback", "initial_hold", "write_hz", "snapshot_hz", "body_roll_deg",
